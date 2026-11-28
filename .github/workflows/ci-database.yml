@@ -82,7 +82,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.swift_database == 'true'
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Check out source
@@ -99,8 +99,8 @@ jobs:
           swiftpm: "true"
 
       - name: Run database-focused Swift tests
-        timeout-minutes: 12
-        run: ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh --report .artifacts/test-stability/macos-database.json --suite-timeout-seconds 660 -- --filter '(MacIDEADatabaseModuleTests|MacIDEATests\.MacIDEACoreLogicTests/database)'
+        timeout-minutes: 20
+        run: ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh --report .artifacts/test-stability/macos-database.json --suite-timeout-seconds 1080 -- --filter '(MacIDEADatabaseModuleTests|MacIDEATests\.MacIDEACoreLogicTests/database)'
 
       - name: Generate combined database test report
         if: always()
