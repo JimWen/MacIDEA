@@ -1,0 +1,7 @@
+import MacIDEACoreContracts
+
+typealias DirectoryWatchConfiguration = MacIDEACoreContracts.DirectoryWatchConfiguration
+typealias DirectoryChangeBatch = MacIDEACoreContracts.DirectoryChangeBatch
+typealias DirectoryChangeSource = MacIDEACoreContracts.DirectoryChangeSource
+typealias DirectoryWatcherFactory = MacIDEACoreContracts.DirectoryWatcherFactory
+typealias GitWatchContextProviding = MacIDEACoreContracts.GitWatchContextProviding

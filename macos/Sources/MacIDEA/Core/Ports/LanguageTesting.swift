@@ -1,0 +1,9 @@
+import Foundation
+import MacIDEACoreContracts
+
+typealias LanguageTestItemKind = MacIDEACoreContracts.LanguageTestItemKind
+typealias LanguageTestItem = MacIDEACoreContracts.LanguageTestItem
+typealias LanguageTestScope = MacIDEACoreContracts.LanguageTestScope
+typealias LanguageTestContext = MacIDEACoreContracts.LanguageTestContext
+typealias LanguageTestPlan = MacIDEACoreContracts.LanguageTestPlan
+typealias LanguageTestProvider = MacIDEACoreContracts.LanguageTestProvider

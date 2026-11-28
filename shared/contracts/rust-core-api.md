@@ -1,0 +1,1710 @@
+# Rust Core API
+
+The Rust core is the shared application runtime for macOS SwiftUI. macOS calls the stable C ABI; platform-neutral consumers may link the Rust crate directly. The C ABI remains:
+
+```c
+const char *macidea_core_version(void);
+char *macidea_core_execute_json(const char *request);
+char *macidea_core_execute_json_with_events(const char *request, void (*callback)(const char *, void *), void *context);
+int32_t macidea_core_git_askpass(const char *prompt);
+char *macidea_core_lsp_provider_catalog_json(const char *workspace_root);
+int32_t macidea_core_cancel(const char *operation_id);
+void macidea_core_free_string(char *value);
+```
+
+The macOS package uses the small C bridge in `macos/Sources/MacIDEARustCore/`. The
+canonical C declarations are in `rust/macidea-core/include/macidea_core.h`.
+Native clients can link the same `staticlib` or `cdylib`; Rust hosts call
+`macidea_core::execute_json` and `macidea_core::cancel_operation` directly.
+Strings returned by the core are UTF-8 JSON allocated by Rust. The caller must
+release response strings with `macidea_core_free_string`.
+
+## Envelope
+
+Every request has this shape:
+
+```json
+{
+  "id": "request-id",
+  "operationId": "operation-id",
+  "timeoutMilliseconds": 30000,
+  "command": "workspace.search",
+  "payload": {}
+}
+```
+
+`operationId` is optional for compatibility and defaults to `id` when `id` is
+present. `timeoutMilliseconds` is optional; a positive value starts a
+cooperative deadline. `macidea_core_cancel` is thread-safe and returns `1` when
+the operation is active. Cancellation and deadlines are checked at command
+boundaries, workspace traversal points, and Git process waits. They return
+`cancelled` or `timed_out` in the standard error envelope.
+
+Successful responses contain `ok: true` and `data`. Failed responses contain a
+stable error code and a user-facing message:
+
+```json
+{
+  "id": "request-id",
+  "ok": false,
+  "error": {
+    "code": "invalid_request",
+    "message": "Invalid JSON request"
+  }
+}
+```
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `core.ping` | Verify the ABI and protocol version |
+| `editor.lineEdit` | Apply a deterministic line-level text transform and return the replacement plus selection to restore |
+| `editor.lineCommentToken` | Resolve the line comment token for a file extension or language id |
+| `editor.foldRegions` | Compute deterministic multi-language editor fold regions (Go, Rust, Python, and generic brace languages) |
+| `workspace.snapshot` | Enumerate visible workspace nodes and relative file paths |
+| `workspace.repositories` | Discover deterministic Git repository roots for an opened workspace |
+| `workspace.search` | Search visible file names and UTF-8 text files |
+| `workspace.searchEverywhere` | Search visible file names, Java types/methods, and UTF-8 text files |
+| `workspace.replacePreview` | Return deterministic replacement lines and complete replacement text |
+| `file.read` | Read a UTF-8 file using a workspace-relative path |
+| `file.write` | Write a UTF-8 file using a workspace-relative path |
+| `document.lifecycle` | Reduce a shared document save, external-change, or conflict event without reading text or disk |
+| `history.record` | Store a versioned text snapshot and metadata |
+| `history.entries` | List valid history entries for one file or a workspace |
+| `history.content` | Read a stored history snapshot by relative storage path |
+| `history.relocate` | Move a file's history records after a rename |
+| `history.rename` | Set or clear a user-visible label on a history entry |
+| `history.delete` | Delete one history entry and its snapshot |
+| `debug.createSession` | Create a transport-neutral DAP session and return its initialize frame |
+| `debug.launch` | Queue a launch or attach request, including during initialization |
+| `debug.javaTestLaunch` | Normalize JUnit or TestNG launch metadata into Java DAP arguments |
+| `debug.steppingFilters` | Return adapter defaults or normalize portable stepping filters |
+| `debug.relocateBreakpoints` | Move source breakpoints across one exact UTF-16 editor replacement |
+| `debug.setBreakpoints` | Replace and deterministically order one source's DAP breakpoints |
+| `debug.setExceptionBreakpoints` | Replace and deterministically order one session's exception filters |
+| `debug.setFunctionBreakpoints` | Replace and deterministically order one session's named function breakpoints |
+| `debug.dataBreakpointInfo` | Resolve an adapter-owned data breakpoint identity for a paused variable or field |
+| `debug.setDataBreakpoints` | Replace and deterministically order one session's resolved data breakpoints |
+| `debug.setVariable` | Replace one visible variable value in its adapter-owned parent container |
+| `debug.cancelOperation` | Cancel or time out one pending operation and ignore its late response |
+| `debug.execute` | Submit continue, pause, next, step-in, or step-out control |
+| `debug.inspect` | Request normalized threads, frames, scopes, variables, or evaluation |
+| `debug.receive` | Reduce base64-encoded bytes received from a platform-owned DAP transport |
+| `debug.runInTerminalResponse` | Complete one adapter-requested native terminal launch |
+| `debug.disconnect` | Begin the DAP disconnect handshake without closing the native transport |
+| `debug.destroySession` | Remove a session after the platform closes its native transport |
+| `lsp.applyTextEdits` | Apply LSP UTF-16 text edits with range validation |
+| `lsp.plainSnippet` | Convert LSP snippet insert text into plain editor text |
+| `lsp.builtinCompletions` | Return lightweight local + open-buffer + cached workspace symbol completions |
+| `lsp.builtinHover` | Return lightweight markdown hover with declaration signature, doc comment, and location |
+| `lsp.builtinNavigation` | Return lightweight cross-file ranked definition and trigram-pruned code-only reference locations |
+| `lsp.builtinSignatureHelp` | Return lightweight call-site parameter signature help with UTF-16 parameter offsets and active parameter index |
+| `lsp.startServer` | Start one Rust-owned process/session and begin initialization |
+| `lsp.jdtWorkspaceKey` | Derive the deterministic JDT LS workspace-state directory key |
+| `java.workspacePolicy` | Decide Java workspace activation and classify changed paths |
+| `java.jdtWorkspaceFingerprint` | Reduce platform build-file observations to the portable JDT LS workspace fingerprint |
+| `java.jdtCacheRetention` | Select expired inactive JDT LS workspace-state keys from platform metadata |
+| `lsp.stopServer` | Gracefully shut down a session, with a bounded force-stop fallback |
+| `lsp.syncDocument` | Open a document or apply a full-text or incremental `didChange` with monotonic versions |
+| `lsp.workspaceFilesChanged` | Publish normalized created, changed, or deleted workspace files to one session |
+| `lsp.closeDocument` | Close a document and clear its diagnostics |
+| `lsp.request` | Submit a typed semantic request and return an opaque operation ID |
+| `java.navigationMarkers` | Resolve versioned Java gutter markers from bounded JDT LS semantic requests |
+| `java.resolveNavigation` | Resolve one Java gutter marker to normalized parent or implementation locations |
+| `lsp.cancelOperation` | Cancel one pending semantic operation |
+| `lsp.pollEvents` | Drain ordered typed lifecycle/feature/diagnostic/result/log events |
+| `lsp.waitEvents` | Block until queued events exist or a timeout elapses, then drain them |
+| `lsp.clearDiagnostics` | Clear every diagnostic owned by a session |
+| `lsp.snapshot` | Return a diagnostic runtime snapshot for testing and control surfaces |
+| `lsp.destroyServer` | Remove a terminal session handle from the registry |
+| `java.runConfigurations` | Scan Java sources for main classes and return Java main run configurations |
+| `java.codeVision` | Return Java declaration usage counts for editor code vision |
+| `java.className` | Resolve a Java source package and simple name into a runtime class name |
+| `java.sourceDefinition` | Locate a Java type, method, or field declaration in source text |
+| `java.structure` | Parse Java editor folds, inlay hints, and portable syntax roles |
+| `runConfig.inspect` | Inspect `.macidea` run documents, versions, and staleness without writing files |
+| `execution.normalizeProjectMetadata` | Normalize captured Go/Cargo project topology without native I/O |
+| `runConfig.generate` | Generate deterministic multi-language configurations and toolchain requirements |
+| `runConfig.resolve` | Merge generated, project, and local layers and return diagnostics |
+| `runConfig.updateOptions` | Apply typed option edits and return an updated project or local document |
+| `runConfig.saveEditorChanges` | Prepare the local and optional project documents for one editor save |
+| `runConfig.createLaunchPlan` | Project one effective configuration into a platform-neutral Run or Debug plan |
+| `git.repositorySetup` | Inspect repository/unborn state and scoped/effective commit identity; see `git-repository-setup.md` |
+| `git.initialize` | Initialize a directory outside existing repositories without staging or committing |
+| `git.configureIdentity` | Save or clear one local/global `user.name` or `user.email` override |
+| `git.status` | Resolve the repository, current branch, and working-tree changes |
+| `git.watchContext` | Resolve the repository and absolute Git metadata roots needed by native file watchers |
+| `git.worktrees` | Return deterministic registered-worktree metadata without scanning each checkout |
+| `git.pullRequestContext` | Resolve worktree-aware PR branch defaults, publication state, and uncommitted-change state |
+| `git.command` | Execute one argument-based Git operation and return its arguments, streams, exit code, and ordered subprocess invocations |
+| `git.write` | Validate and execute shared Git mutations such as stage, commit, branch, checkout, remote sync, clone, and stash |
+| `git.fetchPlan` | Validate Fetch choices; optionally inspect a repository to expand enabled per-remote commands |
+| `git.consolePresentation` | Pure IDEA-style configuration/progress folds, empty-output notices and search ranges over retained diagnostic snapshots |
+| `git.remoteUrl` | Read a configured remote URL silently; a missing remote returns a null URL |
+| `git.executionInspect` | Inspect executable capabilities, configuration provenance and effective Fetch preferences |
+| `git.executionConfigure` | Explicitly save or clear one allowlisted value in a selected config scope |
+| `git.authRespond` | Answer or cancel a live authentication challenge once |
+| `git.historyRewritePreview` | Review undo, message edit, squash, or drop with complete messages, eligibility, and an immutable checkout expectation |
+| `git.rebasePreview` | Resolve the complete local linear range strictly after a selected unchanged base |
+| `git.rebaseStart` | Start a reviewed native interactive rebase with persisted messages and recovery identity |
+| `git.rebaseSession` | Read the latest owned rebase session and distinguish edit/conflict pauses from completion |
+| `git.rebaseControl` | Continue, skip, or abort an identified session, optionally amending an edit pause |
+| `git.diff` | Produce a structured working-tree, index, reference, or commit patch |
+| `git.apply` | Apply or check a patch in `stage`, `unstage`, `discard`, or Shelf restore mode |
+| `git.patchExport` | Export a lossless UTF-8 patch or metadata-only file summary; see `git-patch-exchange.md` |
+| `git.patchPreview` | Check forward applicability and return an immutable patch/destination expectation |
+| `git.patchApply` | Apply an imported patch only against the reviewed repository state |
+| `git.history` | Return the legacy combined reference snapshot and first bounded commit page |
+| `git.references` | Return deterministic refs, recent local branches, ahead/behind state, and effective Git identity without scanning commit history |
+| `git.historyPage` | Return one bounded commit page, parent hashes, decorations, and an opaque continuation cursor |
+| `git.historyCursorClose` | Release an unfinished incremental history cursor and its Git process |
+| `git.pushPreview` | Resolve a local branch push destination and the bounded commits not present on that remote base |
+| `git.commit` | Return one structured commit by revision |
+| `git.commitFiles` | Return files changed by one commit |
+| `git.comparison` | Return files changed between a reference and the working tree |
+| `git.stashes` | Return structured stash references and messages |
+| `git.checkoutPreflight` | Return local paths that would block switching to a reference |
+| `git.pullPreflight` | Report the configured upstream, ahead/behind counts, divergence, and tracked local changes without fetching |
+| `git.integrationPreflight` | Return local paths that block a merge, rebase, cherry-pick, or revert |
+| `git.conflictMarkers` | Return staged text files that still contain conflict markers |
+| `git.operationState` | Report an interrupted merge, rebase, cherry-pick, or revert and its conflicted paths |
+| `git.blame` | Return structured line blame metadata |
+| `github.parseRemote` | Parse a canonical GitHub HTTPS or SSH remote into owner/name |
+| `github.requestPlan` | Validate one GitHub operation and produce a trusted platform HTTP request plan |
+| `github.normalizeResponse` | Normalize raw GitHub JSON and HTTP status into deterministic data or a stable error |
+| `diagnostics.redactText` | Redact credentials, tokens, and home-directory paths from diagnostic-bundle text |
+| `diagnostics.buildManifest` | Shape a deterministic diagnostic bundle manifest from host-gathered environment and file facts |
+
+Workspace paths in responses are relative and use `/` separators. Line numbers
+are one-based. `git.status.repositoryRoot` may be an absolute path when the
+opened workspace is a subdirectory of the repository; all Git change paths are
+relative to that repository root. `git.status.ahead` and `behind` report the
+current branch's tracking counts and are zero when no upstream is configured.
+`workspace.repositories.repositories` is ordered with the containing workspace
+repository first when present, then repositories under the opened workspace by
+workspace containment, depth, and path. Each entry contains an absolute native
+`path` because repository roots are platform boundary values and may be outside
+the opened folder when the folder is nested inside a checkout. Core treats both
+`.git` directories and `.git` files as repository markers. The default traversal
+skips dot-prefixed descendant directories and the built-in workspace hidden
+directory names (including `.build`, `node_modules`, `target`, `build`,
+`DerivedData`, `dist` and `coverage`). `.worktree` and `.worktrees` remain
+traversable checkout containers; the same exclusions apply inside them.
+Traversal continues below eligible discovered repositories, including ordinary
+`vendor` source checkouts. An explicitly opened root and its containing repository
+are never excluded by their names. These are automatic discovery rules, not Git
+tracking rules: `.gitignore` and file-tree visibility overrides do not configure
+repository ownership. The rules apply before repository status/reference
+aggregation for macOS and shared consumers. Examples live in
+`shared/fixtures/workspace/repository-visibility-v1.json`.
+Git metadata itself is not traversed.
+Symbolic directory links are not followed, preventing cycles and traversal
+outside the workspace. Callers may explicitly supply `maxDirectories` and
+`maxDepth` to request a bounded scan; product consumers omit these limits.
+Traversal checks cancellation between directories and entries.
+`git.worktrees.worktrees` is ordered with the primary worktree first and then
+by path. Each entry contains `path`, `head`, nullable `branch`, `isCurrent`,
+`isPrimary`, `isBare`, `isDetached`, `isLocked`, nullable `lockReason`,
+`isPrunable`, and nullable `pruneReason`. The path is absolute because linked
+worktrees may live outside the opened workspace; clients must treat it as an
+opaque native boundary value and must not persist it as a portable identifier.
+Core reads the list with one porcelain operation and does not run status in
+each checkout.
+For a rename or copy, each change uses the destination as `path` and preserves
+the source as `originalPath`; platform mutations that act on the Git entry pass
+both paths back to Core.
+The core rejects absolute paths and `..`
+traversal for file commands. Native file dialogs, file watching, PTY/ConPTY,
+Java processes, and runtime discovery remain platform adapters.
+
+`git.history.recentReferences` contains at most five existing local branches in
+most-recently-used order. The current branch is first. Core derives checkout
+history from the repository's HEAD reflog, de-duplicates branch names, ignores
+detached or deleted references, and fills missing entries deterministically.
+The remote HEAD target is preferred as the default branch, followed by `main`,
+`master`, and the remaining local references in refname order.
+
+The protocol version is currently `1`. Add a fixture under `shared/fixtures/`
+before changing a response shape or search rule.
+
+`document.lifecycle` accepts a discriminated `state` (`clean`, `dirty`,
+`saving`, or `conflict`) and one typed `event`. It returns the next state plus
+one platform effect such as `writeToDisk`, `reloadFromDisk`, or
+`showConflict`. `saving` carries the snapshot revision and `operationId`, so a
+stale completion cannot clear newer edits. Live text, editor models, selections,
+watchers, and native file I/O stay platform-owned; local keystrokes update the
+same revision semantics in-process and never cross the Rust boundary. The
+portable examples are in `shared/fixtures/documents/lifecycle-v1.json`.
+
+GitHub command shapes, authorization behavior, and supported pull-request
+operations are documented in [`github.md`](github.md). Rust Core performs no
+network or credential I/O for these commands.
+
+`git.watchContext` accepts `{ "root": string }`. When `root` is not inside a
+Git repository, it returns `null`. Otherwise it returns
+`{ "repositoryRoot": string, "gitDirectory": string, "gitCommonDirectory": string }`;
+all three fields are absolute filesystem paths.
+
+`git.pullRequestContext` accepts `{ "root": string }` and returns
+`currentBranch`, `suggestedBaseBranch`, `suggestedPublishBranch`,
+`requiresPublish`, `detached`, and `hasUncommittedChanges`. For detached
+worktrees, Core uses the worktree HEAD reflog's oldest commit and refs pointing
+at that commit to suggest the branch from which the worktree started. For a
+named branch, `requiresPublish` remains true until its current HEAD is present
+on the same branch under `origin`, because GitHub repository identity is also
+resolved from `origin`.
+
+`git.command` accepts `{ "root": string, "arguments": string[], "input": string? }`.
+Arguments are passed directly to the Git executable without a shell. A
+successful process launch returns `{ "arguments": string[], "output": string,
+"stdout": string, "stderr": string, "exitCode": number, "invocations":
+GitCommandInvocation[], "operationError": CoreError? }` even when Git exits
+non-zero. `GitCommandInvocation` is `{ "arguments": string[], "stdout": string,
+"stderr": string, "exitCode": number }`. The top-level `arguments`, streams,
+and exit code always equal the final invocation for compatibility, and `output`
+is that invocation's `stdout` followed by `stderr`; `invocations` records every
+subprocess in execution order. Validation, process-start, and workspace failures
+that occur before Git starts use the standard error envelope. If a follow-up
+validation or probe fails after at least one subprocess was recorded, the
+response retains the invocation trace and includes the failure as
+`operationError`.
+
+`git.command` and typed Git writers share the repository's write lease, including
+linked worktrees. A competing request fails with `invalid_request` while a writer
+is active; it does not wait behind a mutex outside its cancellation deadline.
+
+Git requests may include optional envelope metadata `gitExecution`:
+`{ executable?: string | null, interactive?: boolean, useCredentialHelper?: boolean,
+fetchDefaults?: GitFetchOptions, detailedFetch?: boolean, source?: "user" | "background" | "unknown" }`. Defaults are PATH,
+noninteractive, helper enabled, normal Fetch defaults, and legacy Fetch results.
+An executable must be an absolute native path to Git 2.31 or newer. Interactive
+commands require an event receiver. These values are request-scoped, including
+nested requests, and never implicitly persist. The macOS application opts
+into detailed Fetch and supplies its application settings snapshot.
+
+`git.fetchPlan` accepts `{ options?: GitFetchOptions, root?: string }`. Options are
+`{ remote?: string | null, prune?: boolean, submodules?: "inherit" | "no" |
+"onDemand" | "yes", tags?: "inherit" | "all" | "none" | "prune" }`. It returns
+`{ options, arguments, commands?: string[][] }`. Without `root` the operation is
+pure. With `root`, commands expand into sorted enabled remotes, using the same
+resolver as detailed execution. `remote.<name>.skipFetchAll` is respected when
+fetching all remotes, using Git's boolean parser: a valueless key is true, an
+explicit empty value is false, and nonzero numbers are true. Invalid boolean
+values fail preflight rather than silently enabling a remote. A selected name
+must exist; URLs and argument text are not
+accepted as remote names. An empty enabled set is an explicit error.
+
+Defaults are all remotes, pruning enabled, and inherited submodule/tag policy.
+Tag modes map to no override, `--tags`, `--no-tags`, or `--prune-tags`; tag pruning
+requires `prune: true`. `git.write` with `operation: "fetch"` accepts optional
+`fetchOptions`. Supplied one-time values override repository `macidea.fetch.*`
+preferences, which override `gitExecution.fetchDefaults`. Unknown fields and
+Fetch options supplied to another mutation are rejected. With `detailedFetch`,
+individual remote errors preserve partial successes and an `operationError`
+summarizes failure; legacy clients retain one `fetch --all` invocation.
+
+All captured non-config invocations get named temporary presentation policy
+through appended `GIT_CONFIG_COUNT` entries: `color.ui=false`,
+`core.quotepath=false`, `log.showSignature=false`. Helper reset is appended only
+when the supplied preference disables helpers or an explicit authentication
+retry selected it. Config commands are exempt so provenance is not obscured.
+Fetch's existing explicit flags remain in the argument vector for compatibility.
+`LC_ALL=C`, pager suppression and no terminal prompting are child-local policy.
+Transfer progress is requested explicitly. No config file is implicitly modified.
+
+`git.remoteUrl` accepts `{ root, remote }` and returns `{ url: string | null }`.
+It uses the internal configuration-read path: a missing key is successful and
+produces no command row. Invalid requests and real access/executable failures
+remain structured errors. The configured value is used for repository discovery;
+it is not console output. See `shared/fixtures/git/remote-url-v1.json`.
+
+`git.executionInspect` takes `{ root, scope?: "local" | "global" }`, default local.
+It returns `{ executable, version, scope, entries, fields, temporaryConfig,
+fetchOptions, fetchError, fetchSources, credentialHelperEnabled,
+interactiveAuthentication }`. Entries are `{ key, value, scope, origin, effective }`
+in Git precedence order, limited to relevant configuration and redacted. Fields
+are `{ key, choices: string[], configuredValues: string[] }` from the selected
+file without expanding includes. Fetch source values are `{ scope, origin }`
+per preference; application sources have null origins. Invalid repository
+preferences return null `fetchOptions` and a structured `fetchError`.
+
+`git.executionConfigure` adds `{ key, value: string | null, expectedValues:
+string[] }` to the same request. It permits `fetch.prune`, `fetch.prunetags`,
+`fetch.recursesubmodules`, `pull.rebase`, `pull.ff`, `push.default`,
+`credential.usehttppath`, and local-only `macidea.fetch.prune`,
+`macidea.fetch.submodules`, `macidea.fetch.tags`, using the advertised choices.
+Null removes the selected file's override. An optimistic expected-values check
+rejects a detected intervening edit, then one Git config transaction runs under
+MacIDEA's repository write lease. It is not an atomic CAS against external writers.
+The returned snapshot reflects the saved state. No arbitrary script/argument
+setting is editable through this command.
+
+`git.authRespond` takes `{ requestId: string, answer: string | null }` and returns
+`{ accepted: boolean }`. Opaque IDs are invocation-owned, unguessable and single
+use; stale or invalid answers return false. Answers are bounded to 8 KiB without
+NUL/newlines. Null cancels the challenge. Hosts also cancel its owning operation
+when the user cancels the dialog. An event with `retry: true` requires the exact
+answer `"retry"` to repeat the failed transfer with helper bypass, at most three
+total attempts. The AskPass C ABI is called only in the child app's early helper
+mode. Credential answers are never copied into events or settings.
+
+See `shared/fixtures/git/{fetch-plan,execution-events,execution-policy}-v1.json`
+and [Git execution and project console](../../docs/architecture/git-execution-and-project-console.md).
+
+The additive `macidea_core_execute_json_with_events(request, callback, context)`
+C ABI and Rust `execute_json_with_events` API deliver sanitized Git diagnostics
+while the existing synchronous request runs. Event strings are borrowed only
+for the callback; clients must copy them before returning. Callbacks are serial
+on the caller's worker thread and complete before the final response returns.
+Callbacks may synchronously call Core, for example to answer `git.authRespond`.
+Nested requests do not inherit the outer observer; they can install a separate
+observer explicitly. Returning from a nested request restores the outer request's
+event identity, cancellation registration, and absolute deadline.
+No arbitrary environment values, authentication answers or command stdin are emitted.
+The named nonsecret temporary configuration is explicit diagnostic metadata.
+
+Each event has `operationId` and `type`:
+
+| Type | Additional fields |
+| --- | --- |
+| `requestStarted` | none; cancellation is registered before delivery |
+| `started` | `invocationId`, `workingDirectory`, `arguments`, nullable resolved `executable`, `temporaryConfig` key/value pairs, `displayArguments`, `globalArguments`, `source` |
+| `output` | `invocationId`, `stream` (`stdout`/`stderr`), `text`, `progress`, `truncated`, optional `progressDetails` (`stage`, nullable `percent`, `completed`, `total`) |
+| `finished` | `invocationId`, nullable `exitCode`, monotonic `durationMilliseconds`, nullable `error`, `expectedExit` |
+| `requestFinished` | nullable `error`, including failures before a child started |
+| `authentication` | `requestId`, `prompt`, `secret`, `attempt`, optional `retry`, `workingDirectory` |
+| `remoteResult` | `remote`, `succeeded`, nullable structured `error`, updated/deleted reference lists and counts, `referencesTruncated`, `referencesAvailable` |
+
+`invocationId` is scoped to the request. `workingDirectory` is a native
+absolute-path diagnostic, not a shared workspace identifier. Arguments/output
+are redacted diagnostics; preview alone is not proof of process startup. An
+unknown exit status remains null. A failed start may produce `finished` without
+`started`; consumers must not fabricate an executed command from that event.
+Native journals track `requestStarted` separately from visible command records.
+The native receiver retains the originating request directory so a failure before
+`started` can be shown as an unconfirmed request with no fabricated arguments or
+exit code. Successfully completed internal queries still produce no history row.
+A request-start event must not allocate a placeholder or consume command-history capacity. Clearing
+history suppresses late invocations from requests already in preflight, while
+started operations remain cancellable until `requestFinished`, even after their
+text is cleared. See `shared/fixtures/git/console-lifecycle-v1.json`.
+Console presentation entries include an optional `notice`: `waitingForOutput`,
+`completedWithoutOutput`, or `fetchUnchanged`. Native hosts localize this as a
+status line, separate from retained Git stdout/stderr and copied command output.
+Notices require empty retained output, no progress, no truncation and no failure.
+`fetchUnchanged` additionally requires a completed successful Fetch and a
+`remoteResult` with `succeeded: true`, `referencesAvailable: true`, and explicit
+zero `updatedReferenceCount` and `deletedReferenceCount`. Missing counts must not
+be treated as zero. Other successful empty results use `completedWithoutOutput`.
+
+`displayArguments` and `globalArguments` are additive console projections: the
+former starts at the subcommand, and the latter contains temporary configuration
+as `-c key=value` pairs followed by the original global argument prefix. Consoles
+fold contiguous `-c` pairs at their original positions; other global arguments
+stay visible. Raw `arguments` remain authoritative for copying and diagnostics. Older events without projections retain their legacy display.
+Visible workflow commands and explicit `git.command` requests produce execution
+events. Internal read-only queries remain silent in the console while retaining
+normal workflow capture and result semantics. Missing optional config values retain their
+actual exit 1 with `expectedExit: true`; only the executing workflow can mark that
+normal result. Other nonzero exits and request errors remain failures. The
+`remoteResult` event carries the transfer's `invocationId` so later inspection
+queries cannot acquire its summary. Final command response semantics remain unchanged.
+
+A complete line is redacted before publication. Native diagnostic limits are
+16 KiB per line, 512 KiB raw diagnostic input and 4,096 output events per
+invocation. Limits produce an omission record without suppressing completion.
+Raw parser capture has an independent 32 MiB per-stream bound and fails on
+overflow. See `shared/fixtures/git/execution-events-v1.json`.
+
+`git.write` accepts a typed mutation request. Its required `operation` values are
+`stage`, `unstage`, `discard`, `discardAll`, `stageAll`, `commit`, `ignore`, `exclude`, `excludePatterns`, `unexcludePatterns`, `cherryPick`, `revert`,
+`reset`, `undoCommit`, `editCommitMessage`, `deleteCommit`, `squashCommits`, `createBranch`, `publishBranch`,
+`renameBranch`, `setUpstream`, `unsetUpstream`, `deleteBranch`, `updateBranch`, `merge`, `rebase`, `createWorktree`,
+`removeWorktree`, `lockWorktree`, `unlockWorktree`, `repairWorktrees`, `pruneWorktrees`,
+`fetch`, `pull`, `push`, `checkout`, `checkoutAndRebase`, `checkoutRevision`, `clone`, `stashPush`,
+`stashApply`, `stashPop`, `stashDrop`, `deleteRemoteBranch`, `operationContinue`,
+`operationAbort`, `operationSkip`, `createTag`, and `deleteTag`. Optional fields are `paths`, `reference`, `referenceKind`,
+`gitReference`, `revision`, `revisions`, `name`, `message`, `remote`, `destination`, `mode`,
+`includeUntracked`, `checkout`, `amend`, `force`, `pushTags`, `expectedPush`, `autoStash`,
+`worktreeMode`, `noCheckout`, and `expectedState`. The four history actions require the reviewed `expectedState`
+described below; earlier unreviewed history-write callers must migrate.
+
+The core validates pathspecs, revisions, branch names, references, reset modes,
+stash references, and operation-specific required fields before invoking Git.
+`setUpstream` requires a typed remote `gitReference` and passes its complete
+`refs/remotes/*` identity to Git, so a same-named local branch cannot make the
+upstream ambiguous. `createWorktree` accepts `worktreeMode` values `newBranch`
+(the backward-compatible default), `existingBranch`, and `detached`.
+`newBranch` requires `name` and a typed `gitReference`, with an optional
+`revision` override. A remote base without a revision override uses one
+`git worktree add --track -b` mutation so creation and tracking have one Git
+outcome. Explicit revisions resolve to immutable OIDs and use `--no-track`;
+local and tag bases also use `--no-track`, independently of
+`branch.autoSetupMerge`. `existingBranch`
+requires a typed local branch and rejects `name` and `revision`; it passes the
+validated branch identity without `-b`, leaving Git to reject an already
+occupied branch. `detached` rejects `name` and requires a typed reference or
+`revision` (the latter takes precedence), resolves it to an immutable commit,
+and uses `--detach`. Independent `noCheckout: true` adds `--no-checkout` in
+every mode; its default is false, and legacy `checkout` does not control
+worktree file population. Examples are in
+`shared/fixtures/git/worktree-creation-v1.json`. Worktree mutations re-read Git's
+registered list and reject arbitrary paths. Removal rejects the current,
+primary, or locked worktree; dirty worktrees require an explicit `force` value.
+`repairWorktrees` refreshes administrative links after a repository or worktree
+has moved. `pruneWorktrees` removes registrations whose checkout is already missing and
+does not recursively delete an arbitrary directory.
+
+`updateBranch` requires a typed, non-current local `gitReference`. Core resolves
+that branch's configured remote upstream and performs an atomic Fetch that
+refreshes the remote-tracking ref and fast-forwards the local branch without
+switching HEAD. Git rejects diverged branches and branches checked out by any
+worktree, so the operation cannot discard local commits or mutate another active
+checkout.
+Successful process launch returns `{ "arguments": string[], "output": string,
+"stdout": string, "stderr": string, "exitCode": number, "invocations":
+GitCommandInvocation[], "operationError": CoreError?, "stashRestore":
+GitStashRestore?, "historyRewrite": GitHistoryRewriteResult?, "warnings": GitOperationWarning[] }`
+even when Git exits non-zero.
+`GitOperationWarning` is `{ "code": string, "message": string, "details"?: string }`
+and reports a non-fatal follow-up failure after the requested mutation already
+succeeded. Platform clients must retain the successful operation outcome while
+presenting the warning. The top-level process fields
+normally describe the final subprocess, and `output` is that subprocess's
+`stdout` followed by `stderr`. `invocations` records every Git subprocess for
+composite operations such as `discardAll` and Smart Checkout in execution
+order; each item contains the exact argument vector (excluding the executable
+name), separate streams, and exit code. A follow-up validation or probe failure
+after Git has started is returned in `operationError` alongside the retained
+trace. A stash restore conflict is a logical operation failure represented by
+`stashRestore`, even when a later diagnostic invocation exits successfully.
+Consumers must therefore consider `operationError` and `stashRestore` in
+addition to the compatibility `exitCode`. The shared compatibility fixtures are
+`shared/fixtures/git/command-response-v1.json` and
+`shared/fixtures/git/command-error-response-v1.json`. Invalid arguments found
+before any Git subprocess use the standard `invalid_request` error envelope.
+`checkout` uses `referenceKind` values
+`local`, `remote`, or `tag`; `clone` uses `remote` as its source and
+`destination` as its target path. `publishBranch` validates `name`, creates
+and checks out that branch at a detached HEAD when needed, then pushes it with
+an upstream. If the push fails, the local branch is intentionally retained so
+the user can fix credentials or connectivity and retry without losing commits.
+
+`git.pushPreview` accepts `root`, an optional complete local `gitReference` or
+legacy `reference`, an optional bounded `limit`, and `pushTags`. It returns `localBranch`,
+`localHead`, `remote`, `remoteBranch`, nullable `remoteTrackingOid`, nullable
+`upstream`, exact reviewed `tags`, `commits`, and `hasMore` using
+`shared/fixtures/git/push-preview-v1.json`. The push destination follows
+`branch.<name>.pushRemote`, then `remote.pushDefault`, the configured upstream
+remote, `branch.<name>.remote`, and finally `origin` or the first configured
+remote. A destination without a fetched tracking reference previews commits not
+reachable from that remote. A reviewed `push` mutation sends these resolved fields
+back as `expectedPush`; Core rejects a stale local tip, destination, or tracking OID
+before starting Git. `force` binds `--force-with-lease` to the reviewed destination
+OID when `expectedPush` is present, and Core also validates the reviewed tag
+identities; `pushTags` accepts `none`, `all`, or `reachable`
+and maps to no tag option, `--tags`, or `--follow-tags` respectively. Legacy push
+callers may omit `expectedPush`. A reviewed push uses the preview's immutable
+`localHead` OID as the refspec source, so a repository change after validation
+cannot add unreviewed commits to the operation. Because Git cannot infer an
+upstream from an OID source, Core explicitly configures the reviewed local
+branch after a successful first push.
+
+New reference-based workflows send `gitReference` as `{ "fullName": string,
+"shortName": string, "kind": "local" | "remote" | "tag" }`. Core verifies
+that all three fields describe the same namespace and validates the full ref
+with Git. The legacy `reference` and `referenceKind` fields remain accepted for
+existing platform calls. `checkoutAndRebase` requires a local or remote branch
+reference and a completely clean worktree; Core records the current local
+branch before switching and rebases the checked-out branch onto that original
+branch. A dirty tree or detached HEAD is rejected before checkout begins. When
+remote checkout finds an existing same-named local branch, Core uses it only if
+its configured upstream is the selected complete remote reference.
+
+`pull` without an explicit reference retains current-upstream behavior. An
+explicit remote reference may use either the preferred `gitReference` shape or
+the legacy `reference` plus `referenceKind: "remote"` fields. Core validates and
+safely splits `refs/remotes/<remote>/<branch>` against configured remote names,
+then invokes pull with the explicit remote and branch using `mode` `ffOnly`,
+`merge`, or `rebase`. Platforms must not parse the remote reference or construct
+these Git arguments themselves.
+
+`deleteRemoteBranch` requires a complete remote `gitReference`. Core resolves
+the configured remote with longest-prefix matching and invokes a structured
+remote branch deletion; platforms must not split `shortName` themselves.
+
+When `commit` includes `paths`, Core stages the complete working-tree state of
+those paths, including untracked files and deletions, then commits only those
+paths. Other paths already present in the index remain staged and are not part
+of the new commit. Core checks conflict markers after preparing that final
+snapshot in an isolated temporary index initialized from the operation's HEAD
+tree. The real index is not changed on any
+staging, validation, hook, signing, or commit failure; successful commits
+reconcile only the selected paths, preserving unrelated staging created while
+the operation ran. Selected paths used to prepare and reconcile the snapshot
+are passed to Git over NUL-delimited stdin with `--pathspec-from-file`, avoiding
+platform command-line limits and preserving rename source/destination identity.
+`git.diff` accepts `worktreeSnapshot: true` to review that same complete
+working-tree snapshot against `HEAD` through an isolated temporary index. This
+mode includes staged, unstaged, untracked, deleted, and same-path recreated
+files without reading or mutating the real index and cannot be combined with
+other diff reference modes.
+A `commit` request without `paths` retains
+the legacy behavior of committing the existing index. `ignore` appends root-anchored patterns to the
+repository's top-level `.gitignore`; `exclude` appends the same patterns to the
+worktree-aware Git metadata path for `info/exclude`. Both ignore operations
+preserve existing content, escape Git pattern characters, de-duplicate rules,
+and interpret a trailing `/` as a directory rule. `excludePatterns` and
+`unexcludePatterns` mutate exact literal lines in that same worktree-aware
+`info/exclude` file without root-anchoring or escaping, so caller-provided
+patterns such as `.local-artifact` can be added or removed once. Existing lines are
+compared as stored raw bytes, including leading and trailing whitespace and
+non-UTF-8 content; a leading space is a different Git ignore rule and is neither
+treated as a duplicate on add nor removed as the same rule. Unrelated lines keep
+their original bytes; add appends without rewriting the existing file, and
+remove rebuilds from the original line bytes and terminators rather than
+decoding the file as UTF-8. Request values are trimmed and rejected when empty or
+when they contain NULs or line breaks. Remove is a no-op when managed lines are
+absent. A non-repository root fails with `invalid_request` / `Not a Git
+repository`.
+
+`editCommitMessage` rebuilds the selected commit and its later first-parent
+descendants with the new `message`. `squashCommits` requires at least two
+distinct, contiguous `revisions`, uses the newest selected tree, and rebuilds
+later descendants. Both preserve commit author and committer attribution and
+atomically update the checked-out branch reference. `deleteCommit` drops a
+non-root commit and replays later commits; deleting HEAD resets to its parent.
+All three operations reject a dirty worktree, detached HEAD, an active Git
+operation, a target outside the current branch's first-parent chain, a rewrite
+range containing a merge commit, or any rewritten commit reachable from
+`refs/remotes`. They also reject any signed commit in the affected range, so
+the existing unsigned `commit-tree` execution cannot silently strip a signature.
+Their complete messages must be UTF-8. Root-commit message edits and squash
+ranges that include the root remain supported; root deletion is rejected.
+
+`undoCommit` accepts one `revision` that must resolve to the checked-out local
+branch's HEAD with exactly one parent. It atomically moves that branch to the
+parent while preserving the index bytes and working files, including existing
+staged, unstaged, and untracked edits. It rejects root and merge commits,
+detached HEAD, unresolved conflicts, an active Git operation, and a HEAD known
+to be reachable from remote-tracking refs. Undo may preserve a signed HEAD
+because it moves a ref without reconstructing or modifying that commit object.
+
+Native interactive rebases use the dedicated preview/start/session/control
+contract in [git-rebase-session.md](git-rebase-session.md). The base selected
+for “Rebase from Here” remains unchanged; only its successors are rewritten.
+
+`git.historyRewritePreview` accepts `{ "root": string, "operation": string,
+"revisions": string[] }` for those four operations. It returns `operation`,
+`allowed`, `blockers` (`{ "code": string, "message": string }[]`), nullable
+`branch` and `head`, `selectedCommits`, `affectedCommits`, `suggestedMessage`,
+and nullable `expectedState`. Each commit has a full `hash`, `parents`, and its
+complete, untrimmed `message`; both commit lists are oldest first, independently
+of UI sorting, filtering, or pagination. Squash's suggested message combines
+all selected messages in that order. The preview permits at most 1000 affected
+commits; an out-of-range selection is explicitly blocked rather than truncated.
+`affectedCommits` covers later descendants whose OIDs change as well as the
+selection. Remote reachability uses local `refs/remotes`, including descendants;
+it is not a live server claim that a commit has never been published.
+
+An actionable preview contains `expectedState` as `{ "branch": string,
+"head": string, "stateToken": string, "operation": string, "revisions": string[] }`.
+Callers return this object unchanged in `git.write`, using its selected full
+OIDs in the normal `revision` or `revisions` fields. The optional edited
+`message` is separately validated without silently trimming its contents.
+Core normalizes subdirectory roots to the repository root. Its opaque token
+covers checkout identity and symbolic HEAD, local/remote/tag refs, exact index
+contents, working-file diffs, untracked-file contents, and active operation
+state. Core repeats eligibility and snapshot checks before preparation and
+again before the expected-OID ref update. Changed previews fail with
+`invalid_request` and a stale-preview message. Typed Git writers, including
+index patch operations, share a repository-wide in-process lease across linked
+worktrees; external Git writers remain subject to snapshot and OID checks.
+
+Before altering the branch, Core creates a persistent ref beneath
+`refs/macidea/history-recovery/` at the original HEAD. Its reflog records the
+operation, original branch and HEAD so the point remains attributable after a
+process restart. At most the newest 20 recovery refs are retained after
+successful cleanup; cleanup failure is explicit. These internal refs are
+excluded from ordinary reference lists and unfiltered Git history, including
+decorations. A host can use the recovery OID/ref with the existing `createBranch`
+operation to preserve or inspect the old history without resetting working files.
+
+After a recovery point exists, the response retains `historyRewrite` as
+`{ "operation": string, "branch": string, "originalHead": string, "newHead":
+string | null, "recoveryReference": string, "mutationApplied": boolean,
+"outcomeKnown": boolean, "worktreeRefresh": "notNeeded" | "ready" | "failed" }`.
+`newHead` is the prepared target when one exists, even if its installation failed.
+`mutationApplied` is true only after successful installation or observation;
+when interrupted outcome inspection also fails, `outcomeKnown` is false and
+the user must inspect recovery before retrying. Clients must not infer that
+nothing happened from a cancellation or generic error. Drop replays against an
+isolated index before moving the ref; replay failure leaves real checkout state
+unchanged. After a successful ref update, a guarded two-tree checkout refresh
+does not move HEAD again. Refresh failure yields `git_worktree_refresh_failed`
+while preserving `mutationApplied: true` and the recovery point. For these
+structured responses, compatibility process fields describe the authoritative
+mutation result instead of a later recovery-cleanup subprocess; diagnostics
+remain available in `invocations`, `operationError`, and `warnings`.
+The compatibility fixture is `shared/fixtures/git/history-rewrite-v1.json`.
+
+`createTag` uses `name` for the new tag, `revision` as its target commit or
+revision, and an optional `message`: when the field is present (including an
+empty value), it creates an annotated tag (`git tag -a`); an absent field
+creates a lightweight tag. UI callers trim new user-entered messages. Core
+passes the supplied annotation with verbatim cleanup so restore preserves
+CRLF and trailing blank lines, and an explicit empty value preserves an empty
+annotated tag. Tag names must satisfy the `git check-ref-format` refname rules and must not
+begin with a dash; `shared/fixtures/git/tag-names.json` pins the boundary cases
+for Core and host-side validation. Before invoking Git, `createTag` probes the
+repository so a duplicate tag (`A tag named '<name>' already exists`) and an unresolvable
+non-commit target (`Could not resolve tag target '<rev>'`) fail with stable
+`invalid_request` messages instead of localized Git output. `deleteTag` uses
+`name` and removes `refs/tags/<name>`; a missing tag fails with
+`The tag '<name>' does not exist`. On success the response carries a
+structured `tagDeletion` record — `{ "name": string, "deletedTarget": string,
+"kind": "lightweight" | "annotated", "message": string? }` — where
+`deletedTarget` is the peeled commit the deleted ref resolved to and
+`message` is the original annotation with its line breaks preserved. Hosts
+can rebuild the tag by replaying `createTag` with `name`, `deletedTarget`,
+and `message`; the tagger identity and timestamp are intentionally not
+preserved. Deletion supplies the observed unpeeled object ID to `update-ref`,
+so a concurrent force-update fails atomically instead of deleting new state and
+returning a stale recovery target. `deleteBranch` applies the same expected-OID
+guard after checking the branch is fully merged and not checked out, then
+on success, carries a structured `branchDeletion` record —
+`{ "name": string, "deletedTarget": string }` — so hosts can offer to
+recreate the branch at its previous commit; a missing branch fails with
+`The branch '<name>' does not exist`. If the ref deletion succeeds but branch
+configuration cleanup fails, the response contains both `branchDeletion` and a
+`branch_config_cleanup_failed` warning; hosts must preserve the Restore action while surfacing the
+cleanup diagnostic.
+
+`operationContinue`, `operationAbort`, and `operationSkip` inspect Git metadata
+to select the active merge, rebase, cherry-pick, or revert instead of accepting
+an operation kind from the caller. Continue is rejected while conflicted paths
+remain, and skip is supported only for a rebase. All three return the normal
+Git process result when Git is invoked;
+an absent or unsupported operation state uses the `invalid_request` envelope.
+
+`git.checkoutPreflight` accepts `{ "root": string, "reference": string }` or
+the preferred `{ "root": string, "gitReference": GitReference }` shape and
+returns `{ "blockingPaths": string[] }`. The sorted, de-duplicated result
+contains tracked paths that are both locally modified and different between
+HEAD and the target, plus untracked paths that the target reference tracks.
+
+`git.pullPreflight` accepts `{ "root": string }` and returns `upstream` as a
+string or `null`, numeric `ahead` and `behind` counts, `diverged`, and
+`hasLocalChanges`. It reads the existing tracking reference without fetching;
+`diverged` is true only when both counts are non-zero. `hasLocalChanges` checks
+tracked changes and excludes untracked files. A branch with no configured
+upstream returns `null`, zero counts, and false for both booleans.
+
+`git.integrationPreflight` accepts either `reference` or `gitReference` with
+`root` and `operation`, where `operation` is `merge`, `rebase`, `cherryPick`,
+or `revert`. It returns sorted, de-duplicated `blockingPaths` and
+`blocksEntirely`. Merge, cherry-pick, and revert report only dirty tracked paths
+that overlap files the operation would write. Rebase reports every dirty
+tracked path and sets `blocksEntirely` to true when that set is non-empty.
+
+`git.conflictMarkers` accepts `{ "root": string }` and returns
+`{ "paths": string[] }`. Paths are sorted and de-duplicated staged text files
+whose staged content has a line beginning with an opening, closing, or diff3
+conflict marker. A bare
+`=======` line is not treated as a conflict marker.
+
+`git.operationState` accepts `{ "root": string }` and returns `kind`,
+`reference`, `step`, `total`, and sorted, de-duplicated `conflictedPaths`.
+`kind` is an empty string when no operation is active; otherwise it is `merge`,
+`rebase`, `cherryPick`, or `revert`. `reference`, `step`, and `total` are
+nullable, and the progress counters are populated only for a rebase. State is
+read from Git's own metadata, so operations started outside MacIDEA are reported.
+
+`git.diff` accepts `root`, `pathspecs`, optional `reference`, `gitReference`,
+`targetGitReference`, or `commit`, plus `emptyTreeBase` for a legacy target
+reference whose comparison must begin at the repository's object-format-specific empty tree,
+`staged`, `untracked`, `contextLines`, and `ignoreAllWhitespace`, and returns `{ "patch": string, "rows": [],
+"hunks": [] }`. Rows contain one-based `oldLine`/`newLine` values where
+available, `left`/`right` text, a `kind` (`context`, `changed`, `addition`,
+`removal`, or `information`), and an optional `hunkID`. For `context` and
+`information` rows both sides carry identical text, so `right` is omitted and
+clients must fall back to `left`. Hunk entries contain their header and the
+patch text needed for partial apply; rows are not duplicated per hunk, so
+clients group `rows` by `hunkID` instead.
+New reference-tree workflows use `gitReference`; Core validates its full
+identity before constructing the diff invocation. When `targetGitReference` is
+present, Core validates both complete identities and constructs the two-ref
+range. The legacy `reference` field remains available for existing revision and
+range comparisons.
+
+`git.comparison` accepts `root` plus the same `reference` or `gitReference` /
+`targetGitReference` forms and returns the deterministically ordered changed
+files. Platforms must not construct a two-ref range themselves.
+`git.apply` accepts `root`, `patch`, and `mode`; supported modes are `stage`,
+`unstage`, `discard`, `restoreIndex`, `worktree`, `restoreIndexCheck`, and
+`worktreeCheck`. The two `*Check` modes only test whether the reverse patch
+already applies, so Shelf restoration can be retried after a partial failure.
+It returns the normal Git process result. `restoreIndex` applies a saved
+index patch to both the index and worktree; `worktree` applies only to the
+worktree. Pathspecs must be workspace-relative and must not contain absolute
+paths or `..` components.
+
+`git.history` accepts `root`, an optional full `reference`, and `limit` (the
+core clamps it to `1...5000`). It remains the compatibility command that
+combines `git.references` with the first `git.historyPage`. New clients use
+`git.references` with `{ "root": string }` and request commits separately with
+`git.historyPage` using `root`, optional full `reference`, nullable opaque
+`cursor`, `limit`, and optional `order` (`"topo"` or `"date"`). Omitted
+`order` preserves the original `git log --topo-order` behavior. `"date"` uses
+`git log --date-order`: committer date descending whenever the child-before-
+parent constraint permits, independently of the displayed author date. macOS
+requests date order for the log page and repository graph; existing clients
+retain topology order. A cursor is bound to its root, reference, and order;
+continuations must repeat the same order. A mismatched order returns
+`invalid_request` without consuming the cursor. The portable request example is
+`shared/fixtures/git/history-page-date-request-v1.json`.
+The first request omits `cursor`; each later request
+returns the prior page's `nextCursor`. Core keeps one bounded, backpressured
+`git log` stream behind that cursor and clamps the stream to the first 5,000
+commits, so later pages continue traversal instead of replaying earlier commits.
+A history page returns `commits`, nullable `nextCursor`, and `hasMore`. Clients
+call `git.historyCursorClose` with `root` and `cursor` when abandoning an
+unfinished stream, and discard and close a late page when its repository,
+selected reference, or owning `operationId` is stale. Core also expires idle
+cursors and caps the number of live streams. Commit parents are explicit so
+clients can render merge topology without re-parsing Git output. The optional
+effective `userName` and `userEmail` returned by `git.references` let clients
+implement a stable `me` filter without guessing from recent commits. Each
+reference includes `peelsToCommit`; hosts use it to disable commit-only
+actions for legal tree/blob tags before the user reaches a failing mutation.
+Each local
+reference with an upstream also returns numeric `ahead` and `behind` counts
+against that fetched remote-tracking reference. References without an upstream,
+remote references, and tags return zero for both fields. Portable examples are
+`shared/fixtures/git/references-response-v1.json` and
+`shared/fixtures/git/history-page-response-v1.json`.
+
+For compatibility, a request that explicitly contains the deprecated numeric
+`offset` field still uses the bounded offset implementation and returns
+`nextOffset`; it honors the same optional `order`. New clients must omit
+`offset`; repository size does not select
+between the two protocols.
+
+`git.commit` accepts `root` and a revision, returning one `commit` object.
+`git.blame` accepts `root` and a workspace-relative `path`; its line numbers
+are one-based and author timestamps are Unix seconds.
+
+`workspace.search` accepts `maxResults` for a total result cap. Callers that
+need separate buckets may also provide `maxFileResults` and
+`maxContentResults`; each category is capped independently and the total cap
+still applies.
+
+`workspace.searchEverywhere` uses the same query options and visibility fields,
+and additionally accepts `maxSymbolResults`. Results are ordered as file,
+type, symbol, and content matches. Type and symbol results cover Go, Rust,
+Python, Java, JS/TS, and C-family sources and include a one-based line,
+`symbolName`, and the matching source line in `preview`.
+
+`workspace.documentSymbols` accepts `{ "path": string, "source": string }` and
+returns deterministically ordered offline document symbols (`name`, `kind`,
+one-based `line`) extracted by the same language-aware scanner used by
+`workspace.searchEverywhere`. Hosts use it as an instant, zero-process fallback
+for Structure outlines and editor symbol breadcrumbs before an LSP server is
+ready or when a server does not advertise `documentSymbolProvider`.
+
+Case-insensitive literal search and replacement use Unicode simple case
+folding, as provided by the existing Rust regex engine. This includes Kelvin
+sign, long s, and final sigma equivalents; it does not perform locale-specific
+Turkish I conversion or multi-character full folding such as sharp s to `ss`.
+Match ranges always refer to the original UTF-8 text, not a case-converted copy.
+Literal queries escape regex metacharacters and literal replacement text never
+expands `$` captures. Literal whole-word boundaries inspect adjacent original
+characters using the existing ASCII letters/digits/underscore/dollar definition;
+regex queries retain their own boundary and capture semantics. The shared
+regression matrix is `shared/fixtures/search/unicode-replacement-v1.json`.
+
+The lowercase trigram index is only a candidate filter. For case-insensitive
+ASCII queries it additionally includes indexed files containing non-ASCII text,
+even if a trigram posting is absent, before performing exact matching. File
+updates and deletions update this property together with the indexed contents.
+
+`workspace.replacePreview` accepts `root`, `query`, `replacement`, the same
+query options, optional workspace-relative `paths`, optional `textOverrides`
+keyed by relative path, and visibility fields. A legacy request without `scope`
+retains its historical behavior: an empty `paths` list searches the project;
+legacy results omit the new snapshot and completion fields.
+
+New Find/Replace callers send one explicit `scope`:
+
+- `{ "kind": "project" }`: visible project candidates plus editor overrides.
+- `{ "kind": "directory", "path": "src" }`: filter beneath `src` without
+  changing the workspace root; an empty directory path means the workspace root.
+- `{ "kind": "files", "paths": ["src/main.go"] }`: the exact file set, sorted
+  and deduplicated. An empty set returns immediately without indexing/matching,
+  including when overrides exist. Explicit files honor the file mask and bypass
+  visibility exclusions, as required for captured open documents.
+
+Scope paths must be normalized, workspace-relative paths. Unknown scope fields,
+escaping paths, and nonempty legacy `paths` combined with `scope` are rejected.
+All overrides participate before candidate matching; a buffer replaces the disk
+version rather than supplementing it. Unreadable/unindexed content is inspected
+rather than being assumed to contain no matches. Only an exactly empty query is
+empty; leading/trailing whitespace is significant. The Rust regex engine owns
+validation and emits `parse_failed` with its explanation in `error.details`.
+Matching is line-based; cross-line expressions are not supported.
+
+`purpose` is `replace` (default) or `search`. Search permits read-only targets;
+replacement refuses read-only files and hardlinks. Both reject symbolic-link
+components. Missing paths with captured editor text can be previewed; a later
+transaction must validate whether that document still exists and is editable.
+The preview does not authorize a write or replace native commit-time checks.
+
+Scoped results include `status: "complete" | "incomplete"`, `files`, and optional
+`issues: [{ path?, code, message }]`. Each returned file contains `path`, line
+`matches`, exact `sourceText`, full `replacementText`, and `edits` with stable
+`id`, one-based source `line`, zero-based `utf16Start`, `utf16Length`, and `newText`. Edits refer to the
+unchanged source, including zero-length matches. Source identity is an exact
+UTF-8 byte comparison, preserving BOM, CRLF, final newlines, and Unicode
+normalization; Swift canonical String equality is insufficient.
+
+The scoped policy caps inspected files at 1,000, occurrences at 10,000, each
+source file at 2 MiB, replacement input at 64 KiB, total source at 16 MiB, and
+replacement/line/edit output at 16 MiB. Exceeding a budget reports
+`previewBudgetExceeded` and `incomplete`, never a complete truncated scope.
+Read, decoding, and eligibility failures remain distinct issues. Cancellation
+and timeouts use the error envelope. The host may display partial search results
+with an incomplete indicator; **Apply must reject any incomplete preview**.
+The shared scope/bridge matrix is
+`shared/fixtures/search/scoped-preview-v1.json`; the Unicode matrix also exercises
+scoped previews. All previews are read-only. A source snapshot is a prerequisite
+for transactional Apply, not permission to feed stale output directly to
+`file.write`.
+
+`lsp.applyTextEdits` accepts `{ "text": string, "edits": [] }`, where each edit
+has an LSP range with zero-based `line` and UTF-16 `utf16Column` fields plus
+`newText`. Ranges are validated and overlapping edits return
+`invalid_request` with details `overlappingEdits`; invalid positions return
+details `invalidRange`. Successful responses return `{ "text": string }`.
+
+`lsp.plainSnippet` accepts `{ "value": string }` and returns `{ "text": string }`
+after removing LSP tab stops and replacing simple placeholder defaults such as
+`${1:name}` with `name`.
+
+
+`editor.lineEdit` applies one deterministic line-level transform. All offsets
+are UTF-16 code units so both hosts can feed the result straight into their
+text engines. The payload is `{ "operation": "toggleLineComment" |
+"duplicateLine" | "deleteLine" | "moveLineUp" | "moveLineDown" | "copyLineUp" |
+"copyLineDown", "source": string, "selectionStart": 0, "selectionLength": 0,
+"commentToken": "//" }`. `selectionStart` and `selectionLength` are clamped
+into the document. `commentToken` is required by `toggleLineComment` and
+rejected with `invalid_request` otherwise. The response is
+`{ "applied": true, "text": "...", "replacedStart": 0, "replacedLength": 9,
+"selectionStart": 8, "selectionLength": 0 }` where `text` replaces
+`[replacedStart, replacedStart + replacedLength)` and `selection` is the range
+to restore. `applied: false` with every other field omitted marks a legitimate
+no-op such as moving the first line up; callers must leave their text view
+unchanged and must not consume the keyboard shortcut.
+
+`editor.lineCommentToken` accepts `{ "identifier": "py" }` (case
+insensitive; the identifier may be a file extension, a file name including
+dotfiles such as `.env`, or a language id — extensions, dotfile basenames,
+and language ids share one table) and returns `{ "token": "#" }` or
+`{ "token": null }` for file types without a line comment token.
+
+`editor.foldRegions` accepts `{ "path": string, "source": string }` and returns
+`{ "foldRegions": [{ "startLine": number, "endLine": number, "kind": "imports" | "type" | "method" | "block" | "comment" }] }`
+using zero-based line numbers. It performs a single-pass O(N) lexical scan for
+Go (`import (...)`, structs/interfaces, functions, comment runs, raw strings),
+Rust (nested `/* /* */ */`, `use` blocks, raw strings, lifetime-safe char
+scanning), Python (indentation stack, UTF-8 safe triple-quoted docstrings,
+import runs, `#` comment runs), and generic brace-delimited languages without
+spawning any external process.
+
+macOS consumes these editor commands through the native editing pipeline. The
+platform-neutral line-edit behavior is pinned by
+`shared/fixtures/editor/line-edit-v1.json`.
+
+The `debug.*` commands are the shared Debug Adapter Protocol boundary. Rust
+owns DAP framing, request sequences, response correlation, initialization and
+execution state, deterministic breakpoint sets, and normalized thread, stack,
+scope, variable, evaluation, output, stop, continue, and termination events.
+Platforms own adapter discovery, JDT LS activation, sockets or process pipes,
+native process termination, persistence, and UI rendering.
+
+`debug.createSession` accepts `{ sessionId, adapterId, rootPath,
+supportsRunInTerminalRequest }`. It does not
+open a socket or launch a process. It returns a session update in
+`initializing` state with an ordered `outboundFrames` array. Each frame is a
+complete Content-Length-framed byte sequence encoded as base64. Every Debug
+command returns the same update shape: `{ sessionId, state, outboundFrames,
+events }`. The platform writes frames in array order and feeds received chunks
+back through `debug.receive` as `{ sessionId, dataBase64 }`; partial and
+consecutive messages are buffered and reduced in Rust.
+
+When `supportsRunInTerminalRequest` is true, the initialize frame advertises
+the native host's terminal capability. An adapter `runInTerminal` reverse
+request becomes a deterministic `runInTerminalRequested` event containing a
+Core-generated `requestId`, terminal kind, title, working directory, ordered
+argument vector, sorted environment changes, and shell-interpretation flag.
+The platform launches the process through its PTY/ConPTY adapter and calls
+`debug.runInTerminalResponse` with `{ sessionId, requestId, success, processId?,
+shellProcessId?, message? }`. Core validates process identifiers, emits the DAP
+response, ignores duplicate or expired completions, and fails pending terminal
+requests when the session disconnects. The shared compatibility cases are in
+`shared/fixtures/debug/run-in-terminal-v1.json`.
+
+`debug.launch` accepts an `operationId` and a language-neutral configuration
+containing `name`, request kind (`launch` or `attach`), provider arguments, and
+optional portable `steppingFilters`.
+`debug.javaTestLaunch` accepts JDT LS-owned working directory, main class,
+project, classpath, module path, VM arguments, program arguments, Java test
+framework, and a platform-owned loopback result port. JUnit placeholder ports
+are replaced deterministically. TestNG appends the packaged runner once and
+uses its selected method names. Core serializes JDT's VM and program argument
+arrays into the string fields required by Java Debug Server's DAP launch model.
+JDT LS remains responsible for resolving file,
+class, and method selections to this metadata; Core does not parse Java source
+or infer a test framework in this command. The command creates no process,
+socket, timer, or persistent session; compatibility cases live in
+`shared/fixtures/debug/java-test-launch-v1.json`.
+Launch submitted during initialization is retained until the initialize
+response. For Java, Core projects those filters into the adapter's `stepFilters`
+launch object unless the provider arguments already contain an explicit value.
+`debug.steppingFilters` accepts `{ adapterId, filters? }`; omission of `filters`
+returns deterministic adapter defaults, while a supplied value is trimmed,
+sorted, de-duplicated, and validated before persistence or launch. Omitted
+fields inside a supplied value are empty or false, so future adapters never
+inherit Java policy accidentally. Java class
+patterns support `$JDK`, `$Libraries`, and adapter-compatible wildcards. Other
+adapters default to an unfiltered policy until their integration defines one.
+Java defaults include both `$JDK` and `$Libraries`, matching the IDE convention
+of collapsing platform and dependency frames while retaining project frames.
+The portable cases are in
+`shared/fixtures/debug/stepping-filters-v1.json`.
+
+Normalized stack frames include `isFiltered`. Core derives it from the active
+class filters using the DAP frame name, source path, presentation hint, and
+session root. This classification is presentation metadata only: Core returns
+the complete ordered stack, while native UIs may collapse consecutive matching
+frames and must allow users to expand them. `debug.setBreakpoints` accepts
+one-based line and optional column,
+enabled state, condition, hit condition, and log message values. Rust sorts and
+de-duplicates the complete source set, retains disabled entries without sending
+them to the adapter, waits for the DAP `initialized` event, then sends all
+sources in deterministic path order followed by `configurationDone` when the
+adapter supports it. This allows native products to mute or restore breakpoints
+without maintaining a second protocol representation.
+
+`debug.setExceptionBreakpoints` accepts adapter-defined filter identifiers,
+enabled state, and an optional condition. Rust trims, sorts, and de-duplicates
+the complete selection, retains disabled filters without sending them, and uses
+DAP `filterOptions` only when the adapter negotiated that capability. Before a
+native client has configured a selection, Rust adopts the adapter's declared
+defaults so the first `initialized` flow sends exception filters before source
+breakpoints and `configurationDone`.
+
+`debug.setFunctionBreakpoints` accepts a method or function name, enabled
+state, condition, and hit condition. Rust retains the complete sorted set,
+omits disabled entries, and sends DAP `setFunctionBreakpoints` before source
+breakpoints only when the adapter negotiated function-breakpoint support.
+
+Data breakpoints use DAP's required two-step flow. The native client first calls
+`debug.dataBreakpointInfo` with the selected variable name plus its parent
+`variablesReference` and current frame. Rust Core correlates the response by
+`operationId` and returns the adapter-owned `dataId`, display description,
+allowed access modes, and `canPersist`. The client then calls
+`debug.setDataBreakpoints`; Core keeps the complete deterministic set, omits
+disabled entries, and sends access type, condition, and hit count only when the
+adapter negotiated data-breakpoint support. Native clients must discard IDs
+whose `canPersist` is false when the debug session ends.
+
+`debug.setVariable` accepts the selected variable's parent `variablesReference`,
+name, and replacement text. Core permits mutation only while paused and after
+the adapter advertises `supportsSetVariable`, then returns the adapter's
+normalized replacement value and optional type through the caller's
+`operationId`.
+
+`debug.execute` covers continue, pause, step over, step in, step out, step back,
+restart, terminate, and capability-gated single-thread execution. Rust Core rejects stepping unless the session is paused
+and a thread is selected, and gates step back, restart, and terminate against
+the adapter capabilities negotiated during initialization. Restart and
+terminate are session-level requests and never receive a stale `threadId`.
+Single-thread pause, continue, and stepping preserve the paused session when
+the adapter reports that other threads remain stopped.
+
+`debug.cancelOperation` removes the matching pending request before emitting a
+terminal failure, so a late adapter response cannot mutate current UI state. If
+the adapter advertises `supportsCancelRequest`, Core also sends DAP `cancel`
+with the original request sequence. Native hosts own monotonic deadlines and
+invoke this command with `cancelled` or `timedOut`; the macOS reference product
+uses a bounded 10-second deadline for interactive inspections and mutations.
+
+Smart step into and run to cursor keep DAP's target lookup explicit. Clients
+use `debug.inspect` with `stepInTargets` and a frame, or `gotoTargets` with a
+source path and one-based cursor coordinates. Core normalizes the returned
+targets and correlates them to the caller's operation. The selected target is
+then passed as `targetId` to `debug.execute` using `stepIn` or `goto`; both
+flows are rejected unless the adapter advertised the matching capability.
+
+The successful DAP initialize response emits a normalized `capabilities` event.
+It includes conditional, hit-count, log, function, data, and exception
+breakpoint support; variable mutation; restart and terminate requests; step
+back; exception information; request cancellation; single-thread execution;
+step-in targets; goto targets; and ordered exception filters. Native UIs
+must treat capability state as unknown until this event arrives and hide or
+disable unsupported actions after negotiation.
+
+`debug.execute` correlates continue, pause, next, step-in, and step-out to the
+caller's `operationId`. `debug.inspect` supports `threads`, `stackTrace`,
+`scopes`, `variables`, `evaluate`, and capability-gated `exceptionInfo`;
+required thread, frame, variable reference, and expression fields are validated
+before a request is emitted. A `variables` inspection may additionally carry
+`variableFilter` (`named` or `indexed`), zero-based `start`, and positive
+`count`; Core maps them to DAP `filter`, `start`, and `count` and rejects those
+fields for every other inspection kind. Normalized scopes, variables,
+evaluations, and variable-mutation results include non-negative
+`namedVariables` and `indexedVariables` counts, using zero when the adapter
+omits or reports an invalid negative value. The compatibility cases are in
+`shared/fixtures/debug/variable-paging-v1.json`.
+
+Exception information is available only while
+paused and normalizes the exception type, description, break mode, optional
+stack trace, evaluation name, and nested exception details. The Java adapter
+currently supplies the type, description, and break mode but no expandable
+exception object reference, so native clients continue to inspect ordinary
+frame scopes for local state.
+Terminal operation events are exactly one of `operationCompleted` with a typed
+result or `operationFailed` with the adapter command and safe message. Other
+ordered events are `stateChanged`, `initialized`, `output`, `stopped`,
+`continued`, `terminated`, and `breakpoint`. Source coordinates are one-based.
+The compatibility flow is captured in
+`shared/fixtures/debug/dap-session-v1.json`; exception normalization cases are
+captured in `shared/fixtures/debug/exception-info-v1.json`.
+
+`debug.disconnect` emits the protocol handshake and enters `terminating`.
+Core derives DAP `terminateDebuggee` from the session's request kind: `launch`
+uses `true`, while `attach` and a session stopped before either request use
+`false`. This prevents a remote detach from killing a JVM the IDE does not own.
+The compatibility cases are in
+`shared/fixtures/debug/disconnect-policy-v1.json`. The platform keeps the
+socket or process alive long enough to flush the frame, then closes it and
+calls `debug.destroySession`. A session allocates no process, socket, timer, or
+background task, and no session exists until Debug is used.
+
+`lsp.builtinCompletions`, `lsp.builtinHover`, `lsp.builtinNavigation`, and
+`lsp.builtinSignatureHelp` are the zero-process Lightweight Mode intelligence
+path. Each command accepts current-file `text`, an absolute `filePath`, a
+zero-based UTF-16 LSP `position`, and optional `workspaceRoot` and
+`openBuffers` (`[{ "filePath": string, "text": string }]`) so callers can query
+both unsaved editor buffers and the cached workspace symbol/trigram index
+(`WorkspaceSearchIndex`, non-blocking `try_lock`) without spawning any LSP
+process:
+
+- `lsp.builtinCompletions` ranks nearby local identifiers, unsaved open-buffer
+  symbols, and O(log N) prefix-matched workspace symbols (capped at 80 items)
+  with text edits for the active prefix.
+- `lsp.builtinHover` resolves matching local, open-buffer, or workspace
+  declarations and returns a fenced Markdown signature, preceding doc comment
+  (or Python docstring), and relative `path:line` location; when no declaration
+  matches, it falls back cleanly to a minimal identifier hover.
+- `lsp.builtinNavigation` supports `textDocument/definition` (cross-file ranked
+  definitions with qualifier/package/module affinity and Go receiver method
+  awareness) and `textDocument/references` (trigram-pruned across workspace
+  files, code-only lexical scanning skipping comments and strings, capped at
+  300 locations). `textDocument/implementation` honestly returns an empty
+  location list so callers can offer opt-in Precision LSP escalation instead of
+  fabricating text matches.
+- `lsp.builtinSignatureHelp` locates the enclosing call inside a UTF-8-safe
+  16 KB backward window, tracks nested calls and active comma index, resolves
+  the callee signature across current file / open buffers / cached workspace
+  index (skipping Go receiver parameter lists), and returns normalized
+  `signatures` with UTF-16 `labelStart`/`labelEnd` parameter ranges and
+  `activeParameter`.
+
+These commands remain deterministic lexical/index intelligence rather than a
+full type checker; precise type-checked diagnostics, cross-file safe Rename,
+Formatting, Code Actions, Go to Implementation, semantic tokens, and inlay
+hints belong to opt-in Precision LSP sessions.
+
+The LSP provider catalog is returned by `macidea_core_lsp_provider_catalog_json`.
+Each provider descriptor may include `languageServerLaunch` with ordered
+`executableNames` and `arguments`; Swift adapters use this metadata when they
+need to discover a real language-server executable; the selected launch plan is
+then submitted to the Rust-owned runtime. Built-in descriptors are merged by provider ID with the optional
+`.macidea/lsp/language-providers.json` workspace document. See
+[`language-tooling.md`](../../docs/architecture/language-tooling.md) for routing,
+discovery, lifecycle, and compatibility rules.
+
+The `lsp.*Server`, `lsp.*Document`, `lsp.request`, `lsp.pollEvents`, and
+`lsp.waitEvents`
+commands are the semantic LSP runtime boundary. `lsp.startServer` accepts the
+provider ID, selected executable/arguments/environment, root URI, working
+directory, initialization options, optional runtime executable,
+`jdtlsLaunchResources`, cache directory, and `workspaceFingerprint`, plus
+initialize, post-initialize readiness, request, and shutdown deadlines.
+
+The client initialization request is locked by
+`shared/fixtures/lsp/client-initialize-v1.json`, consumed by the Rust test
+`client_core_initializes_and_applies_server_capabilities`. Its `PACKAGE_VERSION`
+placeholder is replaced with the crate version before comparison. The client
+advertises `textDocument.rename.prepareSupport: true` (with
+`prepareSupportDefaultBehavior: 1`), `textDocument.codeAction.dataSupport: true`,
+`textDocument.signatureHelp` (with `labelOffsetSupport` and
+`activeParameterSupport`), `textDocument.documentHighlight`,
+`textDocument.documentSymbol` (`hierarchicalDocumentSymbolSupport: true`),
+`textDocument.semanticTokens` (full, relative, standard legend), and
+`textDocument.inlayHint`. `lsp.request` supports `prepareRename`
+(`textDocument/prepareRename`, gated by static or dynamic
+`renameProvider.prepareProvider`), `signatureHelp` (`textDocument/signatureHelp`),
+`documentHighlight` (`textDocument/documentHighlight`), `documentSymbols`
+(`textDocument/documentSymbol`, normalizing both hierarchical `DocumentSymbol[]`
+and flat `SymbolInformation[]`), and `semanticTokensFull`
+(`textDocument/semanticTokens/full`, decoding 5-integer LSP deltas against the
+session's registered legend). Normalized completion items additionally carry
+`insertTextFormat` (`1` = plain text, `2` = snippet) and `preselect`. The
+client keeps `workspace.applyEdit: false` until both server-request correlation
+and the host edit transaction are implemented. Existing rename and code-action
+requests remain available; returning edits from those requests does not imply
+support for server-initiated `workspace/applyEdit` requests. Resource operations,
+transactional failure handling, and remaining planned refactoring capabilities remain
+unadvertised until their consumers are ready.
+
+
+JDT LS remains `initializing` until `language/status: ServiceReady`. During this
+phase Rust reduces changed `$/progress` notifications into throttled JSON log
+details containing the current phase, percentage, project, observed project
+count, artifact name, repository host, downloaded/total bytes, calculated
+throughput, elapsed/idle durations, and cache disposition. Progress parsing is
+observability-only and never substitutes for `ServiceReady`. Idle and absolute
+failures use `serviceReadyTimeout` at stage `serviceReady` and retain the final
+diagnostic snapshot in `underlyingMessage`.
+
+Platform adapters own filesystem discovery and validate that packaged JDT LS
+contains the Equinox launcher, platform configuration directory, Lombok agent,
+Java Debug Server, and bundled Java. Java Test-capable hosts additionally
+validate their extension bundles and runner. They do not construct JVM commands.
+Packaged macOS plans always use structured direct launch, so runtime
+startup has no shell, PowerShell, or user-`PATH` dependency. Wrapper launch
+remains optional only for external or older plans.
+
+For JDT LS, platform adapters observe root Gradle descriptor timestamps and sizes, and the selected JDT LS installation identity. Core hashes these observations deterministically.
+
+`java.jdtWorkspaceFingerprint` accepts
+`{ buildFiles, jdtlsVersion }`. Each build-file observation
+contains a workspace-relative `path`, `modifiedUnixMilliseconds`, and
+`sizeBytes`. It returns `{ workspaceFingerprint }`; platforms must not recreate
+or parse this opaque string. Compatibility cases are in
+`shared/fixtures/lsp/jdt-workspace-fingerprint-v1.json`.
+
+`lsp.jdtWorkspaceKey` accepts `{ workspaceRoot, workspaceFingerprint? }` and
+returns `{ workspaceKey }` through the same normalization and SHA-256 algorithm
+used by `lsp.startServer`. Platform cache-maintenance actions use it to remove
+only the current workspace/fingerprint directory; they do not clear sibling
+workspaces or older structural states.
+
+`java.workspacePolicy` accepts `workspacePaths` and `changedPaths` as
+workspace-relative paths. It starts Java tooling when any non-ignored `.java`
+source exists, regardless of build metadata, chooses one deterministic
+representative source, and classifies changes as `ignored`, `source`,
+`buildConfiguration`, or `other`. The compatibility examples are in
+`shared/fixtures/lsp/java-workspace-policy-v1.json`.
+
+`java.jdtCacheRetention` accepts platform-observed cache directory metadata as
+`{ nowUnixSeconds, activeWorkspaceKey?, entries }`. Each entry contains a
+lowercase 64-character SHA-256 `workspaceKey` and
+`lastModifiedUnixSeconds`. Core ignores invalid candidate names, de-duplicates
+observations using the newest timestamp, never selects the active key, and
+returns deterministically sorted `expiredWorkspaceKeys` older than the fixed
+30-day retention period. Platform adapters own the last-used marker, directory
+enumeration, revalidation, deletion, and error logging; Core performs no cache
+filesystem I/O. See `shared/fixtures/lsp/jdt-cache-retention-v1.json`.
+
+`lsp.syncDocument` accepts
+`{ sessionId, uri, languageId, text?, contentChanges?, textIsSnapshot? }`.
+The first sync emits `didOpen` at version 1. Later syncs emit `didChange` with
+increasing versions. When the server advertised incremental `textDocumentSync`
+and `contentChanges` includes LSP ranges, the notification carries those
+range-based edits and does not require a full document `text` field. Otherwise
+the change is a full-text replacement. The response is
+`{ documentVersion, changed }`; submitting identical full text returns
+`changed: false`, preserves the version, and emits no LSP notification.
+
+`textIsSnapshot` defaults to `false` for compatibility with delta-only callers.
+When `true`, `text` is the authoritative current buffer, including an empty
+buffer. Core validates ranged replay against that snapshot before updating
+document state or sending a notification; invalid or stale deltas recover with
+a full replacement. Ranges in one request refer to the same pre-change
+snapshot. macOS coalesces sequential native edits into one delta and always
+provides the current full snapshot. Programmatic edits invalidate the pending
+delta. See `shared/fixtures/lsp/document-snapshot-recovery-v1.json`.
+
+`lsp.workspaceFilesChanged` accepts a session ID and ordered file URI changes
+whose `kind` is `created`, `changed`, or `deleted`. It emits one
+`workspace/didChangeWatchedFiles` notification. Open documents remain owned by
+versioned `lsp.syncDocument`; adapters must not duplicate those edits as watcher
+events.
+
+`java.navigationMarkers` accepts
+`{ sessionId, operationId?, uri, documentVersion? }` and completes with
+`{ documentVersion, markers }`. Rust combines JDT LS implementation CodeLens,
+`textDocument/implementation`, and `java/findLinks` results with parser-selected
+Java declaration candidates. Work is capped at 64 semantic tasks, individual
+task failures preserve other verified markers, stale document versions cancel
+the batch, and the latest completed version is cached per URI. Markers are
+sorted by line, UTF-16 column, and relation. A marker contains `direction`
+(`up` or `down`) and `relation` (`interface` or `inheritance`); zero-target
+declarations are omitted. The cross-platform examples are in
+`shared/fixtures/lsp/java-navigation-v1.json`.
+
+`java.resolveNavigation` accepts the marker position, direction, relation, and
+document version. Downward markers use `textDocument/implementation`; upward
+markers use JDT LS `java/findLinks` with `superImplementation`. Its terminal
+result is `{ documentVersion, locations }`, using the same normalized physical
+and virtual-location representation as ordinary navigation.
+
+`lsp.request` accepts a semantic `operation` plus
+the operation-specific URI, position, range, diagnostics, item, action, or
+command fields, and returns `{ operationId }`. Supported operations include
+completion (with `insertTextFormat` and `preselect`), completion resolve, hover,
+definition/declaration/type-definition, references, implementation,
+prepareRename, rename, formatting, code actions and resolve, execute command,
+inlay hints, signature help, document highlight, document symbols,
+semanticTokensFull, folding ranges, code lens, and provider virtual documents.
+The `virtualDocument` operation accepts `{ sessionId, operation,
+virtualUri }` without a document `uri`. Its terminal `requestCompleted` event
+returns `{ text }`, where `text` is the provider-resolved UTF-8 source for the
+opaque virtual URI.
+
+Rename returns a normalized workspace edit with `operations` and
+`changeAnnotations`, replacing the former path-keyed `changes` map. Code Action
+and resolve use this same shape in `edit`. Each operation has a `kind`:
+
+| Kind | Fields |
+| --- | --- |
+| `edit` | `uri`, nullable `version`, ordered `edits` |
+| `create` | `uri`, optional `options` (`overwrite`, `ignoreIfExists`), optional `annotationId` |
+| `rename` | `oldUri`, `newUri`, optional create/rename `options`, optional `annotationId` |
+| `delete` | `uri`, optional `options` (`recursive`, `ignoreIfNotExists`), optional `annotationId` |
+
+Text edits contain `range`, `newText`, and an optional `annotationId`. Ranges
+use zero-based `line` / `utf16Column`; annotation entries retain `label`,
+optional `needsConfirmation`, and optional `description`. Original file URI
+strings, signed 32-bit document versions (including zero), operation order and
+equal-position edit order survive normalization. Omitted and null versions
+normalize to null. If the server supplies `documentChanges`, that array takes
+precedence even when empty; otherwise `changes` entries are ordered by URI UTF-8
+bytes. Repeated URI operations remain separate. Only a nullable Rename result
+means an empty edit; an explicit Code Action `edit` must be an object.
+
+Malformed edits fail the entire response, including a mixed valid/invalid code
+action list. The stable codes are `lsp.workspaceEdit.malformedEdit`,
+`lsp.workspaceEdit.unknownOperation`, `lsp.workspaceEdit.missingURI`, and
+`lsp.workspaceEdit.unsupportedScheme`. Formatting and completion edits also
+reject missing/defaulted coordinates or replacement text instead of returning
+a successful subset. The pure reducer carries client validation errors in
+`resultError: {code, message}`, distinct from a server's raw JSON-RPC `error`.
+The runtime emits one `requestCompleted` with the same operation ID and stable
+error code, no partial result, and leaves the session usable. Response claim,
+normalization and state commit are atomic relative to deadline expiry.
+
+For `codeAction/resolve`, hosts encode typed operations back to ordered LSP
+`documentChanges`, preserving original file URI strings, versions, resource
+options and annotations, and convert `utf16Column` back to `character`.
+Representing resource operations does not advertise or authorize applying them.
+The host must validate workspace ownership, session/source freshness, required
+confirmation and transaction support before mutation. The common fixture is
+`shared/fixtures/lsp/workspace-edit-v1.json`, consumed by Rust workspace-edit
+tests and Swift `LanguageWorkspaceEditTests` / the runtime integration tests.
+
+`lsp.pollEvents` drains events ordered by per-session `sequence`. `lsp.waitEvents`
+accepts `{ sessionId, timeoutMilliseconds }` and waits on a session event
+channel until events are queued or the timeout elapses, then drains the same
+typed events. Hosts should use `waitEvents` so idle sessions do not poll.
+Event types
+include `stateChanged`, `featuresChanged`, `diagnostics`,
+`requestCompleted`, `serverInfoChanged`, and `log`. Every request completes at
+most once with either `result` or a structured runtime error containing
+provider/session, stage, optional method/document/request, stable code, and
+optional process-exit detail. Late responses after cancellation or deadline
+are ignored. Deadline expiry queues advisory cancellation to a session-owned
+outbound worker; the monitor never waits for that write. A blocked maintenance
+write has its own request-duration deadline and fails the transport with
+`transportFailed` at `outboundMaintenance`, then terminates the child so the
+blocked writer can exit. Terminal cleanup clears queued cancellations. This
+applies to all language providers and does not add Java build coordination.
+Diagnostics are accepted only for documents open in the current
+session, and versioned diagnostics must match the current document version.
+
+The client reducer, raw JSON-RPC message, frame, and parser functions are
+internal Rust implementation seams; they are not public application commands.
+Completion, hover, navigation, edit, hint, folding, and code-lens responses are
+normalized by Rust before they cross the application boundary. Unknown server
+requests receive JSON-RPC `Method not found` instead of being silently ignored.
+
+The `history.*` commands accept an adapter-selected `storageRoot`; history
+metadata never stores an absolute workspace or storage path. `history.record`
+accepts `workspaceRoot`, a relative `path`, a `reason`, and optional UTF-8
+`content`; when content is omitted the core reads the workspace file. Records
+are versioned, de-duplicated against the latest snapshot, capped at 100 entries
+per file, and pruned after 30 days. Invalid metadata and missing snapshot files
+are ignored. `history.entries` returns Unix-second timestamps and relative
+`contentPath` values. `history.content` rejects traversal,
+`history.relocate` updates metadata and storage paths, and `history.rename` and
+`history.delete` validate both the relative file path and entry ID before
+changing stored metadata.
+
+`java.runConfigurations` accepts `{ "root": string, "paths": string[],
+"modulePaths": string[] }`. Java and module paths are workspace-relative. The response
+contains detected `mainClasses` and deterministic `configurations`. Each
+configuration carries the exact workspace-relative `sourcePath` that produced
+it and a `sourceSet` of `main`, `test`, or `other`; consumers must not recover a
+source by matching the qualified class name. Process launching remains a
+platform adapter responsibility.
+
+The `runConfig.*` commands implement the versioned project protocol described
+by the JSON Schemas in this directory. `runConfig.inspect` accepts `root` and
+never writes files. `runConfig.generate` accepts `root`, relative Java `paths`,
+and relative `modulePaths`; it returns generated configuration and toolchain
+requirement documents for the platform adapter to write atomically. Java entries retain their exact source paths in `extensions.java`; no build-framework detection or module graph is required. Generated fingerprints include both project inputs and the
+detector revision; either changing marks persisted output stale and requires
+regeneration.
+
+`runConfig.resolve` accepts `root`, optional local `toolchainCandidates`, and
+optional `localDocument`. When `localDocument` is present, Core uses that JSON
+object as the local layer instead of reading `.macidea/run/local.json`. It merges
+configurations by stable ID using this precedence:
+`local.json > configurations.json > generated.json`. Scalars and arrays are
+replaced by the higher layer, while toolchain maps merge by key. It returns
+effective configurations, their source, the team default, structured
+diagnostics for stale, orphaned, missing, disabled, and toolchain mismatch
+states, the effective global `toolchain`, and the machine-local
+`localToolchains` document. Toolchain diagnostics carry the affected run
+configuration ID when a requirement is consumed by one or more configurations;
+requirements with no configuration consumer do not emit a blocking diagnostic.
+Run configurations may carry `category: "project" | "infrastructure"`.
+Omitting it means `project`, and Core omits that default when serializing.
+Compose services and whole-stack detections are `infrastructure`; ordinary Go,
+Rust, Python and other project detections remain `project`. Generator revision
+5 invalidates older generated fingerprints so these metadata and names refresh.
+
+Repeated display names are qualified by the first working-directory or source-
+manifest candidate that separates every entry. Unique names and stable IDs stay
+unchanged. No Maven module graph is required for this generic disambiguation.
+The macOS Services scope still groups by execution type: category-based grouping,
+run-all filtering, and default-service filtering are pending and are not implied
+by the wire field. Existing runnable infrastructure remains accessible.
+
+A process detector declares a runtime binding only when that command genuinely
+consumes the runtime. npm, pnpm, and Yarn scripts consume `project-node`; Bun
+scripts keep their independent `bun` command and do not acquire a Node
+requirement. Go, Python, Cargo, and Gradle remain command-based until every host
+provides the corresponding configurable runtime registry, so their PATH-based
+launch behavior is not blocked by an unavailable platform selector.
+During resolution, Core also reconciles npm, pnpm, and Yarn commands from older
+v2 generated documents with the same `project-node` binding. This compatibility
+normalization is based on the effective command, does not mutate the stored
+document, and keeps legacy hybrid projects scoped without requiring regeneration.
+A document-level `toolchain`
+object in the local layer (e.g.
+`{ "java": { "homePath": ... } }`)
+provides defaults for every configuration's `extensions.java.*`. A non-empty
+per-configuration toolchain path overrides the corresponding project default.
+
+`runConfig.updateOptions` is a pure document transformation. They validate scope, paths, supported types, stable
+IDs, main classes, modules, and argument parsing, then return UTF-8 JSON in the
+`document` field. The platform adapter selects the target project or local
+file and performs the atomic write. These commands never write files. An empty `workingDirectory` removes the layer's `cwd` override.
+For project-scoped option updates, selected toolchain paths must resolve inside
+`root` and are persisted with `/`-separated project-relative paths. Local-scoped
+updates may carry host absolute paths. `runConfig.updateOptions` and
+`runConfig.inspect` accept the same optional `localDocument` override.
+When `updateOptions` carries a `toolchain` object (`javaHomePath`), it writes the document-level
+global toolchain into the local layer instead of patching a configuration;
+project scope rejects this payload because toolchain paths are machine-local.
+
+`runConfig.saveEditorChanges` accepts the normal option-edit payload plus the
+required `toolchain` object. In addition to the Java home path, that object
+may contain `runtimeExecutablePaths`, keyed by stable generic toolchain ID. It
+applies the global toolchain and configuration override edits together,
+returning `localDocument`, either a `projectDocument` string or `null`, and
+either a `toolchainDocument` string or `null`. The latter updates
+`.macidea/toolchains/local.json`, preserves unrelated toolchain IDs, and removes
+an entry when its supplied executable path is empty. Local scope combines the
+run-option edits in the local run document. Project scope returns the local
+defaults and team options as separate fully prepared documents; the platform
+adapter writes all returned documents as one transaction with rollback. Empty
+per-configuration toolchain paths remove the
+corresponding override keys while preserving unrelated extension fields.
+Platform clients report the editor save as successful only after the written
+documents resolve again. Failures identify whether preparation, document
+writing, or post-save reload failed; a reload failure keeps the last usable UI
+snapshot and states that the documents were already saved.
+
+Automatic runtime discovery produces an effective executable path for the
+current session. Platforms use that same path both to construct
+`toolchainCandidates` and to resolve the launch command. An automatic path is
+not a persisted user selection and is written to `.macidea/toolchains/local.json`
+only after an explicit editor save.
+
+`runConfig.createLaunchPlan` accepts `root`, `configurationId`, optional
+`currentFile` and `classPath`, optional `debugPort`, and optional
+`localDocument`. It returns a toolchain reference, argument array, project-relative working directory, and structured
+environment references. It does not return a shell command or platform
+executable path. All project paths use `/`, reject absolute paths and `..`
+traversal, and remain relative to `root`. A `java.main` configuration launches its declared Java source through `project-jdk`. Retired framework providers are excluded from resolution with `unsupportedProvider` diagnostics; regenerate existing project configurations to remove them.
+
+The host can expose `current-file` before a project has a runnable entry point.
+Saving its options with `runConfig.updateOptions` or `runConfig.saveEditorChanges`
+materializes an `editor.current-file` configuration if no declared target has
+that ID. This target has no implicit Java toolchain; the host resolves the
+active editor file through its language provider at launch. Existing
+`java.current-file` configurations retain their legacy behavior. Other missing
+configuration IDs remain errors.
+
+`java.codeVision` accepts a workspace root, a target Java path, and Java source
+paths. It returns declaration locations and usage counts; Git blame attribution
+is joined by the UI from the shared Git result. `java.className` accepts Java
+source text and a file simple name and returns the fully qualified runtime class
+name.
+
+`java.sourceDefinition` accepts `source`, `declarationName`, and an optional
+`memberName`, returning zero-based `line` and UTF-16 `utf16Column` or `null`
+when no declaration is found.
+
+`java.structure` accepts Java `source` and optional `declarationSources`. It
+returns `foldRegions`, `inlayHints`, and
+`syntaxHighlights`. Line numbers are zero-based because these values are editor
+offsets; UTF-16 columns and hidden ranges match the native text editor coordinate
+system. Syntax highlights contain document-relative `utf16Start`,
+`utf16Length`, and a role from the shared editor syntax-theme contract. They
+are sorted and non-overlapping, so native renderers can apply semantic colors
+without maintaining another Java parser. The parser is platform-independent
+and does not start a Java process or contact JDT.
+
+## Project tools metadata
+
+`execution.normalizeProjectMetadata` consumes captured Go/Cargo stdout and returns portable, stable project topology. It performs no native I/O. See [project-tools-metadata.md](project-tools-metadata.md) for the version 1 fields, root mapping, eligibility, ordering, resource limits and error behavior.
+
+<a id="planned-syntax-v1"></a>
+## Planned syntax v1 and completion identity (not implemented)
+
+This section records the L0–L2 design decision, not available commands or a
+claim of ABI support. Implementation must update the command enum, dispatcher,
+Swift consumers and shared fixtures before adding these commands to the supported
+table. The owning plans are [syntax and completion](../../docs/architecture/syntax-and-completion.md)
+and [L0–L2](../../docs/architecture/syntax-and-completion.md).
+
+L0 adds batch `lsp.completionIdentities` with `schemaVersion: 1` and `items`.
+Each item supplies the normalized provider, label/signature, insertion format,
+primary range/text, additional edits and resolve data defined in the
+[canonical identity rule](../../docs/architecture/syntax-and-completion.md#completion-identity-v1).
+The response preserves input order with one identity per item. Rust is the sole
+canonical encoder/hash authority; Swift forwards the result unchanged. Limit one
+batch to 200 items and 1 MiB of encoded input; the caller applies its existing
+provider ordering/candidate cap first. Invalid input rejects the batch with the
+existing `invalid_request` category, not partial IDs.
+
+L1 adds `syntax.open/change/resync/close/closeWorkspace/cancel/retry`; L2 adds
+`syntax.highlights`. Later completion/structure/hints commands are not part of
+this implementation gate. All use the existing UTF-8 envelope and C ABI.
+Payload `operationID` equals outer `operationId`; outer `id` identifies this
+transport attempt. Text request retries retain operationID and payload, while
+receiving the current transport id around the cached acknowledgement.
+
+The existing `CoreError.details` remains an optional string. Add only an optional
+`error.context` JSON value, produced from a typed syntax failure context; old
+commands omit it. Add explicit Serde wire names for the nine `syntax.*` error
+codes listed in the owning plan; do not change existing snake_case codes.
+Swift's generic error decoder preserves optional context as `ToolingJSONValue`,
+and the syntax adapter decodes `kind: "syntax.v1"` into `SyntaxFailureContext`.
+Unknown/missing context means acceptance is unconfirmed, never notApplied.
+Malformed envelopes/payloads that cannot establish identity retain the existing
+generic invalid_request response; no invented version or identity is returned.
+
+For open/change/resync, success data carries the request identity, `disposition:
+applied`, acceptedTextVersion, parsedVersion, parseState and parseOperationID.
+Failure context carries the same fields and `disposition: notApplied` when
+non-application is proven. Query/control operations use `disposition: null`;
+their completion cannot decide whether a different text transaction committed.
+acceptedTextVersion is null when no accepted document exists; parsedVersion is
+null when no complete Tree is retained. parseState is one of idle, queued,
+parsing, ready, cancelled, budgetExceeded or failed. Request `version` never
+substitutes for acceptedTextVersion or parsedVersion.
+
+`syntax.cancel` has its own operationID and additionally names targetKind
+(text/query/parse) and targetOperationID. Its success includes targetStatus
+(cancelRequested/completed/unknown), targetDisposition (applied/notApplied/null),
+and targetAcknowledgement (the original text acknowledgement or null), plus the
+current document state. A completed text target returns its cached applied ack;
+it does not cancel the parse derived from that text. Unknown/expired text target
+state cannot be used as proof that a delta is safe. Query cancellation removes
+only that waiter; parse cancellation completes all dependent waiters.
+`syntax.retry` checks the exact accepted version and only schedules parsing;
+it changes neither text nor version and returns the active/new parseOperationID.
+
+L2 `syntax.highlights` adds `viewport: {start, length}` in document UTF-16 units.
+Its success data echoes the complete request identity and parsedVersion, with
+`coveredRanges: [{start, length}]` and `spans: [{start, length, role}]`, ordered,
+non-overlapping and bounded by the current document. Every span must lie inside
+the covered ranges. Empty spans still clear those ranges. Zero-length viewports
+return empty ranges/spans; no fabricated token is needed for an empty document.
+The host maps the query operationID to its local view request/connection epoch.
+A stale query returns syntax.cancelled with optional context reason `stale`,
+never current-version tokens labelled as the requested old version.
+
+Cancellation racing request registration uses the bounded early-cancel registry
+defined in the owning plan. An unknown target returns no acceptance guarantee;
+the original request must complete or its generation must be revoked before
+resynchronization. A queued parse already has an independently registered
+parseOperationID before its text acknowledgement is returned.
+
+The following five JSON examples are planned fixture seeds. The resource digest
+is deliberately synthetic. Before release the same records must be exercised
+through Rust execute_json and the real Swift envelope decoder, including
+legacy string-details errors. These examples are not results of executed tests.
+
+```json
+[
+  {
+    "case": "applied",
+    "response": {
+      "id": "transport-2", "ok": true,
+      "data": {
+        "schemaVersion": 1, "workspaceSessionID": "workspace-fixture",
+        "documentID": "document-fixture", "generation": 1, "version": 2,
+        "operationID": "change-2", "languageID": "rust",
+        "resourceRevision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "disposition": "applied", "acceptedTextVersion": 2, "parsedVersion": 1,
+        "parseState": "queued", "parseOperationID": "parse-2"
+      }
+    }
+  },
+  {
+    "case": "invalid-range-not-applied",
+    "response": {
+      "id": "transport-3", "ok": false,
+      "error": {
+        "code": "syntax.invalidRange", "message": "The edit range is invalid.",
+        "details": "The range splits a UTF-16 surrogate pair.",
+        "context": {
+          "kind": "syntax.v1", "schemaVersion": 1,
+          "workspaceSessionID": "workspace-fixture", "documentID": "document-fixture",
+          "generation": 1, "version": 3, "operationID": "change-3",
+          "languageID": "rust",
+          "resourceRevision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "disposition": "notApplied", "acceptedTextVersion": 2, "parsedVersion": 1,
+          "parseState": "parsing", "parseOperationID": "parse-2"
+        }
+      }
+    }
+  },
+  {
+    "case": "base-mismatch",
+    "response": {
+      "id": "transport-4", "ok": false,
+      "error": {
+        "code": "syntax.resyncRequired", "message": "Synchronize the current document snapshot.",
+        "context": {
+          "kind": "syntax.v1", "schemaVersion": 1,
+          "workspaceSessionID": "workspace-fixture", "documentID": "document-fixture",
+          "generation": 1, "version": 4, "operationID": "change-4",
+          "languageID": "rust",
+          "resourceRevision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "disposition": "notApplied", "acceptedTextVersion": 2, "parsedVersion": 1,
+          "parseState": "parsing", "parseOperationID": "parse-2"
+        }
+      }
+    }
+  },
+  {
+    "case": "cancelled-before-commit",
+    "response": {
+      "id": "transport-5", "ok": false,
+      "error": {
+        "code": "syntax.cancelled", "message": "The text operation was cancelled.",
+        "context": {
+          "kind": "syntax.v1", "schemaVersion": 1,
+          "workspaceSessionID": "workspace-fixture", "documentID": "document-fixture",
+          "generation": 1, "version": 3, "operationID": "change-5",
+          "languageID": "rust",
+          "resourceRevision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "disposition": "notApplied", "acceptedTextVersion": 2, "parsedVersion": 1,
+          "parseState": "parsing", "parseOperationID": "parse-2"
+        }
+      }
+    }
+  },
+  {
+    "case": "query-budget-exceeded-after-applied",
+    "response": {
+      "id": "transport-6", "ok": false,
+      "error": {
+        "code": "syntax.budgetExceeded", "message": "Syntax analysis exceeded its budget.",
+        "context": {
+          "kind": "syntax.v1", "schemaVersion": 1,
+          "workspaceSessionID": "workspace-fixture", "documentID": "document-fixture",
+          "generation": 1, "version": 2, "operationID": "highlights-6",
+          "languageID": "rust",
+          "resourceRevision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "disposition": null, "acceptedTextVersion": 2, "parsedVersion": 1,
+          "parseState": "budgetExceeded", "parseOperationID": null
+        }
+      }
+    }
+  }
+]
+```
+
+Syntax dispatch owns the commit/terminal deadline check. Its completed response
+must not be overwritten by the generic post-command cancellation check. This
+exception does not alter other commands. Domain-owned cross-thread cancellation
+tokens survive the synchronous text command, and query/control executors must
+remain independent of the parse pool. See the
+[cancellation boundary](../../docs/architecture/syntax-and-completion.md#syntax-cancellation-boundary)
+for queue, timeout, close and retry semantics.
+
+## Diagnostic bundle manifest
+
+`diagnostics.buildManifest` accepts an `environment` object
+(`appVersion`, `osName`, `osVersion`, `cpuCoreCount`, `memoryRssBytes`,
+`diskFreeBytes`), a `files` array of already-staged, already-redacted entries
+(`relativePath`, `sizeBytes`, `description`), and
+`generatedAtEpochMilliseconds`. It returns a `schemaVersion`ed manifest with
+`files` sorted by `relativePath` so the listing shown to the user before they
+confirm a diagnostic export — and the zip's contents — are deterministic
+across runs and across platforms. Hosts gather the environment and file facts
+natively; this command only shapes and sorts them.
+
+## Git patch discovery and rebase amendment preconditions
+
+`git.patchExport` accepts optional `metadataOnly` (default false). In metadata
+mode it returns candidate file counts and rename identities with empty `patch`
+and zero `byteLength`, independently of patch text encoding and exchange size.
+See [Patch exchange](git-patch-exchange.md) and its metadata fixture.
+
+`git.rebaseControl` requires `expectedHead` when `amendMessage` is present.
+Missing or stale HEAD rejects the amendment before writing; plain Continue,
+Skip and Abort do not require this field. Consumers must send the HEAD reviewed
+by the amendment editor. See [Rebase sessions](git-rebase-session.md).
+
+## Native document persistence
+
+`document.lifecycle` reduces `{state, event}` into `{state, action}` without
+filesystem access. The `diskConflict` event represents a missing file or a
+native guarded write whose expected content no longer matches disk. It moves
+any valid state to `conflict`, preserves its current revision and last saved
+revision, and returns `showConflict`. Unlike a clean-file `externalChanged`
+event, it never silently reloads or recreates a missing file. The lifecycle
+fixture is `shared/fixtures/documents/lifecycle-v1.json`.
+
+The macOS document owner retains observation, asynchronous save tasks, and
+close-request tokens. Its native file adapter compares the expected UTF-8
+content before installing a staged replacement; save completion records the
+captured content, so input received during the write remains dirty. A workspace
+mutation lease excludes native saves and defers observer updates while the
+existing shared edit transaction owns disk rollback and undo. Menu Save All,
+window close, run/debug preparation, and application/update termination await
+persistence and recheck their current owners before proceeding. Native editor
+buffers require no remote-editor synchronization barrier.

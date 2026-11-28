@@ -1,0 +1,1453 @@
+import Foundation
+import Testing
+@testable import MacIDEA
+
+// Each test here opens a real workspace and builds a full service container, and
+// several of them coordinate on gates. Run in parallel they contend hard enough
+// to stretch their own durations by two orders of magnitude and to push other
+// suites past their deadlines, so this suite takes one test at a time.
+@Suite("Run entry points", .serialized)
+@MainActor
+struct RunEntryPointTests {
+    /// Integration coverage uses the native Git adapter against an isolated
+    /// temporary workspace; it does not create commits or contact a remote.
+    @Test
+    func reopeningRetainedCommitSelectionWakesSleepingGitIntegration() async throws {
+        try await withToolCommandModel { model, workspace in
+            model.openProjectDirectly(workspace.root)
+            model.performShortcutCommand(id: "toggle-commit")
+            #expect(await awaitChange(on: model) {
+                model.gitFeatureIfActive != nil && !model.isRefreshingGit
+            })
+            model.performShortcutCommand(id: "toggle-commit")
+            #expect(!model.isSidebarVisible && model.selectedSidebar == .changes)
+            try await model.services.moduleRuntime.sleep(.git)
+            #expect(model.gitFeatureIfActive == nil)
+            #expect(model.canPerformShortcutCommand(id: "rebuild-java-index"))
+            let action = try #require(MacIDEAActionRegistry.actions(for: model).first { $0.id == "toggle-commit" })
+            action.perform()
+            #expect(model.isSidebarVisible && model.selectedSidebar == .changes)
+            #expect(await awaitChange(on: model) {
+                model.gitFeatureIfActive != nil && !model.isRefreshingGit
+            }, "Reopening the same Commit selection must reactivate Git")
+        }
+    }
+
+    @Test
+    func runToolCommandActivatesExecutionAndSwitchesTheVisibleTool() async throws {
+        try await withToolCommandModel { model, workspace in
+            model.openProjectDirectly(workspace.root)
+            model.isTerminalVisible = true
+            model.isGitLogVisible = true
+            model.isProblemsVisible = true
+            let action = try #require(MacIDEAActionRegistry.actions(for: model).first { $0.id == "toggle-run" })
+            action.perform()
+            #expect(model.isRunVisible)
+            #expect(!model.isTerminalVisible && !model.isGitLogVisible && !model.isProblemsVisible)
+            #expect(await awaitLoadDrivenChange(on: model) {
+                model.runFeatureIfActive?.projectLoadState == .bound(workspace: workspace.root.standardizedFileURL)
+            }, "The command must activate and bind the execution module")
+            model.performShortcutCommand(id: "toggle-run")
+            #expect(!model.isRunVisible)
+        }
+    }
+
+    @Test
+    func cargoLaunchReplacesOtherBottomToolsAndSelectsItsOutput() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        // The existing configuration stub stops at launch-plan resolution, so
+        // this tests Cargo's UI routing without starting a real toolchain.
+        let operations = ReadyRunConfigurationOperations()
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations(snapshots: [workspace.snapshot]),
+            runConfigurationOperations: operations
+        )
+        model.openProjectDirectly(workspace.root)
+        model.isTerminalVisible = true
+        model.isGitLogVisible = true
+        model.isReferencesVisible = true
+        model.isProblemsVisible = true
+        model.isTestsVisible = true
+        model.isDebugVisible = true
+        let configuration = ReadyRunConfigurationOperations.entryPoint
+        model.startCargoTarget(configurationID: configuration.id, name: configuration.name)
+
+        #expect(await awaitChange(on: model) {
+            model.runFeatureIfActive?.moduleSessions.contains { $0.id == configuration.id } == true
+        }, "Cargo must reach the run session after asynchronous activation")
+        #expect(model.isRunVisible)
+        #expect(!model.isTerminalVisible && !model.isGitLogVisible && !model.isReferencesVisible)
+        #expect(!model.isProblemsVisible && !model.isTestsVisible && !model.isDebugVisible)
+        #expect(model.runFeatureIfActive?.selectedSessionID == configuration.id)
+        #expect(operations.launchPlanCallCount == 1)
+        await model.shutdownProjectSession()
+    }
+
+    private func withToolCommandModel(
+        _ body: (AppModel, JavaWorkspaceFixture) async throws -> Void
+    ) async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let model = makeAppModel(workspaceOperations: SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot))
+        do {
+            try await body(model, workspace)
+        } catch {
+            await model.shutdownProjectSession()
+            throw error
+        }
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func cargoLaunchWaitsForInventoryThenGeneratesAndRunsTheRequestedTarget() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = ReadyRunConfigurationOperations(initiallyReady: false)
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot),
+            runConfigurationOperations: operations
+        )
+        // The requested entry deliberately differs from the generator's default.
+        let target = ReadyRunConfigurationOperations.serviceEntryPoint
+        model.openProjectDirectly(workspace.root)
+        model.startCargoTarget(configurationID: target.id, name: target.name)
+        #expect(await awaitLoadDrivenChange(on: model) {
+            model.pendingRunAction?.kind == .cargoTarget(
+                configurationID: target.id, name: target.name, requestGenerationIfMissing: true
+            )
+        })
+        #expect(operations.generationCallCount == 0)
+        #expect(model.runFeatureIfActive?.isGenerationConfirmationPresented == false)
+        await model.workspaceFeature.refreshCurrent()
+        #expect(await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isGenerationConfirmationPresented == true
+        })
+        #expect(model.isRunVisible)
+        #expect(model.runFeatureIfActive?.generationIntent == .cargoTarget(configurationID: target.id, name: target.name))
+        #expect(operations.launchPlanCallCount == 0)
+        await model.continueAfterRunConfigurationGeneration()
+        #expect(await operations.launchPlanRequested(1))
+        #expect(operations.generationCallCount == 1)
+        #expect(model.runFeatureIfActive?.selectedSessionID == target.id)
+        #expect(model.runFeatureIfActive?.selectedConfigurationID == target.id)
+        #expect(model.runFeatureIfActive?.isGenerationConfirmationPresented == false)
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func cargoGenerationFailureDoesNotLaunchOrRepeatConfirmation() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = ReadyRunConfigurationOperations(initiallyReady: false, failsGeneration: true)
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations(snapshots: [workspace.snapshot]),
+            runConfigurationOperations: operations
+        )
+        let target = ReadyRunConfigurationOperations.entryPoint
+        model.openProjectDirectly(workspace.root)
+        model.startCargoTarget(configurationID: target.id, name: target.name)
+        #expect(await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isGenerationConfirmationPresented == true
+        })
+        await model.continueAfterRunConfigurationGeneration()
+        #expect(operations.generationCallCount == 1)
+        #expect(operations.launchPlanCallCount == 0)
+        #expect(model.runFeatureIfActive?.isGenerationConfirmationPresented == false)
+        #expect(model.runFeatureIfActive?.moduleSessions.isEmpty == true)
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func editConfigurationsWaitsForTheSnapshotThenOpensWithoutLaunching() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let configurations = ReadyRunConfigurationOperations()
+        let model = makeAppModel(workspaceOperations: operations, runConfigurationOperations: configurations)
+        defer { model.editingRunConfiguration = nil; model.closeProject() }
+
+        model.openProjectDirectly(workspace.root)
+        model.showRunConfigurationEditor()
+        #expect(await awaitLoadDrivenChange(on: model) { model.pendingRunAction?.kind == .editConfiguration })
+        #expect(model.editingRunConfiguration == nil)
+        await model.workspaceFeature.refreshCurrent()
+        #expect(await awaitLoadDrivenChange(on: model) { model.editingRunConfiguration != nil })
+        #expect(model.pendingRunAction == nil)
+        #expect(configurations.launchPlanCallCount == 0)
+    }
+
+    /// Run activates the execution module on demand, so it can reach a run
+    /// feature before the workspace snapshot has been applied. Binding the
+    /// workspace there is not enough: generation scans the file inventory the
+    /// run service holds, so identifying a provisional inventory would write a
+    /// `generated.json` that omits entry points the workspace contains.
+    ///
+    /// The snapshot is held until after Run is pressed, then released with a
+    /// real Java entry point, so the test observes both halves of the contract.
+    @Test
+    func runBeforeTheSnapshotDefersGenerationUntilTheInventoryIsComplete() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let model = makeAppModel(workspaceOperations: operations)
+
+        model.openProjectDirectly(workspace.root)
+        model.runSelectedConfiguration()
+
+        // The entry point binds the workspace so existing configuration is
+        // readable, but the pending snapshot must keep generation out.
+        let bound = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.projectLoadState == .bound(workspace: workspace.root.standardizedFileURL)
+        }
+        #expect(bound, "the Run entry point never bound the workspace")
+        #expect(model.runFeatureIfActive?.isProjectReady(for: workspace.root, snapshotID: model.workspaceSnapshotID) == false)
+
+        let runFeature = try #require(model.runFeatureIfActive)
+        await runFeature.generateRunConfigurations()
+        #expect(runFeature.generationState == .projectNotReady)
+        #expect(!workspace.hasGeneratedConfiguration, "a partial inventory must not be written")
+
+        await model.workspaceFeature.refreshCurrent()
+
+        let ready = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            ) == true
+        }
+        #expect(ready, "the applied snapshot never made the run project ready")
+        // Which paths generation then scans is asserted against the run
+        // configuration store in ExecutionModuleTests, because the Swift test
+        // binary does not link the Rust Core that performs the scan.
+    }
+
+    /// Launching from a provisional inventory resolves toolchains without the
+    /// Maven project, so Run has to defer rather than proceed on a bound-only
+    /// workspace. The deferred action is remembered and resumed by the load the
+    /// snapshot drives, which is what lets the user press Run once.
+    @Test
+    func runDefersAndResumesWhenTheSnapshotArrivesLater() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let model = makeAppModel(workspaceOperations: operations)
+
+        model.openProjectDirectly(workspace.root)
+        model.runSelectedConfiguration()
+
+        let deferred = await awaitLoadDrivenChange(on: model) { model.pendingRunAction?.kind == .run }
+        #expect(deferred, "Run must be deferred while the inventory is provisional")
+
+        await model.workspaceFeature.refreshCurrent()
+
+        let ready = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            ) == true
+        }
+        #expect(ready, "the applied snapshot never made the run project ready")
+        let resumed = await awaitLoadDrivenChange(on: model) { model.pendingRunAction == nil }
+        #expect(resumed, "the deferred Run was never resumed")
+    }
+
+    /// A workspace that already has a configuration reports `configurationStatus
+    /// == .ready` as soon as it is bound, which used to be enough to launch. With
+    /// a provisional inventory the Maven project is absent, so toolchains resolve
+    /// without it. Readiness has to be checked before the configuration status.
+    @Test
+    func runWithExistingConfigurationLaunchesOnlyAfterTheSnapshotArrives() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let workspaceOperations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let runConfigurations = ReadyRunConfigurationOperations()
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations
+        )
+
+        defer { model.closeProject() }
+        model.openProjectDirectly(workspace.root)
+        model.runSelectedConfiguration()
+
+        let deferred = await awaitLoadDrivenChange(on: model) { model.pendingRunAction?.kind == .run }
+        #expect(deferred, "Run must be deferred while the file inventory is provisional")
+        guard let runFeature = model.runFeatureIfActive else {
+            Issue.record("The execution module did not activate")
+            await model.shutdownProjectSession()
+            return
+        }
+        #expect(
+            runFeature.configurationStatus == .ready,
+            "the seeded configuration should already report ready"
+        )
+        #expect(
+            runConfigurations.launchPlanCallCount == 0,
+            "Run must not build a launch plan from a provisional inventory"
+        )
+
+        await model.workspaceFeature.refreshCurrent()
+
+        // Production clears the deferred action before it re-issues Run, so
+        // waiting for the action to clear would pass even if the relaunch were
+        // dropped. The launch plan request is what proves Run actually ran.
+        let relaunched = await runConfigurations.launchPlanRequested(1)
+        #expect(relaunched, "the deferred Run was never actually re-issued")
+        #expect(model.pendingRunAction == nil)
+        // Toolbar Run must publish the application's output to the same session
+        // selected by the sidebar, without starting a separate primary process.
+        let configurationID = ReadyRunConfigurationOperations.entryPoint.id
+        #expect(runFeature.selectedProjectSessionID == configurationID)
+        #expect(runFeature.moduleSessions.count == 1)
+        #expect(runFeature.moduleSessions.first?.configurationID == configurationID)
+        #expect(runFeature.moduleSessions.first?.output.contains("Launching is out of scope") == true)
+        #expect(runFeature.output.isEmpty)
+        #expect(!runFeature.isRunning)
+        #expect(runConfigurations.launchPlanCallCount == 1)
+        #expect(
+            runFeature.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            )
+        )
+        await model.shutdownProjectSession()
+    }
+
+    /// When Run's own provisional load is still in flight, the snapshot can land
+    /// and be fully consumed first — including the deferred-run resume, which
+    /// finds nothing pending. The entry point must then re-check the *current*
+    /// snapshot rather than the one it captured before that load, or it defers
+    /// an action nothing will ever resume.
+    @Test
+    func runResumesWhenTheSnapshotLandsDuringTheEntryPointsOwnLoad() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let workspaceOperations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let runConfigurations = InspectionGatedRunConfigurationOperations()
+        defer { runConfigurations.releaseAll() }
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations
+        )
+
+        model.openProjectDirectly(workspace.root)
+        model.runSelectedConfiguration()
+
+        // The Run entry point starts its own load before any scan succeeded, so
+        // it captures "no snapshot applied".
+        #expect(
+            await runConfigurations.inspectionEntered(1),
+            "the Run entry point never started its own load"
+        )
+
+        // The snapshot lands and is fully consumed while that load is suspended.
+        // The refresh cannot be awaited here: the load it drives suspends on the
+        // inspection this test releases further down.
+        let refreshTask = Task { await model.workspaceFeature.refreshCurrent() }
+        #expect(
+            await runConfigurations.inspectionEntered(2),
+            "the snapshot-driven load never started"
+        )
+        runConfigurations.release(2)
+        let ready = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            ) == true
+        }
+        #expect(ready, "the snapshot-driven load never made the run project ready")
+        // Wait for the snapshot-driven load to finish completely, so its resume
+        // point has already run and found nothing deferred.
+        let snapshotLoadFinished = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isLoadingProject == false
+                && runConfigurations.resolveCallCount == 1
+        }
+        #expect(snapshotLoadFinished, "the snapshot-driven load never finished")
+
+        runConfigurations.release(1)
+
+        let relaunched = await runConfigurations.launchPlanRequested(1)
+        #expect(relaunched, "Run was neither launched nor resumed after the snapshot landed")
+        #expect(model.pendingRunAction == nil)
+        _ = await refreshTask.value
+    }
+
+    /// Debugging reaches the same run feature through its own entry point.
+    @Test
+    func debugBeforeTheSnapshotDefersGenerationUntilTheInventoryIsComplete() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let model = makeAppModel(workspaceOperations: operations)
+
+        model.openProjectDirectly(workspace.root)
+        model.startDebugging()
+
+        let bound = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.projectLoadState == .bound(workspace: workspace.root.standardizedFileURL)
+        }
+        #expect(bound, "the Debug entry point never bound the workspace")
+        #expect(model.runFeatureIfActive?.isProjectReady(for: workspace.root, snapshotID: model.workspaceSnapshotID) == false)
+
+        await model.workspaceFeature.refreshCurrent()
+
+        let ready = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            ) == true
+        }
+        #expect(ready, "the applied snapshot never made the run project ready")
+    }
+
+    /// Opening a project normally must reach the same ready state without any
+    /// entry point, so the tool-window path keeps working.
+    @Test
+    func openingAProjectMakesTheRunProjectReadyOnItsOwn() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        // The scan succeeds right away here, which is the ordinary case this test
+        // protects: no entry point is involved.
+        let operations = SequencedWorkspaceOperations(snapshots: [workspace.snapshot])
+        let model = makeAppModel(workspaceOperations: operations)
+
+        model.openProjectDirectly(workspace.root)
+
+        let ready = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            ) == true
+        }
+        #expect(ready, "opening a project should make the run project ready")
+    }
+
+    /// The Run panel's play buttons call `startRunConfiguration`, not
+    /// `runSelectedConfiguration`. That path must defer under a provisional
+    /// inventory and remember the concrete configuration for resume.
+    @Test
+    func startRunConfigurationDefersAndResumesAfterTheSnapshotArrives() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let workspaceOperations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let runConfigurations = ReadyRunConfigurationOperations()
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations
+        )
+        let configuration = ReadyRunConfigurationOperations.entryPoint
+
+        model.openProjectDirectly(workspace.root)
+        model.startRunConfiguration(configuration)
+
+        let deferred = await awaitLoadDrivenChange(on: model) {
+            model.pendingRunAction?.kind == .startConfiguration(configuration)
+        }
+        #expect(deferred, "direct start must be deferred while the inventory is provisional")
+        #expect(
+            runConfigurations.launchPlanCallCount == 0,
+            "direct start must not build a launch plan from a provisional inventory"
+        )
+
+        await model.workspaceFeature.refreshCurrent()
+
+        let relaunched = await runConfigurations.launchPlanRequested(1)
+        #expect(relaunched, "the deferred direct start was never actually re-issued")
+        #expect(model.pendingRunAction == nil)
+    }
+
+    /// The Run panel's "Run All Services" button calls `runAllServiceConfigurations`,
+    /// which must defer under a provisional inventory and remember that batch
+    /// intent — not collapse into a generic `.run`.
+    @Test
+    func runAllServicesDefersAndResumesAfterTheSnapshotArrives() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+        let workspaceOperations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let runConfigurations = ReadyRunConfigurationOperations()
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations
+        )
+
+        model.openProjectDirectly(workspace.root)
+        model.runAllServiceConfigurations()
+
+        let deferred = await awaitLoadDrivenChange(on: model) {
+            model.pendingRunAction?.kind == .runAllServices
+        }
+        #expect(deferred, "run-all-services must be deferred while the inventory is provisional")
+        #expect(
+            runConfigurations.launchPlanCallCount == 0,
+            "run-all-services must not build a launch plan from a provisional inventory"
+        )
+
+        await model.workspaceFeature.refreshCurrent()
+
+        let relaunched = await runConfigurations.launchPlanRequested(1)
+        #expect(relaunched, "the deferred run-all-services was never actually re-issued")
+        #expect(model.pendingRunAction == nil)
+    }
+
+    /// A selected-service batch must remain one deferred action so a snapshot
+    /// arriving later cannot overwrite one launch with another.
+    @Test
+    func selectedServicesDeferAndResumeAsOneBatch() async throws {
+        let workspace = try GenericServiceWorkspaceFixture()
+        defer { workspace.remove() }
+        let services = [ReadyRunConfigurationOperations.selectedServiceA,
+                        ReadyRunConfigurationOperations.serviceEntryPointB]
+        let runConfigurations = ReadyRunConfigurationOperations(configurations: services)
+        let watchContext = GatedGitWatchContextProvider()
+        watchContext.releaseAll()
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot),
+            runConfigurationOperations: runConfigurations,
+            gitWatchContextProvider: watchContext
+        )
+        defer { model.closeProject() }
+        model.openProjectDirectly(workspace.root)
+        model.isTerminalVisible = true
+        model.isProblemsVisible = true
+        model.startSelectedServiceConfigurations(services)
+        #expect(await awaitLoadDrivenChange(on: model) {
+            model.pendingRunAction?.kind == .startSelectedServices(services)
+        }, "The whole selected batch must defer as one snapshot-owned intent")
+        #expect(runConfigurations.launchPlanCallCount == 0)
+
+        await model.workspaceFeature.refreshCurrent()
+        #expect(await runConfigurations.launchPlanRequested(2), "Both selected services must resume")
+        #expect(model.pendingRunAction == nil)
+        #expect(runConfigurations.launchPlanCallCount == 2)
+        #expect(model.runFeatureIfActive?.moduleSessions.map(\.configurationID) == services.map(\.id))
+        #expect(model.runFeatureIfActive?.selectedSessionID == services.first?.id)
+        #expect(model.runFeatureIfActive?.selectedConfigurationID == services.first?.id)
+        #expect(model.isRunVisible && !model.isTerminalVisible && !model.isProblemsVisible)
+        await model.shutdownProjectSession()
+    }
+
+    /// Checked configurations defer together and duplicate IDs launch only once.
+    @Test
+    func checkedBatchDefersTogetherAndAttemptsEveryUniqueConfiguration() async throws {
+        let workspace = try GenericServiceWorkspaceFixture()
+        defer { workspace.remove() }
+        let configurations = [ReadyRunConfigurationOperations.selectedServiceA,
+                              ReadyRunConfigurationOperations.serviceEntryPointB]
+        let operations = ReadyRunConfigurationOperations(configurations: configurations)
+        let watchContext = GatedGitWatchContextProvider()
+        watchContext.releaseAll()
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot),
+            runConfigurationOperations: operations,
+            gitWatchContextProvider: watchContext
+        )
+        defer { model.closeProject() }
+        let ids = configurations.map(\.id)
+        model.openProjectDirectly(workspace.root)
+        await model.performStartRunConfigurations(ids + [ids[0]])
+        #expect(model.pendingRunAction?.kind == .startConfigurations(ids.sorted()))
+        #expect(operations.launchPlanCallCount == 0)
+        let feature = try #require(model.runFeatureIfActive)
+        feature.select(configurations[0])
+
+        await model.workspaceFeature.refreshCurrent()
+        #expect(await operations.launchPlanRequested(2), "Every unique checked configuration must resume")
+        #expect(await awaitChange(on: feature, timeout: .seconds(5)) {
+            feature.moduleSessions.count == ids.count && feature.moduleSessions.allSatisfy {
+                $0.exitCode == 1 && !$0.output.isEmpty
+            }
+        }, "Both failed launch plans must publish their terminal output")
+        #expect(model.pendingRunAction == nil)
+        #expect(operations.launchPlanCallCount == 2)
+        #expect(Set(feature.moduleSessions.map(\.configurationID)) == Set(ids))
+        #expect(feature.selectedSessionID == configurations[0].id,
+                "Later batch launches must not select another output")
+        #expect(feature.selectedConfigurationID == configurations[0].id)
+        await model.shutdownProjectSession()
+    }
+
+    /// A canceled caller must not launch through an already-ready cached module.
+    @Test
+    func canceledCheckedBatchDoesNotLaunchOrDefer() async throws {
+        let workspace = try GenericServiceWorkspaceFixture()
+        defer { workspace.remove() }
+        let configurations = [ReadyRunConfigurationOperations.selectedServiceA,
+                              ReadyRunConfigurationOperations.serviceEntryPointB]
+        let operations = ReadyRunConfigurationOperations(configurations: configurations)
+        let watchContext = GatedGitWatchContextProvider()
+        watchContext.releaseAll()
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations(snapshots: [workspace.snapshot]),
+            runConfigurationOperations: operations,
+            gitWatchContextProvider: watchContext
+        )
+        defer { model.closeProject() }
+        model.openProjectDirectly(workspace.root)
+        do {
+            let feature = try #require(await model.activateExecutionModule()?.runFeature)
+            try #require(await awaitLoadDrivenChange(on: model) {
+                feature.isProjectReady(for: workspace.root.standardizedFileURL,
+                    snapshotID: model.workspaceFeature.appliedSnapshot?.id) && !feature.isLoadingProject
+            }, "Fixture must be ready before cancellation so it exercises the cached launch path")
+            let entered = TestGate()
+            let release = TestGate()
+            let completed = TestGate()
+            let task = Task { @MainActor in
+                defer { completed.open() }
+                entered.open()
+                _ = await release.waitUntilOpen(timeout: .seconds(5))
+                await model.performStartRunConfigurations(configurations.map(\.id))
+            }
+            defer { task.cancel(); release.open() }
+            try #require(await entered.waitUntilOpen(timeout: .seconds(5)), "Canceled caller did not reach its gate")
+            task.cancel()
+            release.open()
+            try #require(await completed.waitUntilOpen(timeout: .seconds(5)), "Canceled checked batch did not terminate")
+            await task.value
+            #expect(operations.launchPlanCallCount == 0)
+            #expect(model.pendingRunAction == nil)
+            #expect(feature.moduleSessions.isEmpty)
+        } catch {
+            await model.shutdownProjectSession()
+            throw error
+        }
+        await model.shutdownProjectSession()
+    }
+
+    /// A batch whose activation/load spans reopening the same path must not
+    /// launch into the new generation, even after the old inspection returns.
+    @Test
+    func selectedServiceBatchFromAnEarlierOpeningIsDiscarded() async throws {
+        let workspace = try GenericServiceWorkspaceFixture()
+        defer { workspace.remove() }
+        let operations = InspectionGatedRunConfigurationOperations()
+        defer { operations.releaseAll() }
+        let watchContext = GatedGitWatchContextProvider()
+        watchContext.releaseAll()
+        let model = makeAppModel(
+            workspaceOperations: SequencedWorkspaceOperations.neverScans(),
+            runConfigurationOperations: operations,
+            gitWatchContextProvider: watchContext
+        )
+        defer { model.closeProject() }
+        model.openProjectDirectly(workspace.root)
+        let earlier = Task {
+            await model.performStartSelectedServiceConfigurations([
+                ReadyRunConfigurationOperations.selectedServiceA,
+                ReadyRunConfigurationOperations.serviceEntryPointB,
+            ])
+        }
+        defer { earlier.cancel() }
+        #expect(await operations.inspectionEntered(1))
+        model.openProjectDirectly(workspace.root)
+        operations.releaseAll()
+        #expect(await waitForRunEntryCompletion(earlier), "The stale batch must finish after its gate is released")
+        #expect(model.pendingRunAction == nil)
+        #expect(operations.launchPlanCallCount == 0)
+        #expect(model.runFeatureIfActive?.moduleSessions.isEmpty != false)
+        await model.shutdownProjectSession()
+    }
+
+    /// Restart must use the same readiness funnel as direct start. A published
+    /// but not-yet-consumed refresh still leaves the run service on the old
+    /// inventory; restarting then would rebuild a launch plan from that stale
+    /// scan.
+    @Test
+    func restartDefersWhenANewerSnapshotIsPublishedButNotYetConsumed() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+
+        let first = workspace.snapshot
+        let secondSource = workspace.root.appendingPathComponent("src/main/java/demo/Other.java")
+        try """
+        package demo;
+        public class Other {
+          public static void main(String[] args) {}
+        }
+        """.write(to: secondSource, atomically: true, encoding: .utf8)
+        let second = WorkspaceSnapshot(
+            root: first.root,
+            files: [workspace.sourceURL, secondSource],
+            id: UUID()
+        )
+
+        let workspaceOperations = SequencedWorkspaceOperations(snapshots: [nil, first, second])
+        let watchContext = GatedGitWatchContextProvider()
+        defer { watchContext.releaseAll() }
+        let runConfigurations = ReadyRunConfigurationOperations()
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations,
+            gitWatchContextProvider: watchContext
+        )
+
+        // Establish an application session through the same deferred-run path the
+        // existing entry tests already cover, then refresh to a newer snapshot
+        // without letting the run service consume it.
+        model.openProjectDirectly(workspace.root)
+        model.runSelectedConfiguration()
+        let deferredRun = await awaitLoadDrivenChange(on: model) { model.pendingRunAction?.kind == .run }
+        #expect(deferredRun, "the initial run must defer until the first snapshot arrives")
+
+        // Each refresh is held at its watch-configuration fetch, so it runs as a
+        // task the test releases; a refresh must also finish before the next one
+        // starts, or the workspace feature would drop it as already refreshing.
+        let firstRefresh = Task { await model.workspaceFeature.refreshCurrent() }
+        defer { firstRefresh.cancel() }
+        #expect(await watchContext.entered(1))
+        watchContext.release(1)
+        let launched = await runConfigurations.launchPlanRequested(1)
+        #expect(launched, "the initial run never requested a launch plan")
+        #expect(model.runFeatureIfActive?.moduleSessions.first?.configurationID == ReadyRunConfigurationOperations.entryPoint.id)
+        #expect(model.pendingRunAction == nil)
+        #expect(await waitForRunEntryCompletion(firstRefresh), "The first refresh must finish after release")
+
+        let refreshTask = Task { await model.workspaceFeature.refreshCurrent() }
+        defer { refreshTask.cancel() }
+        #expect(await watchContext.entered(2))
+        let advanced = await awaitLoadDrivenChange(on: model) {
+            model.workspaceSnapshotID == second.id
+        }
+        #expect(advanced, "the refreshed snapshot was never published")
+        #expect(
+            model.runFeatureIfActive?.isProjectReady(for: workspace.root, snapshotID: first.id) == true,
+            "the run service should still hold the first snapshot while B's callback is held"
+        )
+
+        model.restartSelectedRun()
+        let deferredRestart = await awaitLoadDrivenChange(on: model) {
+            model.pendingRunAction?.kind == .startConfiguration(ReadyRunConfigurationOperations.entryPoint)
+        }
+        #expect(deferredRestart, "Restart must defer while the newer snapshot is unpublished to the run service")
+        #expect(
+            runConfigurations.launchPlanCallCount == 1,
+            "Restart must not rebuild a launch plan from the superseded inventory"
+        )
+
+        watchContext.release(2)
+        let relaunched = await runConfigurations.launchPlanRequested(2)
+        #expect(relaunched, "the deferred Restart was never actually re-issued")
+        #expect(model.pendingRunAction == nil)
+        #expect(await waitForRunEntryCompletion(refreshTask), "The second refresh must finish after release")
+        watchContext.releaseAll()
+        await model.shutdownProjectSession()
+    }
+
+    /// An entry task that started for workspace A must not re-record its action
+    /// against B after a project switch, and must not wipe B's own pending.
+    @Test
+    func directStartFromTheOldWorkspaceIsNotDeferredIntoTheNewWorkspace() async throws {
+        let workspaceA = try JavaWorkspaceFixture()
+        let workspaceB = try JavaWorkspaceFixture()
+        defer {
+            workspaceA.remove()
+            workspaceB.remove()
+        }
+
+        // Neither project ever gets an inventory, so both direct starts take the
+        // pre-snapshot path and the only coordination point is the inspection.
+        let workspaceOperations = SequencedWorkspaceOperations.neverScans()
+        let runConfigurations = InspectionGatedRunConfigurationOperations()
+        defer { runConfigurations.releaseAll() }
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations
+        )
+        let configurationA = ReadyRunConfigurationOperations.entryPoint
+        let configurationB = ReadyRunConfigurationOperations.serviceEntryPoint
+
+        model.openProjectDirectly(workspaceA.root)
+        let earlierStart = Task { await model.performStartRunConfiguration(configurationA) }
+        defer { earlierStart.cancel() }
+        #expect(await runConfigurations.inspectionEntered(1))
+
+        model.openProjectDirectly(workspaceB.root)
+        #expect(model.pendingRunAction == nil, "opening B must clear A's pending")
+
+        // B has no inventory either, so its direct start defers for B itself.
+        model.startRunConfiguration(configurationB)
+        #expect(await runConfigurations.inspectionEntered(2))
+        runConfigurations.release(2)
+        let deferredForB = await awaitLoadDrivenChange(on: model) {
+            model.pendingRunAction?.kind == .startConfiguration(configurationB)
+                && model.pendingRunAction?.identity.url == workspaceB.root.standardizedFileURL
+        }
+        #expect(deferredForB, "B should record its own deferred direct start")
+
+        // A's in-flight ensure finishes after the switch. It must be treated as
+        // stale: no re-defer against B, and B's pending must survive.
+        runConfigurations.release(1)
+        #expect(await waitForRunEntryCompletion(earlierStart), "the stale entry task must finish")
+        #expect(
+            model.pendingRunAction?.kind == .startConfiguration(configurationB)
+                && model.pendingRunAction?.identity.url == workspaceB.root.standardizedFileURL,
+            "B's pending action must survive the stale A task finishing"
+        )
+    }
+
+    /// Reopening the same path starts a new session while the URL stays the same,
+    /// so only the opening's generation separates the two. An entry task from the
+    /// previous opening must be discarded — otherwise it finds the new opening's
+    /// snapshot already applied, reads that as "ready", and launches its own
+    /// configuration into a session the user has replaced.
+    @Test
+    func directStartFromAnEarlierOpeningOfTheSameWorkspaceIsDiscarded() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+
+        // The first opening never gets a snapshot, so the direct start takes the
+        // pre-snapshot path and suspends in its own load; the second opening
+        // scans normally.
+        let workspaceOperations = SequencedWorkspaceOperations.unavailableThenReady(workspace.snapshot)
+        let runConfigurations = InspectionGatedRunConfigurationOperations()
+        defer { runConfigurations.releaseAll() }
+        // This test does not coordinate on the watch configuration, and the real
+        // provider would run Git twice for the two openings.
+        let watchContext = GatedGitWatchContextProvider()
+        watchContext.releaseAll()
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations,
+            gitWatchContextProvider: watchContext
+        )
+        let earlierConfiguration = ReadyRunConfigurationOperations.entryPoint
+
+        model.openProjectDirectly(workspace.root)
+        let earlierStart = Task { await model.performStartRunConfiguration(earlierConfiguration) }
+        defer { earlierStart.cancel() }
+        #expect(
+            await runConfigurations.inspectionEntered(1),
+            "the direct start never began its own load"
+        )
+
+        // Reopen the same path and let this opening reach a fully loaded state.
+        model.openProjectDirectly(workspace.root)
+        #expect(model.pendingRunAction == nil, "reopening must clear the previous pending")
+        #expect(
+            await runConfigurations.inspectionEntered(2),
+            "the reopened project never loaded its own snapshot"
+        )
+        runConfigurations.release(2)
+        let readyForCurrentOpening = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: model.workspaceSnapshotID
+            ) == true
+        }
+        #expect(readyForCurrentOpening, "the reopened project never became ready")
+        let currentSnapshotID = model.workspaceSnapshotID
+
+        // The earlier opening's task finishes last. Its captured URL still
+        // matches, so only the generation can reject it.
+        runConfigurations.release(1)
+        #expect(await waitForRunEntryCompletion(earlierStart), "the earlier opening's entry task must finish")
+        #expect(runConfigurations.launchPlanCallCount == 0,
+                "a task from the previous opening must not launch into the current one")
+        #expect(
+            model.pendingRunAction == nil,
+            "a discarded task must not record a pending action either"
+        )
+        #expect(
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: currentSnapshotID
+            ) == true,
+            "the current opening's inventory must survive the discarded task"
+        )
+    }
+
+    /// When snapshot B is already published but its callback has not consumed it
+    /// into the run service, generation must stop rather than scan the still-ready
+    /// A inventory.
+    @Test
+    func generateRefusesStaleReadyInventoryWhenSnapshotAdvancesDuringLoad() async throws {
+        let workspace = try JavaWorkspaceFixture()
+        defer { workspace.remove() }
+
+        let first = workspace.snapshot
+        let secondSource = workspace.root.appendingPathComponent("src/main/java/demo/Other.java")
+        try """
+        package demo;
+        public class Other {
+          public static void main(String[] args) {}
+        }
+        """.write(to: secondSource, atomically: true, encoding: .utf8)
+        let second = WorkspaceSnapshot(
+            root: first.root,
+            files: [workspace.sourceURL, secondSource],
+            id: UUID()
+        )
+
+        let workspaceOperations = SequencedWorkspaceOperations(snapshots: [first, second])
+        let watchContext = GatedGitWatchContextProvider()
+        defer { watchContext.releaseAll() }
+        let runConfigurations = InventoryRecordingGatedRunConfigurationOperations()
+        defer { runConfigurations.releaseAll() }
+        let model = makeAppModel(
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurations,
+            gitWatchContextProvider: watchContext
+        )
+
+        model.openProjectDirectly(workspace.root)
+        #expect(await watchContext.entered(1))
+        watchContext.release(1)
+        #expect(await runConfigurations.inspectionEntered(1))
+        runConfigurations.release(1)
+
+        let readyForFirst = await awaitLoadDrivenChange(on: model) {
+            model.runFeatureIfActive?.isProjectReady(
+                for: workspace.root,
+                snapshotID: first.id
+            ) == true
+        }
+        #expect(readyForFirst, "the first snapshot never made the run project ready")
+
+        let runFeature = try #require(model.runFeatureIfActive)
+        let refreshTask = Task { await model.workspaceFeature.refreshCurrent() }
+        #expect(await watchContext.entered(2))
+        let advanced = await awaitLoadDrivenChange(on: model) {
+            model.workspaceSnapshotID == second.id
+        }
+        #expect(advanced, "the refreshed snapshot was never published")
+        #expect(
+            runFeature.isProjectReady(for: workspace.root, snapshotID: first.id),
+            "the run service should still hold A while B's callback is held"
+        )
+
+        await model.generateRunConfigurations()
+        #expect(runFeature.generationState == .projectNotReady)
+        #expect(
+            runConfigurations.generatedInventories.isEmpty,
+            "generation must not scan the superseded inventory"
+        )
+
+        watchContext.release(2)
+        #expect(await runConfigurations.inspectionEntered(2))
+        runConfigurations.release(2)
+        _ = await refreshTask.value
+    }
+
+    private func makeAppModel(
+        workspaceOperations: any WorkspaceOperations,
+        runConfigurationOperations: (any RunConfigurationOperations)? = nil,
+        gitWatchContextProvider: (any GitWatchContextProviding)? = nil
+    ) -> AppModel {
+        let store = RunEntryPointTestStore()
+        let settings = AppSettings(store: store)
+        let services = MacServiceContainer(
+            store: store,
+            settings: settings,
+            workspaceOperations: workspaceOperations,
+            runConfigurationOperations: runConfigurationOperations,
+            gitWatchContextProvider: gitWatchContextProvider,
+            // These tests assert load ordering, never toolchain selection. The
+            // real resolver inspects installed JDKs through processes, which
+            // makes every test here depend on the machine and serialize behind
+            // that discovery.
+            runExecutableResolver: StubRunExecutableResolver()
+        ).services
+        return AppModel(settings: settings, services: services)
+    }
+}
+
+/// Awaits a state this suite reaches only after a full snapshot-driven load —
+/// watch configuration, project load, toolchain resolution, and the deferred
+/// resume that follows. That pipeline is far longer than a single publication,
+/// so these waits carry the same deadline as the file's cross-load gates
+/// instead of the shared default a failing test would otherwise hit first.
+@MainActor
+private func awaitLoadDrivenChange(
+    on model: AppModel,
+    until isSatisfied: @escaping @MainActor @Sendable () -> Bool
+) async -> Bool {
+    await awaitChange(on: model, timeout: .seconds(30), until: isSatisfied)
+}
+
+/// A real workspace on disk holding one Java entry point, so generation runs
+/// through the shared Core instead of a stubbed result.
+@MainActor
+private struct JavaWorkspaceFixture {
+    let root: URL
+    let sourceURL: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macidea-run-entry-\(UUID().uuidString)")
+        sourceURL = root.appendingPathComponent("src/main/java/demo/App.java")
+        try FileManager.default.createDirectory(
+            at: sourceURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try """
+        package demo;
+        public class App {
+          public static void main(String[] args) {}
+        }
+        """.write(to: sourceURL, atomically: true, encoding: .utf8)
+    }
+
+    var snapshot: WorkspaceSnapshot {
+        WorkspaceSnapshot(
+            root: FileNode(url: root, isDirectory: true, children: []),
+            files: [sourceURL]
+        )
+    }
+
+    var hasGeneratedConfiguration: Bool {
+        FileManager.default.fileExists(
+            atPath: root.appendingPathComponent(".macidea/run/generated.json").path
+        )
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
+@MainActor
+private struct GenericServiceWorkspaceFixture {
+    let root: URL
+    let sourceURL: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("macidea-service-entry-\(UUID().uuidString)")
+        sourceURL = root.appendingPathComponent("service.txt")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        do { try "fixture".write(to: sourceURL, atomically: true, encoding: .utf8) }
+        catch { try? FileManager.default.removeItem(at: root); throw error }
+    }
+
+    var snapshot: WorkspaceSnapshot {
+        WorkspaceSnapshot(root: FileNode(url: root, isDirectory: true, children: []), files: [sourceURL])
+    }
+
+    func remove() { try? FileManager.default.removeItem(at: root) }
+}
+
+/// Answers toolchain questions without inspecting the machine.
+///
+/// Launching is out of scope for this suite, so resolution never has to succeed;
+/// the protocol's default candidate and refresh behavior is what keeps real JDK
+/// discovery out of these tests.
+private final class StubRunExecutableResolver: RunExecutableResolving {
+    func resolve(
+        _ plan: SharedLaunchPlan,
+        projectURL: URL,
+        options: RunOptions
+    ) throws -> ResolvedRunExecutable {
+        throw RunConfigurationOperationFailure(message: "Launching is out of scope for this test")
+    }
+}
+
+/// Hands out prepared scans in call order, and reports the folder as unreadable
+/// once they run out.
+///
+/// Reporting "no snapshot" is how these tests reach the pre-snapshot entry path.
+/// Suspending the scan instead would model a scan in flight, but the workspace
+/// feature scans from a detached task, so a held scan occupies a thread of the
+/// cooperative pool for the whole test and starves every other suite running in
+/// parallel. The tests coordinate on the run service's inspection and on the
+/// watch-configuration fetch instead, both of which suspend without a thread.
+private final class SequencedWorkspaceOperations: WorkspaceOperations, @unchecked Sendable {
+    private let lock = NSLock()
+    private let snapshots: [WorkspaceSnapshot?]
+    private var scanCount = 0
+
+    init(snapshots: [WorkspaceSnapshot?]) {
+        self.snapshots = snapshots
+    }
+
+    /// No scan ever succeeds, so every opening stays before its inventory.
+    static func neverScans() -> SequencedWorkspaceOperations {
+        SequencedWorkspaceOperations(snapshots: [])
+    }
+
+    /// The first scan finds nothing and later scans succeed, which is what a test
+    /// uses to publish an inventory on demand through `refreshCurrent()`.
+    static func unavailableThenReady(_ snapshot: WorkspaceSnapshot) -> SequencedWorkspaceOperations {
+        SequencedWorkspaceOperations(snapshots: [nil, snapshot, snapshot, snapshot])
+    }
+
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? {
+        lock.lock()
+        let ordinal = scanCount
+        scanCount += 1
+        lock.unlock()
+        guard ordinal < snapshots.count else { return nil }
+        return snapshots[ordinal]
+    }
+
+    func readFile(at rootURL: URL, relativePath: String) -> String? {
+        try? String(contentsOf: rootURL.appendingPathComponent(relativePath), encoding: .utf8)
+    }
+
+    func writeFile(_ text: String, at rootURL: URL, relativePath: String) -> Bool {
+        (try? text.write(
+            to: rootURL.appendingPathComponent(relativePath),
+            atomically: true,
+            encoding: .utf8
+        )) != nil
+    }
+}
+
+/// Reports a workspace that already carries a configuration, which the Swift test
+/// binary cannot obtain from the real store because it does not link the Rust
+/// Core. Records launch-plan requests so a test can prove no launch was built.
+private final class ReadyRunConfigurationOperations: RunConfigurationOperations, @unchecked Sendable {
+    private let lock = NSLock()
+    private var launchPlanCalls = 0
+    private let launchPlanRequests: [TestGate]
+    private var configurationReady: Bool
+    private var generationCalls = 0
+    private let failsGeneration: Bool
+    private let suppliedConfigurations: [RunConfiguration]?
+
+    init(capacity: Int = 8, initiallyReady: Bool = true, failsGeneration: Bool = false,
+         configurations: [RunConfiguration]? = nil) {
+        suppliedConfigurations = configurations
+        launchPlanRequests = (0..<capacity).map { _ in TestGate() }
+        configurationReady = initiallyReady
+        self.failsGeneration = failsGeneration
+    }
+
+    var generationCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generationCalls
+    }
+
+    var launchPlanCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return launchPlanCalls
+    }
+
+    /// Waits for the `ordinal`-th launch plan (1-based) to be requested.
+    ///
+    /// The call count is not published through the model, so observing
+    /// `objectWillChange` could miss an increment that lands after the last
+    /// publication. Signalling from the request itself keeps the wait
+    /// deterministic.
+    ///
+    /// The deadline spans a whole snapshot-driven load — watch configuration,
+    /// project load, and toolchain resolution — so it matches the other
+    /// cross-load gates in this file rather than a single publication.
+    func launchPlanRequested(_ ordinal: Int) async -> Bool {
+        await launchPlanRequests[ordinal - 1].waitUntilOpen(timeout: .seconds(30))
+    }
+
+    func inspect(at projectURL: URL) -> ProjectRunConfigurationInspection {
+        lock.lock()
+        defer { lock.unlock() }
+        return ProjectRunConfigurationInspection(status: configurationReady ? .ready : .missing, diagnostics: [])
+    }
+
+    func generate(at projectURL: URL, files: [URL], modulePaths: [String]) throws -> RunConfigurationGenerationResult {
+        lock.lock()
+        defer { lock.unlock() }
+        generationCalls += 1
+        if failsGeneration { throw RunConfigurationOperationFailure(message: "Generation failed in the fixture") }
+        configurationReady = true
+        return RunConfigurationGenerationResult(entryCount: 2)
+    }
+
+    /// A configuration that does not depend on the active editor file, so a
+    /// resumed Run reaches the launch plan instead of stopping at "no open file".
+    static let entryPoint = RunConfiguration(
+        id: "java-main:demo.App",
+        name: "App",
+        kind: .javaMain,
+        execution: .application,
+        modulePath: nil,
+        mainClass: "demo.App"
+    )
+
+    /// A service configuration so `runAllServiceConfigurations` has something to
+    /// launch after a deferred resume.
+    static let serviceEntryPoint = RunConfiguration(
+        id: "spring-boot:demo.App",
+        name: "App (Spring Boot)",
+        kind: .javaMain,
+        execution: .service,
+        modulePath: nil,
+        mainClass: "demo.App"
+    )
+
+    static let selectedServiceA = RunConfiguration(
+        id: "fixture:service-a", name: "Service A", kind: .process(provider: "fixture.service"),
+        execution: .service, modulePath: nil, mainClass: nil
+    )
+    static let serviceEntryPointB = RunConfiguration(
+        id: "fixture:service-b", name: "Service B", kind: .process(provider: "fixture.service"),
+        execution: .service, modulePath: nil, mainClass: nil
+    )
+
+    func resolve(at projectURL: URL, toolchainCandidates: [ProjectToolchainCandidate]) throws -> RunConfigurationResolution {
+        let entries = suppliedConfigurations ?? [Self.entryPoint, Self.serviceEntryPoint]
+        return RunConfigurationResolution(
+            configurations: entries.map { EffectiveRunConfiguration(configuration: $0, options: RunOptions()) },
+            diagnostics: [], defaultConfigurationID: entries.first?.id
+        )
+    }
+
+    func launchPlan(
+        at projectURL: URL,
+        configurationID: String,
+        currentFile: String?,
+        classPath: String?,
+        debugPort: Int?
+    ) throws -> SharedLaunchPlan {
+        lock.lock()
+        launchPlanCalls += 1
+        let ordinal = launchPlanCalls
+        lock.unlock()
+        launchPlanRequests[ordinal - 1].open()
+        throw RunConfigurationOperationFailure(message: "Launching is out of scope for this test")
+    }
+
+    func migrateLegacySettings(at projectURL: URL, configurationIDs: [String]) throws {}
+}
+
+/// Reports a workspace that already carries a configuration, and lets a test
+/// release each `inspect` individually so it can decide what happens while a
+/// specific project load is suspended.
+private final class InspectionGatedRunConfigurationOperations: RunConfigurationOperations, @unchecked Sendable {
+    private let entered: [TestGate]
+    private let releases: [TestGate]
+    private let launchPlanRequests: [TestGate]
+    private let lock = NSLock()
+    private var inspectCalls = 0
+    private var launchPlanCalls = 0
+    private var resolveCalls = 0
+
+    init(capacity: Int = 8) {
+        entered = (0..<capacity).map { _ in TestGate() }
+        releases = (0..<capacity).map { _ in TestGate() }
+        launchPlanRequests = (0..<capacity).map { _ in TestGate() }
+    }
+
+    var launchPlanCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return launchPlanCalls
+    }
+
+    /// Signalled from the request itself, because the count is not published
+    /// through the model and an `objectWillChange` wait could miss it. The
+    /// deadline spans a whole snapshot-driven load, like the gates above.
+    func launchPlanRequested(_ ordinal: Int) async -> Bool {
+        await launchPlanRequests[ordinal - 1].waitUntilOpen(timeout: .seconds(30))
+    }
+
+    var resolveCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolveCalls
+    }
+
+    /// Waits for the `ordinal`-th inspection (1-based) to reach its gate.
+    func inspectionEntered(_ ordinal: Int) async -> Bool {
+        await entered[ordinal - 1].waitUntilOpen(timeout: .seconds(5))
+    }
+
+    func release(_ ordinal: Int) {
+        releases[ordinal - 1].open()
+    }
+
+    func releaseAll() {
+        releases.forEach { $0.open() }
+    }
+
+    func inspect(at projectURL: URL) -> ProjectRunConfigurationInspection {
+        lock.lock()
+        inspectCalls += 1
+        let ordinal = inspectCalls
+        lock.unlock()
+        // Runs on the run service's utility queue, never the cooperative
+        // executor. The race test holds the first gate across a full
+        // snapshot-driven load, so the deadline must cover that window.
+        entered[ordinal - 1].open()
+        _ = releases[ordinal - 1].waitSynchronously(timeout: 30)
+        return ProjectRunConfigurationInspection(status: .ready, diagnostics: [])
+    }
+
+    func generate(at projectURL: URL, files: [URL], modulePaths: [String]) throws -> RunConfigurationGenerationResult {
+        RunConfigurationGenerationResult(entryCount: 1)
+    }
+
+    func resolve(at projectURL: URL, toolchainCandidates: [ProjectToolchainCandidate]) throws -> RunConfigurationResolution {
+        lock.lock()
+        resolveCalls += 1
+        lock.unlock()
+        return RunConfigurationResolution(
+            configurations: [EffectiveRunConfiguration(
+                configuration: ReadyRunConfigurationOperations.entryPoint,
+                options: RunOptions()
+            )],
+            diagnostics: [],
+            defaultConfigurationID: ReadyRunConfigurationOperations.entryPoint.id
+        )
+    }
+
+    func launchPlan(
+        at projectURL: URL,
+        configurationID: String,
+        currentFile: String?,
+        classPath: String?,
+        debugPort: Int?
+    ) throws -> SharedLaunchPlan {
+        lock.lock()
+        launchPlanCalls += 1
+        let ordinal = launchPlanCalls
+        lock.unlock()
+        launchPlanRequests[ordinal - 1].open()
+        throw RunConfigurationOperationFailure(message: "Launching is out of scope for this test")
+    }
+
+    func migrateLegacySettings(at projectURL: URL, configurationIDs: [String]) throws {}
+}
+
+/// Holds `updateWatchConfiguration`'s git-context fetch so a test can publish a
+/// newer snapshot without letting `onSnapshotLoaded` consume it yet.
+private final class GatedGitWatchContextProvider: GitWatchContextProviding, @unchecked Sendable {
+    private let entered: [TestGate]
+    private let releases: [TestGate]
+    private let queue = DispatchQueue(label: "macidea.tests.gated-git-watch-context")
+    private var calls = 0
+
+    init(capacity: Int = 8) {
+        entered = (0..<capacity).map { _ in TestGate() }
+        releases = (0..<capacity).map { _ in TestGate() }
+    }
+
+    func entered(_ ordinal: Int) async -> Bool {
+        await entered[ordinal - 1].waitUntilOpen(timeout: .seconds(5))
+    }
+
+    func release(_ ordinal: Int) {
+        releases[ordinal - 1].open()
+    }
+
+    func releaseAll() {
+        releases.forEach { $0.open() }
+    }
+
+    func watchContext(for workspace: URL) async -> GitWatchContext? {
+        let ordinal: Int = await withCheckedContinuation { continuation in
+            queue.async {
+                self.calls += 1
+                continuation.resume(returning: self.calls)
+            }
+        }
+        entered[ordinal - 1].open()
+        _ = await releases[ordinal - 1].waitUntilOpen(timeout: .seconds(30))
+        return nil
+    }
+}
+
+/// Like `InspectionGatedRunConfigurationOperations`, but also records every
+/// generate inventory so a superseded-snapshot test can prove generation never
+/// scanned the stale file list.
+private final class InventoryRecordingGatedRunConfigurationOperations: RunConfigurationOperations, @unchecked Sendable {
+    private let entered: [TestGate]
+    private let releases: [TestGate]
+    private let lock = NSLock()
+    private var inspectCalls = 0
+    private var launchPlanCalls = 0
+    private var inventories: [[URL]] = []
+
+    init(capacity: Int = 8) {
+        entered = (0..<capacity).map { _ in TestGate() }
+        releases = (0..<capacity).map { _ in TestGate() }
+    }
+
+    var launchPlanCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return launchPlanCalls
+    }
+
+    var generatedInventories: [[URL]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return inventories
+    }
+
+    func inspectionEntered(_ ordinal: Int) async -> Bool {
+        await entered[ordinal - 1].waitUntilOpen(timeout: .seconds(5))
+    }
+
+    func release(_ ordinal: Int) {
+        releases[ordinal - 1].open()
+    }
+
+    func releaseAll() {
+        releases.forEach { $0.open() }
+    }
+
+    func inspect(at projectURL: URL) -> ProjectRunConfigurationInspection {
+        lock.lock()
+        inspectCalls += 1
+        let ordinal = inspectCalls
+        lock.unlock()
+        entered[ordinal - 1].open()
+        _ = releases[ordinal - 1].waitSynchronously(timeout: 30)
+        return ProjectRunConfigurationInspection(status: .ready, diagnostics: [])
+    }
+
+    func generate(at projectURL: URL, files: [URL], modulePaths: [String]) throws -> RunConfigurationGenerationResult {
+        lock.lock()
+        inventories.append(files)
+        lock.unlock()
+        return RunConfigurationGenerationResult(entryCount: files.count)
+    }
+
+    func resolve(at projectURL: URL, toolchainCandidates: [ProjectToolchainCandidate]) throws -> RunConfigurationResolution {
+        RunConfigurationResolution(
+            configurations: [EffectiveRunConfiguration(
+                configuration: ReadyRunConfigurationOperations.entryPoint,
+                options: RunOptions()
+            )],
+            diagnostics: [],
+            defaultConfigurationID: ReadyRunConfigurationOperations.entryPoint.id
+        )
+    }
+
+    func launchPlan(
+        at projectURL: URL,
+        configurationID: String,
+        currentFile: String?,
+        classPath: String?,
+        debugPort: Int?
+    ) throws -> SharedLaunchPlan {
+        lock.lock()
+        launchPlanCalls += 1
+        lock.unlock()
+        throw RunConfigurationOperationFailure(message: "Launching is out of scope for this test")
+    }
+
+    func migrateLegacySettings(at projectURL: URL, configurationIDs: [String]) throws {}
+}
+
+private final class RunEntryPointTestStore: KeyValueStore, @unchecked Sendable {
+    private var values: [String: Any] = [:]
+
+    func data(forKey key: String) -> Data? { values[key] as? Data }
+    func object(forKey key: String) -> Any? { values[key] }
+    func string(forKey key: String) -> String? { values[key] as? String }
+    func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
+    func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+
+@MainActor
+private func waitForRunEntryCompletion(_ task: Task<Void, Never>) async -> Bool {
+    let completed = TestGate()
+    let observer = Task {
+        await task.value
+        completed.open()
+    }
+    defer { observer.cancel() }
+    return await completed.waitUntilOpen(timeout: .seconds(5))
+}

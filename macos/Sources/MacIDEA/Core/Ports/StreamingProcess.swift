@@ -1,0 +1,4 @@
+import Foundation
+import MacIDEACoreContracts
+
+typealias StreamingProcess = MacIDEACoreContracts.StreamingProcess

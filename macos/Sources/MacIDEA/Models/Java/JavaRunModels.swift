@@ -1,0 +1,14 @@
+import MacIDEACoreContracts
+
+typealias RunOptions = MacIDEACoreContracts.RunOptions
+typealias JavaRunOptions = MacIDEACoreContracts.RunOptions
+typealias RunSession = MacIDEACoreContracts.RunSession
+typealias RunPortConflict = MacIDEACoreContracts.RunPortConflict
+typealias RunConfigurationCapabilities = MacIDEACoreContracts.RunConfigurationCapabilities
+typealias RunConfigurationKind = MacIDEACoreContracts.RunConfigurationKind
+typealias RunConfigurationExecution = MacIDEACoreContracts.RunConfigurationExecution
+typealias RunConfiguration = MacIDEACoreContracts.RunConfiguration
+typealias JavaRunSession = MacIDEACoreContracts.RunSession
+typealias JavaRunPortConflict = MacIDEACoreContracts.RunPortConflict
+typealias JavaRunConfigurationKind = MacIDEACoreContracts.RunConfigurationKind
+typealias JavaRunConfiguration = MacIDEACoreContracts.RunConfiguration

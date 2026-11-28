@@ -1,0 +1,460 @@
+import Foundation
+import UniformTypeIdentifiers
+import SwiftUI
+
+struct RunConfigurationEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var feature: RunFeatureModel
+    let configuration: RunConfiguration
+    @State private var options: RunOptions
+    @State private var projectToolchain: ProjectToolchainSelection
+    @State private var environmentText: String
+    @State private var saveScope: RunConfigurationSaveScope = .local
+    @State private var saveError: String?
+    @State private var activePathPicker: PathPicker?
+    @State private var isPathPickerPresented = false
+
+    init(feature: RunFeatureModel, configuration: RunConfiguration) {
+        self.feature = feature
+        self.configuration = configuration
+        let initialOptions = feature.options(for: configuration)
+        let projectToolchain = feature.projectToolchain
+        _options = State(initialValue: Self.configurationOverrides(initialOptions, defaults: projectToolchain))
+        _projectToolchain = State(initialValue: projectToolchain)
+        _environmentText = State(initialValue: Self.environmentText(from: initialOptions.environment))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    saveScopeSection
+                    configurationSummary
+                    if effectiveCapabilities.contains(.javaRuntime) {
+                        projectToolchainSection
+                    }
+                    runtimeSection
+                    argumentsSection
+                    if effectiveCapabilities.contains(.environment) {
+                        environmentSection
+                    }
+                }
+                .padding(18)
+            }
+
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+            HStack {
+                Button("Reset") {
+                    options = RunOptions()
+                    projectToolchain = ProjectToolchainSelection()
+                    environmentText = ""
+                }
+                .buttonStyle(.borderless)
+                .macideaPointer()
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                Spacer()
+                if let saveError {
+                    Text(saveError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MacIDEATheme.error)
+                        .lineLimit(2)
+                        .frame(maxWidth: 250, alignment: .trailing)
+                }
+                Button("Done") {
+                    options.environment = Self.environment(from: environmentText)
+                    guard let scopedOptions = scopedOptionsForSave() else { return }
+                    if feature.saveEditorChanges(
+                        scopedOptions,
+                        toolchain: projectToolchain,
+                        for: configuration,
+                        scope: saveScope
+                    ) {
+                        dismiss()
+                    } else {
+                        saveError = feature.configurationSaveError
+                    }
+                }
+                    .keyboardShortcut(.defaultAction)
+                    .macideaPointer()
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 48)
+            .background(MacIDEATheme.toolHeader)
+        }
+        .frame(width: 520, height: 470)
+        .background(MacIDEATheme.window)
+        .fileImporter(
+            isPresented: $isPathPickerPresented,
+            allowedContentTypes: activePathPicker?.allowedContentTypes ?? [.folder]
+        ) { result in
+            selectPath(result)
+        }
+    }
+
+    private var effectiveCapabilities: RunConfigurationCapabilities {
+        configuration.effectiveCapabilities(
+            for: model.activeDocument?.url,
+            catalog: model.languageProviderCatalog
+        )
+    }
+
+    private var saveScopeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Save scope")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+            Picker("Save scope", selection: $saveScope) {
+                Text("This Mac").tag(RunConfigurationSaveScope.local)
+                Text("Project").tag(RunConfigurationSaveScope.project)
+            }
+            .pickerStyle(.segmented)
+            Text(saveScope == .local
+                 ? String(localized: "Saved in .macidea/run/local.json and excluded from Git.")
+                 : String(localized: "Saved in .macidea/run/configurations.json for the whole team. Local JDK paths are never shared."))
+                .font(.system(size: 11))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 9) {
+            RunConfigurationIcon(kind: configuration.kind, size: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Run Configuration")
+                    .font(.system(size: 14, weight: .semibold))
+                Text(configuration.name)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .macideaIconButton()
+            .help("Close run configuration")
+        }
+        .foregroundStyle(MacIDEATheme.primaryText)
+        .padding(.horizontal, 14)
+        .frame(height: 48)
+        .background(MacIDEATheme.toolHeader)
+    }
+
+    private var configurationSummary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Configuration")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+            summaryRow(title: "Type", value: configuration.kind.title)
+            summaryRow(title: "Effective source", value: sourceTitle)
+            if let mainClass = configuration.mainClass {
+                summaryRow(title: "Main class", value: mainClass)
+            }
+            if let modulePath = configuration.modulePath {
+                summaryRow(title: "Module", value: modulePath)
+            }
+        }
+    }
+
+    private var sourceTitle: String {
+        switch feature.source(for: configuration) {
+        case .generated: String(localized: "Automatically generated")
+        case .project: String(localized: "Project configuration")
+        case .local: String(localized: "This Mac")
+        }
+    }
+
+    private var runtimeSection: some View {
+        section(title: "Configuration overrides") {
+            if effectiveCapabilities.contains(.javaRuntime) {
+                pathRow(
+                    title: "JDK Home",
+                    placeholder: "Use project default",
+                    text: stringBinding(\.javaHomePath),
+                    chooseDirectory: { chooseDirectory(for: \.javaHomePath) }
+                )
+            }
+            pathRow(
+                title: "Working directory",
+                placeholder: "Use project or file directory",
+                text: stringBinding(\.workingDirectoryPath),
+                chooseDirectory: { chooseDirectory(for: \.workingDirectoryPath) }
+            )
+        }
+    }
+
+    private var projectToolchainSection: some View {
+        section(title: "Project defaults (This Mac)") {
+            if effectiveCapabilities.contains(.javaRuntime) {
+                pathRow(
+                    title: "JDK Home",
+                    placeholder: "Use detected JDK",
+                    text: projectToolchainBinding(\.javaHomePath),
+                    chooseDirectory: { chooseProjectToolchainDirectory(for: \.javaHomePath) }
+                )
+            }
+        }
+    }
+
+    private var argumentsSection: some View {
+        section(title: "Arguments") {
+            if effectiveCapabilities.contains(.javaVMArguments) {
+                argumentField(
+                    title: "VM options",
+                    placeholder: "-Xmx1g",
+                    text: stringBinding(\.vmArguments)
+                )
+            }
+            argumentField(
+                title: "Program arguments",
+                placeholder: "Arguments passed to the program",
+                text: stringBinding(\.arguments)
+            )
+        }
+    }
+
+    private var environmentSection: some View {
+        section(title: "Environment") {
+            TextEditor(text: $environmentText)
+                .font(.system(size: 11.5, design: .monospaced))
+                .frame(minHeight: 72)
+                .padding(5)
+                .macideaRoundedControlBackground(MacIDEATheme.inputBackground, cornerRadius: 5)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(MacIDEATheme.divider, lineWidth: 1)
+                }
+            Text("One NAME=value entry per line")
+                .font(.system(size: 10.5))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+        }
+    }
+
+    private func section<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(LocalizedStringKey(title))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+            content()
+        }
+    }
+
+    private func summaryRow(title: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(LocalizedStringKey(title))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .frame(width: 120, alignment: .leading)
+            Text(value)
+                .lineLimit(1)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 12))
+    }
+
+    private func pathRow(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        chooseDirectory: @escaping () -> Void,
+        chooseHelp: String = "Choose directory"
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(LocalizedStringKey(title))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .frame(width: 120, alignment: .leading)
+            TextField(LocalizedStringKey(placeholder), text: text)
+                .textFieldStyle(.roundedBorder)
+            Button(action: chooseDirectory) {
+                MacIDEASystemIcon(systemImage: "folder")
+            }
+            .macideaIconButton()
+            .help(chooseHelp)
+        }
+        .font(.system(size: 12))
+    }
+
+    private func argumentField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(LocalizedStringKey(title))
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+            TextField(LocalizedStringKey(placeholder), text: text)
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func stringBinding(_ keyPath: WritableKeyPath<RunOptions, String>) -> Binding<String> {
+        Binding(
+            get: { options[keyPath: keyPath] },
+            set: { options[keyPath: keyPath] = $0 }
+        )
+    }
+
+    private func projectToolchainBinding(
+        _ keyPath: WritableKeyPath<ProjectToolchainSelection, String>
+    ) -> Binding<String> {
+        Binding(
+            get: { projectToolchain[keyPath: keyPath] },
+            set: { projectToolchain[keyPath: keyPath] = $0 }
+        )
+    }
+
+
+    private func chooseDirectory(for keyPath: WritableKeyPath<RunOptions, String>) {
+        presentPathPicker(.directory(keyPath))
+    }
+
+    private func chooseFileOrDirectory(for keyPath: WritableKeyPath<RunOptions, String>) {
+        presentPathPicker(.fileOrDirectory(keyPath))
+    }
+
+    private func chooseProjectToolchainDirectory(
+        for keyPath: WritableKeyPath<ProjectToolchainSelection, String>
+    ) {
+        presentPathPicker(.projectToolchainDirectory(keyPath))
+    }
+
+    private func chooseProjectToolchainFileOrDirectory(
+        for keyPath: WritableKeyPath<ProjectToolchainSelection, String>
+    ) {
+        presentPathPicker(.projectToolchainFileOrDirectory(keyPath))
+    }
+
+    private func presentPathPicker(_ picker: PathPicker) {
+        activePathPicker = picker
+        isPathPickerPresented = true
+    }
+
+    private func selectPath(_ result: Result<URL, Error>) {
+        defer { activePathPicker = nil }
+        switch result {
+        case .success(let url):
+            guard let activePathPicker else { return }
+            if saveScope == .project && !activePathPicker.isProjectToolchain {
+                guard let projectURL = model.workspaceURL,
+                      let path = projectRelativePath(url.path, root: projectURL) else {
+                    saveError = String(localized: "Project paths must stay inside the current project.")
+                    return
+                }
+                activePathPicker.assign(path, options: &options, projectToolchain: &projectToolchain)
+            } else {
+                activePathPicker.assign(url.path, options: &options, projectToolchain: &projectToolchain)
+            }
+            saveError = nil
+        case .failure(let error):
+            let cocoaError = error as NSError
+            guard !(cocoaError.domain == NSCocoaErrorDomain && cocoaError.code == NSUserCancelledError) else { return }
+            saveError = error.localizedDescription
+        }
+    }
+
+    private func scopedOptionsForSave() -> RunOptions? {
+        guard saveScope == .project else { return options }
+        guard let projectURL = model.workspaceURL else {
+            saveError = String(localized: "Open a project before choosing project paths.")
+            return nil
+        }
+        var scopedOptions = options
+        for keyPath in [
+            \.javaHomePath,
+            \.workingDirectoryPath
+        ] as [WritableKeyPath<RunOptions, String>] {
+            let value = scopedOptions[keyPath: keyPath].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { continue }
+            guard let relativePath = projectRelativePath(value, root: projectURL) else {
+                saveError = String(localized: "Project paths must stay inside the current project.")
+                return nil
+            }
+            scopedOptions[keyPath: keyPath] = relativePath
+        }
+        return scopedOptions
+    }
+
+    private func projectRelativePath(_ path: String, root: URL) -> String? {
+        let expandedPath = (path as NSString).expandingTildeInPath
+        guard (expandedPath as NSString).isAbsolutePath else { return path }
+        let rootPath = root.standardizedFileURL.path
+        let selectedPath = URL(fileURLWithPath: expandedPath).standardizedFileURL.path
+        if selectedPath == rootPath { return "." }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard selectedPath.hasPrefix(prefix) else { return nil }
+        return String(selectedPath.dropFirst(prefix.count))
+    }
+
+    private enum PathPicker {
+        case directory(WritableKeyPath<RunOptions, String>)
+        case fileOrDirectory(WritableKeyPath<RunOptions, String>)
+        case projectToolchainDirectory(WritableKeyPath<ProjectToolchainSelection, String>)
+        case projectToolchainFileOrDirectory(WritableKeyPath<ProjectToolchainSelection, String>)
+
+        var allowedContentTypes: [UTType] {
+            switch self {
+            case .directory, .projectToolchainDirectory: [.folder]
+            case .fileOrDirectory, .projectToolchainFileOrDirectory: [.item]
+            }
+        }
+
+        var isProjectToolchain: Bool {
+            switch self {
+            case .directory, .fileOrDirectory: false
+            case .projectToolchainDirectory, .projectToolchainFileOrDirectory: true
+            }
+        }
+
+        func assign(
+            _ path: String,
+            options: inout RunOptions,
+            projectToolchain: inout ProjectToolchainSelection
+        ) {
+            switch self {
+            case .directory(let keyPath), .fileOrDirectory(let keyPath):
+                options[keyPath: keyPath] = path
+            case .projectToolchainDirectory(let keyPath), .projectToolchainFileOrDirectory(let keyPath):
+                projectToolchain[keyPath: keyPath] = path
+            }
+        }
+    }
+
+    private static func configurationOverrides(
+        _ options: RunOptions,
+        defaults: ProjectToolchainSelection
+    ) -> RunOptions {
+        var overrides = options
+        if overrides.javaHomePath == defaults.javaHomePath { overrides.javaHomePath = "" }
+        return overrides
+    }
+
+    private static func environmentText(from environment: [String: String]) -> String {
+        environment.keys.sorted().map { key in
+            key + "=" + (environment[key] ?? "")
+        }.joined(separator: "\n")
+    }
+
+    private static func environment(from text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let value = String(line)
+            guard let separator = value.firstIndex(of: "=") else { continue }
+            let key = value[..<separator].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else { continue }
+            result[key] = String(value[value.index(after: separator)...])
+        }
+        return result
+    }
+}
+
+typealias JavaRunConfigurationEditorView = RunConfigurationEditorView

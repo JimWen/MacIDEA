@@ -1,0 +1,48 @@
+MacIDEA
+Copyright 2026 JimWen and MacIDEA contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Origin and Attribution
+================================================================================
+
+MacIDEA is an independent open-source derivative work originally forked from
+Lithe-IDEA (https://github.com/1lck/Lithe-IDEA), licensed under the Apache
+License, Version 2.0.
+
+We gratefully acknowledge the original author (@1lck) and all upstream
+contributors of Lithe-IDEA for building the initial Swift + Rust macOS IDE
+foundation upon which MacIDEA evolved.
+
+Major architectural and product changes introduced in MacIDEA include:
+- Focused macOS-only distribution targeting Go, Rust, and Python (with Web stack
+  planned), removing Windows targets, Java/Maven/Spring/JDTLS bundles, and
+  unrelated integrations.
+- Default process-free Lightweight Intelligence mode in Rust Core with on-demand
+  Precision LSP upgrade, Warm Tab Pool, and single-pass syntax lexing.
+- Native SwiftUI/AppKit AI Agent right-sidebar workbench supporting Antigravity
+  CLI (ACP JSON-RPC 2.0), Codex CLI, Claude Code CLI, Direct HTTP Streaming,
+  block-level Markdown rendering, Git worktree isolation, and checkpoints.
+- Separate signed official native language bundles (GoSupport, RustSupport,
+  PythonSupport) plus zero-code declarative JSON language syntax plugins.
+
+================================================================================
+Third-Party Components
+================================================================================
+
+- SwiftTerm (https://github.com/migueldeicaza/SwiftTerm) — MIT License
+  Vendored with documented local typography/interaction patches under
+  third_party/SwiftTerm/.
+- Sparkle (https://github.com/sparkle-project/Sparkle) — MIT License
+- JetBrains IntelliJ Platform Icons — Apache License 2.0
+- Tree-sitter and language grammars — MIT License
+
+================================================================================
+Trademark Notice
+================================================================================
+
+MacIDEA is an independent open-source project and is not affiliated with,
+sponsored by, or endorsed by Apple Inc. or JetBrains s.r.o. "Mac" and "macOS"
+are trademarks of Apple Inc. "IDEA", "IntelliJ IDEA", "GoLand", "RustRover",
+and "PyCharm" are trademarks of JetBrains s.r.o.

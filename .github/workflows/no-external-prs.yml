@@ -1,0 +1,45 @@
+name: Close External Pull Requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close-external-pr:
+    name: Enforce Issues-only collaboration policy
+    if: github.event.pull_request.user.login != github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post polite notice and close external PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: pull_number,
+              body: [
+                "Thanks for your interest in **MacIDEA**!",
+                "",
+                "MacIDEA is currently in an early, fast-moving stage and **is not accepting external Pull Requests at this time**. Please open a [GitHub Issue](https://github.com/JimWen/MacIDEA/issues) to share bug reports, feedback, or feature ideas.",
+                "",
+                "---",
+                "",
+                "感谢你关注 **MacIDEA**！",
+                "",
+                "本项目当前处于早期快速演进阶段，**暂不接受外部 Pull Request**。欢迎通过 [GitHub Issue](https://github.com/JimWen/MacIDEA/issues) 反馈 Bug 或提交功能建议。"
+              ].join("\n")
+            });
+
+            await github.rest.pulls.update({
+              owner,
+              repo,
+              pull_number,
+              state: "closed"
+            });

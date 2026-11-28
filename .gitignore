@@ -1,0 +1,19 @@
+.DS_Store
+.build/
+rust/target/
+.swiftpm/
+.idea/
+DerivedData/
+/windows/build*/
+dist/
+.artifacts/
+shared/fixtures/projects/**/target/
+*.xcuserstate
+*.xcuserdata/
+design-qa-artifacts/
+docs/visual-qa/
+.reasonix/
+reasonix.toml
+
+# Machine-local executable overrides.
+.macidea/runtime.json

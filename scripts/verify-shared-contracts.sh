@@ -1,0 +1,278 @@
+#!/bin/zsh
+set -euo pipefail
+
+ROOT_DIR="${0:A:h:h}"
+cd "$ROOT_DIR"
+
+if ! command -v rg >/dev/null 2>&1; then
+    rg() {
+        /usr/bin/python3 -c '
+import pathlib, re, sys
+args = sys.argv[1:]
+show_num = quiet = invert = False
+while args and args[0].startswith("-") and args[0] != "--":
+    flag = args.pop(0)
+    for ch in flag[1:]:
+        if ch == "n": show_num = True
+        elif ch == "q": quiet = True
+        elif ch == "v": invert = True
+        else: sys.exit(2)
+if args and args[0] == "--": args.pop(0)
+pat = re.compile(args.pop(0).replace("[:space:]", r"\s"))
+matched = False
+def scan(lines, prefix):
+    global matched
+    for idx, line in enumerate(lines, 1):
+        line = line.rstrip("\r\n")
+        hit = bool(pat.search(line))
+        if invert: hit = not hit
+        if hit:
+            matched = True
+            if quiet: sys.exit(0)
+            out = f"{idx}:{line}" if show_num else line
+            print(f"{prefix}:{out}" if prefix else out)
+if not args:
+    scan(sys.stdin, "")
+else:
+    for target in args:
+        p = pathlib.Path(target)
+        files = [p] if p.is_file() else sorted(f for f in p.rglob("*") if f.is_file())
+        multi = len(args) > 1 or p.is_dir()
+        for f in files:
+            try:
+                text = f.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            scan(text.splitlines(), str(f) if multi else "")
+sys.exit(0 if matched else 1)
+' "$@"
+    }
+fi
+
+for fixture in shared/fixtures/**/*.json; do
+    /usr/bin/ruby -rjson -e 'JSON.parse(File.read(ARGV.fetch(0)))' "$fixture"
+done
+
+for schema in shared/contracts/*.schema.json; do
+    /usr/bin/ruby -rjson -e 'JSON.parse(File.read(ARGV.fetch(0)))' "$schema"
+done
+
+module_fixture="shared/fixtures/modules/built-in-v1.json"
+plugin_fixture="shared/fixtures/plugins/official-v1.json"
+github_fixture="shared/fixtures/github/pull-request-v1.json"
+workbench_background_fixture="shared/fixtures/settings/workbench-background-v1.json"
+syntax_theme_fixture="shared/fixtures/editor-themes/macidea-v1.json"
+update_schema="shared/contracts/update-v1.schema.json"
+update_fixture="shared/fixtures/updates/update-v1.json"
+macos_syntax_colors="macos/Sources/MacIDEA/Resources/SyntaxHighlighting/color-mappings.json"
+
+fixture_ids=$(/usr/bin/ruby -rjson -e 'puts JSON.parse(File.read(ARGV.fetch(0))).fetch("modules").map { |m| m.fetch("id") }.sort' "$module_fixture")
+swift_ids=$(rg '^[[:space:]]*static let .* = ModuleID\("dev\.macidea\.[^"]+"\)' macos/Sources/MacIDEAModuleAPI/Lifecycle/ModuleTypes.swift \
+    | sed -E 's/.*ModuleID\("([^"]+)"\).*/\1/' \
+    | sort)
+if [[ "$fixture_ids" != "$swift_ids" ]]; then
+    print -u2 "Built-in module fixture and Swift ModuleID declarations differ"
+    diff <(print -r -- "$fixture_ids") <(print -r -- "$swift_ids") || true
+    exit 1
+fi
+
+fixture_capability_ids=$(/usr/bin/ruby -rjson -e 'puts JSON.parse(File.read(ARGV.fetch(0))).fetch("modules").flat_map { |m| m.fetch("capabilities") }.uniq.sort' "$module_fixture")
+swift_capability_ids=$(rg '^[[:space:]]*static let .* = ModuleCapabilityID\("dev\.macidea\.capability\.[^"]+"\)' macos/Sources/MacIDEAModuleAPI/Lifecycle/ModuleTypes.swift \
+    | sed -E 's/.*ModuleCapabilityID\("([^"]+)"\).*/\1/' \
+    | sort)
+if [[ "$fixture_capability_ids" != "$swift_capability_ids" ]]; then
+    print -u2 "Built-in module fixture and Swift capability declarations differ"
+    diff <(print -r -- "$fixture_capability_ids") <(print -r -- "$swift_capability_ids") || true
+    exit 1
+fi
+
+/usr/bin/ruby -rjson -e '
+  data = JSON.parse(File.read(ARGV.fetch(0)))
+  abort "module fixture version must be 1" unless data["version"] == 1
+  modules = data.fetch("modules")
+  abort "module IDs must be sorted" unless modules.map { |m| m.fetch("id") } == modules.map { |m| m.fetch("id") }.sort
+  abort "workspace must be the only required module" unless modules.select { |m| m.fetch("required") }.map { |m| m.fetch("id") } == ["dev.macidea.workspace"]
+  abort "AI must be disabled by default" unless modules.find { |m| m.fetch("id") == "dev.macidea.ai-assistance" }.fetch("defaultState") == "disabled"
+  abort "Database must be disabled by default" unless modules.find { |m| m.fetch("id") == "dev.macidea.database" }.fetch("defaultState") == "disabled"
+  allowed_states = ["enabled", "disabled"]
+  allowed_scopes = ["application", "workspace"]
+  allowed_policies = ["eager", "onDemand", "manual"]
+  allowed_sleep_kinds = ["never", "whenIdle"]
+  allowed_contribution_kinds = ["command", "toolWindow", "settings", "status"]
+  ids = modules.map { |m| m.fetch("id") }
+  contribution_ids = []
+  modules.each do |m|
+    abort "invalid defaultState" unless allowed_states.include?(m.fetch("defaultState"))
+    abort "invalid scope" unless allowed_scopes.include?(m.fetch("scope"))
+    abort "invalid activationPolicy" unless allowed_policies.include?(m.fetch("activationPolicy"))
+    sleep_policy = m.fetch("sleepPolicy")
+    abort "invalid sleepPolicy" unless allowed_sleep_kinds.include?(sleep_policy.fetch("kind"))
+    if sleep_policy.fetch("kind") == "whenIdle"
+      abort "invalid idle interval" unless sleep_policy.fetch("afterSeconds").is_a?(Numeric) && sleep_policy.fetch("afterSeconds") > 0
+    else
+      abort "never sleep policy must not have an interval" if sleep_policy.key?("afterSeconds")
+    end
+    dependencies = m.fetch("dependencies")
+    abort "dependencies must be sorted" unless dependencies == dependencies.sort
+    abort "unknown module dependency" unless dependencies.all? { |dependency| ids.include?(dependency) }
+    capabilities = m.fetch("capabilities")
+    abort "capabilities must be sorted" unless capabilities == capabilities.sort
+    abort "module capability is missing" if capabilities.empty?
+    contributions = m.fetch("contributions")
+    abort "contributions must be sorted" unless contributions.map { |c| c.fetch("id") } == contributions.map { |c| c.fetch("id") }.sort
+    contributions.each do |contribution|
+      abort "invalid contribution kind" unless allowed_contribution_kinds.include?(contribution.fetch("kind"))
+      contribution_ids << contribution.fetch("id")
+    end
+  end
+  capability_provider_counts = modules
+    .flat_map { |m| m.fetch("capabilities") }
+    .each_with_object(Hash.new(0)) { |capability, counts| counts[capability] += 1 }
+  abort "capabilities must have one provider" unless capability_provider_counts.values.all? { |count| count == 1 }
+  abort "contribution IDs must be globally unique" unless contribution_ids.uniq.length == contribution_ids.length
+' "$module_fixture"
+
+/usr/bin/ruby -rjson -e '
+  plugins = JSON.parse(File.read(ARGV.fetch(0)))
+  abort "plugin fixture schema must be 1" unless plugins.fetch("schemaVersion") == 1
+  abort "plugin API version must be 1" unless plugins.fetch("pluginAPIVersion") == 1
+  entries = plugins.fetch("plugins")
+  ids = entries.map { |plugin| plugin.fetch("id") }
+  abort "plugin IDs must be sorted" unless ids == ids.sort
+  owned_modules = entries.flat_map { |plugin| plugin.fetch("moduleIDs") }
+  abort "plugin module IDs must be unique" unless owned_modules.uniq.length == owned_modules.length
+  entries.each do |plugin|
+    abort "plugin API mismatch" unless plugin.fetch("apiVersion") == plugins.fetch("pluginAPIVersion")
+    abort "official plugin signature policy mismatch" unless plugin.fetch("vendor").fetch("signatureRequirement") == "sameTeamAsHost"
+    abort "plugin module IDs must be sorted" unless plugin.fetch("moduleIDs") == plugin.fetch("moduleIDs").sort
+  end
+' "$plugin_fixture"
+
+/usr/bin/ruby -rjson -e '
+  data = JSON.parse(File.read(ARGV.fetch(0)))
+  abort "GitHub fixture schema must be 1" unless data.fetch("schemaVersion") == 1
+  pull = data.fetch("pullRequest")
+  labels = pull.fetch("labels").map { |label| label.fetch("name") }
+  assignees = pull.fetch("assignees").map { |user| user.fetch("login") }
+  abort "GitHub labels must be sorted" unless labels == labels.sort
+  abort "GitHub assignees must be sorted" unless assignees == assignees.sort
+  abort "GitHub fixture must not contain a credential" if File.read(ARGV.fetch(0)).match?(/accessToken|clientSecret|password/)
+' "$github_fixture"
+
+/usr/bin/ruby -rjson -e '
+  fixture = JSON.parse(File.read(ARGV.fetch(0)))
+  macos = JSON.parse(File.read(ARGV.fetch(1)))
+
+  abort "syntax theme fixture version must be 1" unless fixture.fetch("version") == 1
+  abort "syntax theme fixture ID must be macidea" unless fixture.fetch("id") == "macidea"
+
+  palette_roles = %w[
+    attribute boolean comment constant function invalid jsx jsx-attribute keyword null
+    number operator property punctuation regex string tag text type variable
+  ].sort
+  expected_fallbacks = {
+    "annotation" => "attribute",
+    "documentationComment" => "comment",
+    "field" => "property",
+    "functionCall" => "function",
+    "functionDeclaration" => "function",
+    "parameter" => "variable",
+    "typeParameter" => "type"
+  }
+  fallbacks = fixture.fetch("fallbacks")
+  abort "syntax role fallbacks differ from v1" unless fallbacks == expected_fallbacks
+
+  appearances = fixture.fetch("appearances")
+  abort "syntax theme must define light and dark" unless appearances.keys.sort == %w[dark light]
+  color_pattern = /\A#[0-9a-f]{6}(?:[0-9a-f]{2})?\z/i
+  appearances.each do |appearance, palette|
+    abort "#{appearance} syntax roles differ from v1" unless palette.keys.sort == palette_roles
+    palette.each_value do |color|
+      abort "invalid #{appearance} syntax color #{color.inspect}" unless color.match?(color_pattern)
+    end
+  end
+
+  resolve_role = lambda do |appearance, role, trail = []|
+    palette = appearances.fetch(appearance)
+    return palette.fetch(role) if palette.key?(role)
+    abort "unknown syntax role #{role}" unless fallbacks.key?(role)
+    abort "cyclic syntax role fallback for #{role}" if trail.include?(role)
+    resolve_role.call(appearance, fallbacks.fetch(role), trail + [role])
+  end
+
+  macos_role_sources = {
+    "text" => "text",
+    "keyword" => "keyword",
+    "annotation" => "annotation",
+    "type" => "type",
+    "property" => "property",
+    "boolean" => "boolean",
+    "constant" => "constant",
+    "documentationComment" => "documentationComment",
+    "field" => "field",
+    "functionCall" => "functionCall",
+    "functionDeclaration" => "functionDeclaration",
+    "null" => "null",
+    "number" => "number",
+    "operator" => "operator",
+    "parameter" => "parameter",
+    "punctuation" => "punctuation",
+    "string" => "string",
+    "comment" => "comment",
+    "typeParameter" => "typeParameter",
+    "variable" => "variable"
+  }
+  macos_defaults = macos.fetch("defaults")
+  abort "macOS syntax roles differ from the shared subset" unless macos_defaults.keys.sort == macos_role_sources.keys.sort
+  %w[light dark].each do |appearance|
+    macos_role_sources.each do |macos_role, shared_role|
+      value = macos_defaults.fetch(macos_role)
+      abort "macOS #{macos_role} must define light and dark colors" unless value.is_a?(Hash)
+      actual = value.fetch(appearance)
+      expected = resolve_role.call(appearance, shared_role)
+      abort "macOS #{appearance} #{macos_role} differs from shared palette" unless actual.casecmp?(expected)
+    end
+  end
+
+' "$syntax_theme_fixture" "$macos_syntax_colors"
+
+/usr/bin/ruby -rjson -e '
+  background = JSON.parse(File.read(ARGV.fetch(0)))
+  abort "workbench background fixture version must be 1" unless background.fetch("version") == 1
+  abort "workbench background fixture has unexpected fields" unless background.keys.sort == ["opacity", "source", "version"]
+  opacity = background.fetch("opacity")
+  abort "workbench background opacity must be between 0.05 and 1" unless opacity.is_a?(Numeric) && opacity.between?(0.05, 1)
+  source = background.fetch("source")
+  kind = source.fetch("kind")
+  abort "invalid workbench background source" unless ["none", "bundled", "custom"].include?(kind)
+  if kind == "bundled"
+    abort "bundled workbench background requires a stable slot" unless source.keys.sort == ["bundledSlot", "kind"] && source.fetch("bundledSlot").match?(/^(0[1-9]|10)$/)
+  else
+    abort "non-bundled workbench background must not carry platform data" unless source.keys == ["kind"]
+  end
+' "$workbench_background_fixture"
+
+/usr/bin/ruby -rjson -e '
+  schema = JSON.parse(File.read(ARGV.fetch(0)))
+  fixture = JSON.parse(File.read(ARGV.fetch(1)))
+
+  abort "update schema ID mismatch" unless schema.fetch("$id").end_with?("/update-v1.schema.json")
+  abort "update schema version mismatch" unless schema.dig("properties", "schemaVersion", "const") == 1
+  expected_states = %w[idle checking available downloading installing upToDate failed]
+  abort "update states differ from v1" unless fixture.fetch("states") == expected_states
+  error_codes = fixture.fetch("errorCodes")
+  abort "update error codes must be unique" unless error_codes.uniq.length == error_codes.length
+  abort "update error codes must be sorted" unless error_codes == error_codes.sort
+  preferences = fixture.fetch("preferenceSemantics")
+  abort "Later must suppress for 24 hours" unless preferences.fetch("laterHours") == 24
+  abort "manual checks must ignore suppression" unless preferences.fetch("manualChecksIgnoreSuppression") == true
+
+  sample = fixture.fetch("availableState")
+  required = %w[schemaVersion currentVersion targetVersion releaseDate releaseNotes releaseURL status downloadProgress errorCode]
+  abort "update fixture fields differ from v1" unless sample.keys.sort == required.sort
+  abort "update fixture schema version mismatch" unless sample.fetch("schemaVersion") == 1
+  abort "update fixture state mismatch" unless sample.fetch("status") == "available"
+  abort "update fixture release URL must be HTTPS" unless sample.fetch("releaseURL").start_with?("https://")
+' "$update_schema" "$update_fixture"
+
+print "Shared contract verification passed: JSON fixtures are valid"

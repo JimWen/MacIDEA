@@ -1,0 +1,8 @@
+import MacIDEACoreContracts
+
+typealias LanguageRunContext = MacIDEACoreContracts.LanguageRunContext
+typealias RunArgumentParser = MacIDEACoreContracts.RunArgumentParser
+typealias LanguageRunPlanError = MacIDEACoreContracts.LanguageRunPlanError
+typealias LanguageRunProvider = MacIDEACoreContracts.LanguageRunProvider
+typealias StandardLanguageRunProvider = MacIDEACoreContracts.StandardLanguageRunProvider
+typealias LanguageRunProviderRegistry = MacIDEACoreContracts.LanguageRunProviderRegistry

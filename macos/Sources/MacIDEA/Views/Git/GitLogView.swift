@@ -1,0 +1,2755 @@
+import AppKit
+import SwiftUI
+import MacIDEAGitModule
+
+struct GitLogView: View {
+    @ObservedObject var feature: GitFeatureModel
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var settings: AppSettings
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
+    @State private var hoveredToolTab: GitToolTab?
+    @State private var localExpanded = true
+    @State private var remoteExpanded = true
+    @State private var tagsExpanded = true
+    @State private var collapsedReferenceGroups: Set<String> = []
+    @State private var collapsedFileGroups: Set<String> = []
+    @State private var localReferenceRows: [GitReferenceRow] = []
+    @State private var remoteReferenceRows: [GitReferenceRow] = []
+    @State private var tagReferenceRows: [GitReferenceRow] = []
+    @State private var currentReferenceCache = GitCurrentReferenceCache()
+    @State private var branchDialogRequest: GitBranchDialogRequest?
+    @State private var tagDialogRequest: GitTagDialogRequest?
+    @State private var pendingPushReference: GitReference?
+    @State private var pendingCommitOperation: GitCommitOperationRequest?
+    @State private var pendingBranchOperation: GitBranchOperationRequest?
+    @State private var pendingTagDeletion: GitReference?
+    @State private var comparisonSourceReference: GitReference?
+    @State private var showCommitDecorations = true
+    @State private var referenceSearchQuery = ""
+    @State private var showLongGraphEdges = false
+    @State private var selectedGitToolTab = GitToolTab.log
+    @State private var selectedGitLogAuthor: GitLogAuthorSelection?
+    @State private var selectedGitLogDatePreset = GitLogDatePreset.anyTime
+    @State private var gitLogPathFilter = ""
+    @State private var gitLogPathDraft = ""
+    @State private var showsGitLogPathPopover = false
+    @State private var gitCommitFileLoadTask: Task<Void, Never>?
+    @State private var showsGitLogBranchFilterPopover = false
+    @State private var showsFetchOptions = false
+    @State private var showsGitLogAuthorFilterPopover = false
+    @State private var graphPresentation = GitGraphPresentation.empty
+    @FocusState private var gitLogSearchFocused: Bool
+    @FocusState private var gitLogCommitListFocused: Bool
+
+    private struct ConsoleTailState: Equatable {
+        let id: UUID?
+        let state: GitConsoleEntryState?
+        let succeeded: Bool?
+    }
+
+    /// IntelliJ's Git tool window uses the macOS system UI font throughout;
+    /// only hashes and timestamps use a monospaced face. Keeping these values
+    /// together makes the Git surface read as one coherent tool window.
+    private enum GitVisual {
+        static let title = Font.system(size: 13.5, weight: .semibold)
+        static let toolbar = Font.system(size: 12.5, weight: .regular)
+        static let section = Font.system(size: 13, weight: .regular)
+        static let body = Font.system(size: 13, weight: .regular)
+        static let bodyMedium = Font.system(size: 13, weight: .regular)
+        static let meta = Font.system(size: 12, weight: .regular)
+        static let monoMeta = Font.system(size: 12, weight: .regular, design: .monospaced)
+        static let treeRowHeight: CGFloat = 24
+        static let toolbarHeight: CGFloat = 32
+        static let commitFileLoadDelay = Duration.milliseconds(120)
+        static let darkConsoleText = Color(red: 0.76, green: 0.77, blue: 0.79)
+        static let darkConsoleMetadata = Color(red: 0.69, green: 0.70, blue: 0.72)
+    }
+
+    private enum GitToolTab {
+        case log
+        case worktrees
+        case console
+    }
+
+    var body: some View {
+        let _ = MacIDEASignpost.bodyEvaluated("GitLogView")
+        VStack(spacing: 0) {
+            toolWindowHeader
+            primaryContent
+        }
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+        .task(id: graphProjectionIdentity) {
+            let identity = graphProjectionIdentity
+            let commits = hasActiveGitLogFilter ? feature.displayedGitCommits : feature.gitCommits
+            let references = feature.gitReferences
+            let repositoryCommits = feature.gitGraphRepositoryCommits
+            let visibleHashes = visibleCommitHashes
+            let options: GitGraphDisplayOptions = showLongGraphEdges ? .expanded : .compact
+            let task = Task.detached(priority: .userInitiated) {
+                let layout = GitGraphLayoutService.layout(commits: commits, references: references,
+                    repositoryCommits: repositoryCommits, visibleHashes: visibleHashes, options: options)
+                return GitGraphPresentation(rows: layout.rows,
+                    routingSnapshot: GitGraphLayoutService.routingSnapshot(for: layout),
+                    hasMissingParents: layout.hasMissingParents)
+            }
+            let presentation = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard !Task.isCancelled, graphProjectionIdentity == identity else { return }
+            graphPresentation = presentation
+        }
+        // The three section arrays are derived, not user state. Rebuilding them
+        // here rather than in `body` keeps the flattening off the render path
+        // while still reacting to both inputs it depends on.
+        .task(id: referenceRowsTaskIdentity) {
+            rebuildReferenceRows()
+        }
+        .task(id: gitLogFilterTaskIdentity) {
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+            } catch {
+                return
+            }
+            // `Date()` is captured here — once, at the moment the debounced
+            // task fires — so date-range boundaries are stable for this query.
+            await model.applyGitLogFilter(gitLogQuery(now: Date()))
+        }
+        .onChange(of: model.gitRepositoryRoot) { _ in
+            referenceSearchQuery = ""
+            graphPresentation = .empty
+            selectedGitLogAuthor = nil
+            selectedGitLogDatePreset = .anyTime
+            gitLogPathFilter = ""
+            gitLogPathDraft = ""
+        }
+        .onChange(of: consoleTailState) { tail in
+            guard tail.state == .completed || tail.state == .unconfirmed, tail.succeeded == false else { return }
+            selectedGitToolTab = .console
+        }
+        .sheet(isPresented: $showsFetchOptions) {
+            GitFetchDialog(feature: feature) { options in
+                Task { await feature.fetchGit(options: options) }
+            }
+        }
+        .onAppear {
+            if let commit = model.selectedGitCommit {
+                scheduleGitCommitFileLoad(for: commit)
+            }
+        }
+        .onDisappear {
+            gitCommitFileLoadTask?.cancel()
+        }
+        .sheet(item: $branchDialogRequest) { request in
+            GitBranchNameDialog(request: request) { name, checkout in
+                Task {
+                    switch request.kind {
+                    case .create:
+                        await model.createBranch(
+                            named: name,
+                            from: request.reference,
+                            checkout: checkout
+                        )
+                    case .rename:
+                        await model.renameBranch(request.reference, to: name)
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Push '\(pendingPushReference?.shortName ?? "")'?",
+            isPresented: Binding(
+                get: { pendingPushReference != nil },
+                set: { if !$0 { pendingPushReference = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Push") {
+                guard let reference = pendingPushReference else { return }
+                pendingPushReference = nil
+                Task { await model.pushBranch(reference) }
+            }
+            .macideaPointer()
+            Button("Cancel", role: .cancel) {
+                pendingPushReference = nil
+            }
+            .macideaPointer()
+        } message: {
+            Text("This sends the selected local branch to its configured remote.")
+        }
+        .confirmationDialog(
+            LocalizedStringKey(pendingCommitOperation?.kind.title ?? "Git operation"),
+            isPresented: Binding(
+                get: { pendingCommitOperation != nil },
+                set: { if !$0 { pendingCommitOperation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let operation = pendingCommitOperation {
+                Button(LocalizedStringKey(operation.kind.actionTitle)) {
+                    pendingCommitOperation = nil
+                    Task {
+                        switch operation.kind {
+                        case .cherryPick:
+                            await model.cherryPick(operation.commit)
+                        case .revert:
+                            await model.revert(operation.commit)
+                        case .reset:
+                            await model.resetCurrentBranch(to: operation.commit)
+                        }
+                    }
+                }
+                .disabled(model.isPerformingBranchOperation)
+                .macideaPointer()
+            }
+            Button("Cancel", role: .cancel) {
+                pendingCommitOperation = nil
+            }
+            .macideaPointer()
+        } message: {
+            if let operation = pendingCommitOperation {
+                Text(operation.kind.message(for: operation.commit))
+            }
+        }
+        .confirmationDialog(
+            LocalizedStringKey(pendingBranchOperation?.kind.title ?? "Git branch operation"),
+            isPresented: Binding(
+                get: { pendingBranchOperation != nil },
+                set: { if !$0 { pendingBranchOperation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let operation = pendingBranchOperation {
+                Button(LocalizedStringKey(operation.kind.actionTitle), role: operation.kind == .delete ? .destructive : nil) {
+                    pendingBranchOperation = nil
+                    Task {
+                        switch operation.kind {
+                        case .delete:
+                            await model.deleteBranch(operation.reference)
+                        case .merge:
+                            await model.mergeBranch(operation.reference)
+                        case .rebase:
+                            await model.rebaseCurrentBranch(onto: operation.reference)
+                        case .checkoutAndRebase:
+                            await model.checkoutAndRebase(operation.reference)
+                        case .pullRebase:
+                            await model.pullRemoteReference(operation.reference, strategy: .rebase)
+                        case .pullMerge:
+                            await model.pullRemoteReference(operation.reference, strategy: .merge)
+                        }
+                    }
+                }
+                .disabled(model.isPerformingBranchOperation)
+                .macideaPointer()
+            }
+            Button("Cancel", role: .cancel) {
+                pendingBranchOperation = nil
+            }
+            .macideaPointer()
+        } message: {
+            if let operation = pendingBranchOperation {
+                Text(operation.kind.message(for: operation.reference))
+            }
+        }
+        .modifier(GitTagDialogsModifier(
+            tagDialogRequest: $tagDialogRequest,
+            pendingTagDeletion: $pendingTagDeletion
+        ))
+        .modifier(GitHistoryEditingPresentation(editor: feature.historyEditing))
+        .modifier(GitInteractiveRebasePresentation(editor: feature.interactiveRebase))
+        .modifier(GitPatchPresentation(editor: feature.patchExchange, surface: .log))
+    }
+
+    /// The tab split lives outside `body` because the main expression is
+    /// already close to the type-checker limit.
+    private var consoleTailState: ConsoleTailState {
+        let entry = feature.gitConsoleEntries.last
+        return ConsoleTailState(id: entry?.id, state: entry?.state, succeeded: entry?.succeeded)
+    }
+
+    @ViewBuilder
+    private var primaryContent: some View {
+        switch selectedGitToolTab {
+        case .log:
+            logTabContent
+        case .worktrees:
+            GitWorktreesView(feature: feature)
+        case .console:
+            gitConsolePane
+        }
+    }
+
+    private var logTabContent: some View {
+        Group {
+            GitInteractiveRebaseStatusView(editor: feature.interactiveRebase) { name, session in
+                await feature.createHistoryRecoveryBranch(named: name, from: session)
+            }
+            GitHistoryRewriteOutcomeView(editor: feature.historyEditing) { name, rewrite in
+                await feature.createHistoryRecoveryBranch(named: name, from: rewrite)
+            }
+            if let deletedBranch = model.recentlyDeletedBranch {
+                deletedReferenceBanner(
+                    icon: "arrow.triangle.branch",
+                    message: "Deleted branch '\(deletedBranch.name)'",
+                    onRestore: { await model.restoreRecentlyDeletedBranch() },
+                    onDismiss: { model.dismissDeletedBranchBanner() }
+                )
+            }
+            if let deletedTag = model.recentlyDeletedTag {
+                deletedReferenceBanner(
+                    icon: "tag",
+                    message: "Deleted tag '\(deletedTag.name)'",
+                    onRestore: { await model.restoreRecentlyDeletedTag() },
+                    onDismiss: { model.dismissDeletedTagBanner() }
+                )
+            }
+            logPanes
+        }
+    }
+
+    private var logPanes: some View {
+        HStack(spacing: 0) {
+            gitActionRail
+            Rectangle().fill(MacIDEATheme.divider).frame(width: 1)
+            GeometryReader { geometry in
+                GitLogThreePaneLayout(
+                    availableWidth: geometry.size.width,
+                    referencePane: { referencePane },
+                    commitPane: { commitPane },
+                    detailPane: { detailPane }
+                )
+            }
+        }
+    }
+
+    /// The New Tag sheet and its delete confirmation live in a modifier
+    /// because the main `body` expression is already close to the type-checker
+    /// limit; an explicit `ViewModifier` keeps both type-checkable.
+    private struct GitTagDialogsModifier: ViewModifier {
+        @Binding var tagDialogRequest: GitTagDialogRequest?
+        @Binding var pendingTagDeletion: GitReference?
+        @EnvironmentObject private var model: AppModel
+
+        func body(content: Content) -> some View {
+            content
+                .sheet(item: $tagDialogRequest) { request in
+                    GitTagNameDialog(request: request) { name, message in
+                        // Returning the failure keeps the dialog open so the
+                        // error appears where the user typed, like IntelliJ's
+                        // New Tag dialog.
+                        await model.createTag(at: request.commit, name: name, message: message)
+                    }
+                }
+                .confirmationDialog(
+                    "Delete tag '\(pendingTagDeletion?.shortName ?? "")'?",
+                    isPresented: Binding(
+                        get: { pendingTagDeletion != nil },
+                        set: { if !$0 { pendingTagDeletion = nil } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    Button("Delete", role: .destructive) {
+                        guard let reference = pendingTagDeletion else { return }
+                        pendingTagDeletion = nil
+                        Task { await model.deleteTag(reference) }
+                    }
+                    .disabled(model.isPerformingBranchOperation)
+                    .macideaPointer()
+                    Button("Cancel", role: .cancel) {
+                        pendingTagDeletion = nil
+                    }
+                    .macideaPointer()
+                } message: {
+                    Text("This removes the tag from the repository and affects collaborators who reference it. You can restore it from the banner afterwards.")
+                }
+        }
+    }
+
+    private var toolWindowHeader: some View {
+        HStack(spacing: 4) {
+            Text("Git")
+                .font(GitVisual.title)
+                .foregroundStyle(MacIDEATheme.primaryText)
+                .padding(.trailing, 4)
+
+            gitToolTabButton(
+                .log,
+                title: "Log: \(feature.isShowingAllGitReferences ? Text("All References") : Text(verbatim: feature.selectedGitReference?.shortName ?? feature.currentBranch))"
+            )
+            if selectedGitToolTab == .worktrees {
+                gitToolTabButton(.worktrees, title: "Worktrees", detail: feature.gitRepositoryRoot?.path)
+            }
+            gitToolTabButton(.console, title: "Console")
+            GitRepositoryPicker()
+
+            Menu {
+                Button("Log") { selectedGitToolTab = .log }
+                Button("Worktrees") { selectedGitToolTab = .worktrees }
+                Button("Console") {
+                    selectedGitToolTab = .console
+                    Task { await model.loadGitConsoleIfNeeded() }
+                }
+                Divider()
+                Button("Show all references") {
+                    selectedGitToolTab = .log
+                    Task { await model.showAllGitReferences() }
+                }
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10))
+                    .frame(width: 24, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 24)
+            .accessibilityLabel("Git views")
+            .help("Git views")
+            .macideaPointer()
+
+            Spacer(minLength: 12)
+
+            Menu {
+                Button("Fetch All Remotes") {
+                    Task { await feature.fetchGit() }
+                }
+                Button("Fetch Options…") { showsFetchOptions = true }
+                    .disabled(feature.isPerformingBranchOperation)
+                Button("Update Current Branch") {
+                    guard let currentReference else { return }
+                    Task { await model.updateCurrentBranch(currentReference) }
+                }
+                .disabled(currentReference == nil)
+                Button("Refresh Log") {
+                    Task { await model.refreshGitHistory() }
+                }
+                Divider()
+                Toggle("Show commit decorations", isOn: $showCommitDecorations)
+                Divider()
+                Button("Show Changes") {
+                    model.selectedSidebar = .changes
+                }
+            } label: {
+                MacIDEAResourceIcon(resourcePath: "actions/moreVertical.svg", size: 15, fallbackSystemImage: "ellipsis")
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .macideaPointer()
+            .frame(width: 28, height: 28)
+            .menuIndicator(.hidden)
+            .help("Git tool window actions")
+
+            Button {
+                model.closeGitLog()
+            } label: {
+                Image(systemName: "minus")
+            }
+            .macideaIconButton()
+            .help("Hide Git tool window")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 7)
+        .frame(height: MacIDEATheme.Metrics.toolWindowHeaderHeight)
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+        }
+    }
+
+    private func gitToolTabButton(
+        _ tab: GitToolTab,
+        title: LocalizedStringKey,
+        detail: String? = nil
+    ) -> some View {
+        let isSelected = selectedGitToolTab == tab
+        let showsCloseButton = isSelected && tab == .console
+        return HStack(spacing: 0) {
+            Button {
+                selectedGitToolTab = tab
+                if tab == .console {
+                    Task { await model.loadGitConsoleIfNeeded() }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Text(title)
+                    if let detail, !detail.isEmpty {
+                        Text("·")
+                            .foregroundStyle(MacIDEATheme.tertiaryText)
+                        Text(detail)
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                            .truncationMode(.middle)
+                    }
+                }
+                .font(GitVisual.toolbar)
+                .foregroundStyle(isSelected ? MacIDEATheme.primaryText : MacIDEATheme.secondaryText)
+                .lineLimit(1)
+                .padding(.leading, 9)
+                .padding(.trailing, showsCloseButton ? 4 : 9)
+                .frame(height: MacIDEATheme.Metrics.toolWindowHeaderHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .macideaPointer()
+
+            if showsCloseButton {
+                Button {
+                    selectedGitToolTab = .log
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                        .frame(width: 20, height: MacIDEATheme.Metrics.toolWindowHeaderHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .help("Close Git console")
+            }
+        }
+        .background(hoveredToolTab == tab ? MacIDEATheme.hoverBackground : .clear)
+        .overlay(alignment: .bottom) {
+            if isSelected {
+                Rectangle()
+                    .fill(controlActiveState == .inactive ? MacIDEATheme.secondaryText.opacity(0.6) : MacIDEATheme.tabUnderline)
+                    .frame(height: MacIDEATheme.Metrics.tabUnderlineHeight)
+            }
+        }
+        .onHover { hoveredToolTab = $0 ? tab : nil }
+    }
+
+    private var gitConsolePane: some View {
+        GitConsoleView(feature: feature)
+            .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+    }
+
+    private var gitActionRail: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 2) {
+                gitToolbarButton(systemImage: "chevron.left", help: "Back to all references") {
+                    Task { await model.showAllGitReferences() }
+                }
+                Rectangle().fill(MacIDEATheme.divider).frame(width: 20, height: 1).padding(.vertical, 3)
+                gitToolbarButton(systemImage: "plus", help: "New Branch…") {
+                    guard let reference = checkoutReference ?? currentReference else { return }
+                    branchDialogRequest = GitBranchDialogRequest(kind: .create, reference: reference)
+                }
+                .disabled(currentReference == nil || model.isPerformingBranchOperation)
+                gitToolbarButton(systemImage: "arrow.down.left", help: "Checkout") {
+                    guard let reference = checkoutReference else { return }
+                    Task { await model.checkoutReference(reference) }
+                }
+                .disabled(checkoutReference == nil || model.isPerformingBranchOperation)
+                gitToolbarButton(systemImage: "arrow.down.to.line", help: "Fetch") {
+                    Task { await feature.fetchGit() }
+                }
+                .disabled(feature.isPerformingBranchOperation)
+                gitToolbarButton(systemImage: "slider.horizontal.3", help: "Fetch Options…") {
+                    showsFetchOptions = true
+                }
+                .disabled(feature.isPerformingBranchOperation)
+                gitToolbarButton(systemImage: "arrow.left.arrow.right", help: "Compare") {
+                    showPrimaryComparison()
+                }
+                .disabled(currentReference == nil || model.isLoadingBranchComparison)
+                Rectangle().fill(MacIDEATheme.divider).frame(width: 20, height: 1).padding(.vertical, 3)
+                gitToolbarButton(systemImage: "magnifyingglass", help: "Find in log") {
+                    gitLogSearchFocused = true
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(width: 32)
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+    }
+
+    /// IntelliJ-style "deleted ref [Restore]" notice. The restore record lives
+    /// in session state, so closing the banner ends the restore opportunity.
+    private func deletedReferenceBanner(
+        icon: String,
+        message: LocalizedStringKey,
+        onRestore: @escaping () async -> Void,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 7) {
+            MacIDEASystemIcon(systemImage: icon, size: 13)
+                .foregroundStyle(MacIDEATheme.warning)
+            Text(message)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(MacIDEATheme.primaryText)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button("Restore") {
+                Task { await onRestore() }
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .tint(MacIDEATheme.accent)
+            .disabled(model.isPerformingBranchOperation)
+            .macideaPointer()
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+            .macideaIconButton()
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(MacIDEATheme.raised)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+        }
+    }
+
+    private var referencePane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                MacIDEAResourceIcon(resourcePath: "actions/search.svg", size: 14, fallbackSystemImage: "magnifyingglass")
+                TextField("Search branches", text: $referenceSearchQuery)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel("Search branches")
+                    .font(GitVisual.toolbar)
+                    .onChange(of: referenceSearchQuery) { query in
+                        if !query.isEmpty {
+                            localExpanded = true
+                            remoteExpanded = true
+                            tagsExpanded = true
+                        }
+                    }
+                if !referenceSearchQuery.isEmpty {
+                    gitToolbarButton(systemImage: "xmark", help: "Clear branch search") {
+                        referenceSearchQuery = ""
+                    }
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(height: GitVisual.toolbarHeight)
+
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+
+            GeometryReader { geometry in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let current = currentReference {
+                            referenceButton(current, title: "HEAD (Current Branch)", icon: "arrow.right")
+                        }
+
+                        referenceSection(
+                            title: "Local",
+                            kind: .local,
+                            expanded: $localExpanded
+                        )
+                        referenceSection(
+                            title: "Remote",
+                            kind: .remote,
+                            expanded: $remoteExpanded
+                        )
+                        referenceSection(
+                            title: "Tags",
+                            kind: .tag,
+                            expanded: $tagsExpanded
+                        )
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 4)
+                    .frame(
+                        minWidth: geometry.size.width,
+                        minHeight: geometry.size.height,
+                        alignment: .topLeading
+                    )
+                }
+                .macideaScrollViewChrome(hideHorizontal: true)
+            }
+        }
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+    }
+
+    private func referenceSection(
+        title: String,
+        kind: GitReferenceKind,
+        expanded: Binding<Bool>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                expanded.wrappedValue.toggle()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .frame(width: 10)
+                    Text(LocalizedStringKey(title))
+                        .font(GitVisual.section)
+                }
+                .foregroundStyle(MacIDEATheme.primaryText)
+                .frame(maxWidth: .infinity, minHeight: GitVisual.treeRowHeight, alignment: .leading)
+                .contentShape(Rectangle())
+                .macideaRowHover(cornerRadius: 4)
+            }
+            .buttonStyle(.plain)
+            .macideaPointer()
+
+            if expanded.wrappedValue {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(referenceRows(for: kind)) { row in
+                        GitReferenceRowView(
+                            row: row,
+                            isSelected: isReferenceRowSelected(row),
+                            isPerformingBranchOperation: model.isPerformingBranchOperation,
+                            currentReferenceID: currentReference?.id,
+                            comparisonSourceID: comparisonSourceReference?.id,
+                            actions: referenceRowActions
+                        )
+                        .equatable()
+                        .id(row.id)
+                    }
+                }
+                .padding(.leading, 16)
+            }
+        }
+    }
+
+    private func referenceRows(for kind: GitReferenceKind) -> [GitReferenceRow] {
+        let query = referenceSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            return GitReferenceRowsBuilder.rows(
+                from: model.gitReferences.filter { $0.kind == kind && $0.shortName.localizedCaseInsensitiveContains(query) },
+                kind: kind,
+                collapsedGroups: []
+            )
+        }
+        switch kind {
+        case .local: return localReferenceRows
+        case .remote: return remoteReferenceRows
+        case .tag: return tagReferenceRows
+        }
+    }
+
+    private func isReferenceRowSelected(_ row: GitReferenceRow) -> Bool {
+        guard case .reference(let reference) = row.content else { return false }
+        return !model.isShowingAllGitReferences && (
+            model.selectedGitReference?.id == reference.id
+                || (model.selectedGitReference == nil && reference.isCurrent)
+        )
+    }
+
+    /// Rebuilt on each body pass, but every closure is stable in behavior, and
+    /// `GitReferenceRowView.==` ignores this struct so it cannot by itself cause
+    /// a row to re-render.
+    private var referenceRowActions: GitReferenceRowActions {
+        GitReferenceRowActions(
+            select: { reference in
+                Task { await model.selectGitReference(reference) }
+            },
+            toggleGroup: { key in
+                if collapsedReferenceGroups.contains(key) {
+                    collapsedReferenceGroups.remove(key)
+                } else {
+                    collapsedReferenceGroups.insert(key)
+                }
+            },
+            newBranch: { reference in
+                branchDialogRequest = GitBranchDialogRequest(kind: .create, reference: reference)
+            },
+            renameBranch: { reference in
+                branchDialogRequest = GitBranchDialogRequest(kind: .rename, reference: reference)
+            },
+            showDiffWithWorkingTree: { reference in
+                Task { await model.showComparisonWithWorkingTree(for: reference) }
+            },
+            compareWithCurrent: { reference in
+                guard let currentReference else { return }
+                Task { await model.showComparison(from: reference, to: currentReference) }
+            },
+            compareWithSelectedSource: { reference in
+                guard let source = comparisonSourceReference else { return }
+                comparisonSourceReference = nil
+                Task { await model.showComparison(from: source, to: reference) }
+            },
+            selectForCompare: { reference in
+                comparisonSourceReference = reference
+            },
+            comparisonSourceName: comparisonSourceReference?.shortName,
+            checkout: { reference in
+                Task { await model.checkoutReference(reference) }
+            },
+            updateCurrentBranch: { reference in
+                Task { await model.updateCurrentBranch(reference) }
+            },
+            push: { reference in
+                pendingPushReference = reference
+            },
+            branchOperation: { kind, reference in
+                pendingBranchOperation = GitBranchOperationRequest(kind: kind, reference: reference)
+            }
+        )
+    }
+
+    private func referenceButton(_ reference: GitReference, title: String, icon: String) -> some View {
+        GitReferenceRowView(
+            row: GitReferenceRow(
+                id: reference.id,
+                name: String(localized: String.LocalizationValue(title), locale: settings.language.locale),
+                depth: 0,
+                content: .reference(reference)
+            ),
+            isSelected: !model.isShowingAllGitReferences && (
+                model.selectedGitReference?.id == reference.id
+                    || (model.selectedGitReference == nil && reference.isCurrent)
+            ),
+            isPerformingBranchOperation: model.isPerformingBranchOperation,
+            currentReferenceID: currentReference?.id,
+            comparisonSourceID: comparisonSourceReference?.id,
+            actions: referenceRowActions
+        )
+    }
+
+    private var commitToolbar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                MacIDEAResourceIcon(resourcePath: "actions/search.svg", size: 14, fallbackSystemImage: "magnifyingglass")
+                TextField("Text or hash", text: $model.gitLogSearchQuery)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel("Search Git log")
+                    .font(GitVisual.toolbar)
+                    .focused($gitLogSearchFocused)
+                if !model.gitLogSearchQuery.isEmpty {
+                    gitLogFilterClearButton(help: "Clear log search") { model.gitLogSearchQuery = "" }
+                }
+            }
+            .foregroundStyle(MacIDEATheme.secondaryText)
+            .padding(.horizontal, 6)
+            .frame(width: 190, height: 26)
+            .background(MacIDEATheme.inputBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .overlay { RoundedRectangle(cornerRadius: 4).stroke(MacIDEATheme.inputBorder, lineWidth: 1) }
+            .help("Search commit messages and hashes; use author:, branch: or path: filters")
+
+            gitLogFilterBar
+            GitPatchToolbar(feature: feature, surface: .log)
+
+            HStack(spacing: 0) {
+                gitToolbarButton(systemImage: "arrow.clockwise", help: "Refresh Git log") {
+                    Task { await model.refreshGitHistory() }
+                }
+                gitToolbarButton(systemImage: "scissors", help: "Cherry-pick Commit…") {
+                    guard let commit = model.selectedGitCommit else { return }
+                    pendingCommitOperation = GitCommitOperationRequest(kind: .cherryPick, commit: commit)
+                }
+                .disabled(model.selectedGitCommit == nil || model.isPerformingBranchOperation)
+                gitToolbarButton(
+                    systemImage: showCommitDecorations ? "eye" : "eye.slash",
+                    help: showCommitDecorations ? "Hide commit decorations" : "Show commit decorations"
+                ) { showCommitDecorations.toggle() }
+                gitToolbarButton(
+                    systemImage: showLongGraphEdges ? "arrow.up.and.down" : "arrow.down.to.line.compact",
+                    help: showLongGraphEdges ? "Collapse long graph edges" : "Show long graph edges"
+                ) { showLongGraphEdges.toggle() }
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(height: GitVisual.toolbarHeight)
+    }
+
+    private var commitPane: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                commitToolbar
+            }
+            .frame(height: GitVisual.toolbarHeight)
+            .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+
+            if (visibleCommitHashes?.isEmpty == true || (visibleCommitHashes == nil && model.gitCommits.isEmpty)) && !model.isLoadingGitHistory {
+                GitRepositoryEmptyView(
+                    feature: feature,
+                    setup: feature.repositorySetup,
+                    openSettings: { model.showSettings(category: .git) },
+                    openChanges: { model.selectedSidebar = .changes },
+                    openConsole: { selectedGitToolTab = .console }
+                )
+            } else {
+                GitHistorySelectionGraphView(
+                    editor: feature.historyEditing,
+                    presentation: graphPresentation,
+                    focusedHash: model.selectedGitCommit?.hash,
+                    showCommitDecorations: showCommitDecorations,
+                    canLoadMore: feature.canLoadMoreDisplayedGitHistory,
+                    isLoadingMore: model.isLoadingMoreGitHistory,
+                    actions: graphRowActions,
+                    onLoadMore: { Task { await model.loadMoreGitHistory() } }
+                )
+                .focusable()
+                .focused($gitLogCommitListFocused)
+                .gitLogFocusEffectHidden()
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .up: moveGitLogCommitSelection(by: -1)
+                    case .down: moveGitLogCommitSelection(by: 1)
+                    default: break
+                    }
+                }
+            }
+        }
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+    }
+
+    private var detailPane: some View {
+        GeometryReader { geometry in
+            let contentHeight = max(0, geometry.size.height - SplitHandleView.thickness)
+            let minimumFilesPaneHeight = min(72, contentHeight * 0.55)
+            let minimumCommitDetailHeight = min(84, contentHeight * 0.45)
+
+            MacIDEASplitPaneView(
+                axis: .vertical,
+                placement: .leading,
+                defaultSize: contentHeight * 0.58,
+                minimum: minimumFilesPaneHeight,
+                maximum: contentHeight - minimumCommitDetailHeight,
+                flexibleMinimum: minimumCommitDetailHeight,
+                sized: { commitFilesPane },
+                flexible: { commitDetail }
+            )
+        }
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+    }
+
+    private var commitFilesPane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 5) {
+                gitToolbarButton(systemImage: "arrow.left.arrow.right", help: "Show Diff") {
+                    guard let file = model.selectedGitCommitFile ?? model.selectedGitCommitFiles.first else { return }
+                    model.showGitCommitDiff(for: file)
+                }
+                .disabled(model.selectedGitCommitFiles.isEmpty)
+                Spacer(minLength: 4)
+                gitToolbarButton(systemImage: "arrow.up.and.down", help: "Expand all file groups") {
+                    collapsedFileGroups.removeAll()
+                }
+                gitToolbarButton(systemImage: "arrow.down.right.and.arrow.up.left", help: "Collapse all file groups") {
+                    collapsedFileGroups = [commitFileTree.id]
+                }
+            }
+            .font(GitVisual.meta)
+            .foregroundStyle(MacIDEATheme.secondaryText)
+            .padding(.horizontal, 10)
+            .frame(height: GitVisual.toolbarHeight)
+            .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+
+            switch model.selectedGitCommitFilesLoadState {
+            case .idle:
+                Text("Select a commit")
+                    .font(MacIDEATheme.uiFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .loading:
+                VStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading changed files…")
+                }
+                .font(MacIDEATheme.uiFont)
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed:
+                VStack(spacing: 8) {
+                    Text("Could not load changed files")
+                    if let commit = model.selectedGitCommit {
+                        Button("Retry") {
+                            scheduleGitCommitFileLoad(for: commit)
+                        }
+                    }
+                }
+                .font(MacIDEATheme.uiFont)
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .ready where model.selectedGitCommitFiles.isEmpty:
+                Text("No changed files")
+                    .font(MacIDEATheme.uiFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .ready:
+                GitCommitFileTreeScrollView(
+                    items: visibleCommitFileTreeItems,
+                    selectedFileID: model.selectedGitCommitFile?.id,
+                    rootSubtitle: commitFileRootSubtitle,
+                    collapsedFolderIDs: collapsedFileGroups,
+                    onToggleFolder: { folderID in
+                        if collapsedFileGroups.contains(folderID) {
+                            collapsedFileGroups.remove(folderID)
+                        } else {
+                            collapsedFileGroups.insert(folderID)
+                        }
+                    },
+                    onSelectFile: { file in
+                        model.showGitCommitDiff(for: file)
+                    }
+                )
+            }
+        }
+    }
+
+    private var commitDetail: some View {
+        Group {
+            if let commit = model.selectedGitCommit {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(commit.subject)
+                            .font(GitVisual.bodyMedium)
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(commit.shortHash)  \(commit.authorName)")
+                                .foregroundStyle(MacIDEATheme.primaryText)
+                            Text(commit.authorEmail)
+                                .foregroundStyle(MacIDEATheme.accent)
+                            Text(commit.date)
+                                .foregroundStyle(MacIDEATheme.secondaryText)
+                        }
+                        .font(GitVisual.meta)
+                        if let row = graphPresentation.rows.first(where: { $0.commit.hash == commit.hash }), !row.labels.isEmpty {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 4) {
+                                    ForEach(row.labels) { GitGraphLabelView(label: $0) }
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(row.labels) { GitGraphLabelView(label: $0) }
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .textSelection(.enabled)
+                }
+            } else {
+                Text("Commit details")
+                    .font(MacIDEATheme.uiFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.gitToolBackground)
+    }
+
+    private var filteredCommits: [GitCommit] {
+        graphPresentation.rows.map(\.commit)
+    }
+
+    private func moveGitLogCommitSelection(by offset: Int) {
+        guard let commit = GitLogCommitSelection.adjacentCommit(
+            in: filteredCommits,
+            selectedHash: model.selectedGitCommit?.hash,
+            offset: offset
+        ) else { return }
+        feature.historyEditing.select(
+            commit.hash,
+            visibleHashes: filteredCommits.map(\.hash),
+            additive: false,
+            range: NSEvent.modifierFlags.contains(.shift)
+        )
+        feature.previewGitCommitSelection(commit)
+        scheduleGitCommitFileLoad(for: commit)
+    }
+
+    private func scheduleGitCommitFileLoad(for commit: GitCommit) {
+        gitCommitFileLoadTask?.cancel()
+        gitCommitFileLoadTask = Task { [model] in
+            do {
+                try await Task.sleep(for: GitVisual.commitFileLoadDelay)
+            } catch {
+                return
+            }
+            await model.loadGitCommitFiles(for: commit)
+        }
+    }
+
+    private var checkoutReference: GitReference? {
+        guard let reference = model.selectedGitReference,
+              reference.kind == .local,
+              !reference.isCurrent else { return nil }
+        return reference
+    }
+
+    private func showPrimaryComparison() {
+        guard let currentReference else { return }
+        if let target = model.selectedGitReference, target.id != currentReference.id {
+            Task { await model.showComparison(from: currentReference, to: target) }
+        } else {
+            Task { await model.showComparisonWithWorkingTree(for: currentReference) }
+        }
+    }
+
+    /// Rows compare themselves by data and ignore these callbacks, so building
+    /// the group once per pane redraw never invalidates a row.
+    private var graphRowActions: GitGraphRowActions {
+        let pendingOperation = $pendingCommitOperation
+        return GitGraphRowActions(
+            onSelect: { [model] commit in
+                gitLogCommitListFocused = true
+                model.previewGitCommitSelection(commit)
+                scheduleGitCommitFileLoad(for: commit)
+            },
+            onCherryPick: { commit in
+                pendingOperation.wrappedValue = GitCommitOperationRequest(kind: .cherryPick, commit: commit)
+            },
+            onRevert: { commit in
+                pendingOperation.wrappedValue = GitCommitOperationRequest(kind: .revert, commit: commit)
+            },
+            onReset: { commit in
+                pendingOperation.wrappedValue = GitCommitOperationRequest(kind: .reset, commit: commit)
+            },
+            onCreateTag: { commit in
+                tagDialogRequest = GitTagDialogRequest(commit: commit)
+            },
+            onSelectWithModifiers: { commit, modifiers in
+                gitLogCommitListFocused = true
+                feature.historyEditing.select(
+                    commit.hash,
+                    visibleHashes: graphPresentation.rows.map(\.commit.hash),
+                    additive: modifiers.contains(.command),
+                    range: modifiers.contains(.shift)
+                )
+                feature.previewGitCommitSelection(commit)
+                scheduleGitCommitFileLoad(for: commit)
+            },
+            onContextSelect: { commit in
+                feature.historyEditing.selectForContextMenu(commit.hash)
+                feature.previewGitCommitSelection(commit)
+                scheduleGitCommitFileLoad(for: commit)
+            },
+            additionalContextMenuItems: { commit in
+                GitHistoryRewriteMenu.items(feature: feature, commit: commit)
+            }
+        )
+    }
+
+    private var visibleCommitHashes: Set<String>? {
+        guard hasActiveGitLogFilter else { return nil }
+        return model.gitLogMatchedCommitHashes
+    }
+
+    private struct GraphProjectionIdentity: Equatable {
+        let historyVersion: Int
+        let repositoryVersion: Int
+        let referencesVersion: Int
+        let filterVersion: Int
+        let filtering: Bool
+        let showLongEdges: Bool
+    }
+
+    private var graphProjectionIdentity: GraphProjectionIdentity {
+        GraphProjectionIdentity(historyVersion: feature.gitCommitsVersion,
+            repositoryVersion: feature.gitGraphRepositoryVersion,
+            referencesVersion: feature.gitReferencesVersion,
+            filterVersion: feature.gitLogFilterVersion, filtering: hasActiveGitLogFilter,
+            showLongEdges: showLongGraphEdges)
+    }
+
+    /// True when any filter is active, without calling `Date()`. Used to decide
+    /// whether to show the filtered commit subset or the full log.
+    private var hasActiveGitLogFilter: Bool {
+        !model.gitLogSearchQuery.isEmpty
+            || selectedGitLogAuthor != nil
+            || selectedGitLogDatePreset != .anyTime
+            || !gitLogPathFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var gitLogFilterTaskIdentity: GitLogFilterTaskIdentity {
+        GitLogFilterTaskIdentity(
+            searchQuery: model.gitLogSearchQuery,
+            author: selectedGitLogAuthor,
+            datePreset: selectedGitLogDatePreset,
+            path: gitLogPathFilter,
+            commitsVersion: feature.gitCommitsVersion,
+            selectedReferenceName: feature.selectedGitReference?.fullName,
+            showsAllReferences: feature.isShowingAllGitReferences
+        )
+    }
+
+    /// Builds the filter query with a caller-supplied `now`, so `Date()` is
+    /// only called once at the task execution site rather than on every body pass.
+    private func gitLogQuery(now: Date) -> GitLogQuery {
+        let path = gitLogPathFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = GitLogQuery.parse(model.gitLogSearchQuery).addingStructuredFilters(
+            currentUserOnly: selectedGitLogAuthor == .currentUser,
+            exactAuthor: selectedGitLogAuthor?.exactAuthor,
+            paths: path.isEmpty ? [] : [path]
+        )
+        return selectedGitLogDatePreset.applying(to: query, now: now)
+    }
+
+    private var gitLogAuthorOptions: [GitLogAuthorOption] {
+        var authorsByID: [String: GitLogAuthorOption] = [:]
+        for commit in model.gitCommits {
+            let id = "\(commit.authorName.lowercased())|\(commit.authorEmail.lowercased())"
+            authorsByID[id] = GitLogAuthorOption(
+                id: id,
+                name: commit.authorName,
+                email: commit.authorEmail
+            )
+        }
+        return authorsByID.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private var gitLogFilterBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 2) {
+                Button {
+                    showsGitLogBranchFilterPopover = true
+                } label: {
+                    gitLogFilterLabel(
+                        title: "Branch",
+                        selection: model.isShowingAllGitReferences ? nil : (model.selectedGitReference?.shortName ?? model.currentBranch)
+                    )
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .overlay {
+                    GitLogInstantPopover(isPresented: $showsGitLogBranchFilterPopover) {
+                    GitLogBranchFilterPopover(
+                        menu: GitLogFilterList.branchMenu(references: model.gitReferences),
+                        querySections: { query in
+                            GitLogFilterList.branchSections(
+                                references: model.gitReferences,
+                                query: query
+                            )
+                        },
+                        isItemSelected: { item in
+                            item.matches(selected: model.selectedGitReference)
+                        },
+                        onSelect: { item in
+                            showsGitLogBranchFilterPopover = false
+                            Task { await model.selectGitReference(item.reference) }
+                        }
+                    )
+                    }
+                }
+
+                if !model.isShowingAllGitReferences {
+                    gitLogFilterClearButton(help: "Clear branch filter") {
+                        Task { await model.showAllGitReferences() }
+                    }
+                }
+            }
+
+            HStack(spacing: 2) {
+                Button {
+                    showsGitLogAuthorFilterPopover = true
+                } label: {
+                    gitLogFilterLabel(title: "User", selection: selectedGitLogAuthor?.displayName, localizeSelection: selectedGitLogAuthor == .currentUser)
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .overlay {
+                    GitLogInstantPopover(isPresented: $showsGitLogAuthorFilterPopover) {
+                    GitLogFilterPopover(
+                        sectionsForQuery: { query in
+                            GitLogFilterList.authorSections(
+                                authors: gitLogAuthorOptions,
+                                query: query
+                            )
+                        },
+                        searchPlaceholder: "Search users",
+                        emptyText: "No matching users",
+                        isItemSelected: { item in
+                            item.matches(selected: selectedGitLogAuthor)
+                        },
+                        onSelect: { item in
+                            showsGitLogAuthorFilterPopover = false
+                            selectedGitLogAuthor = item.selection
+                        }
+                    )
+                    }
+                }
+
+                if selectedGitLogAuthor != nil {
+                    gitLogFilterClearButton(help: "Clear user filter") {
+                        selectedGitLogAuthor = nil
+                    }
+                }
+            }
+
+            HStack(spacing: 2) {
+                Menu {
+                    ForEach(GitLogDatePreset.allCases) { preset in
+                        Button {
+                            selectedGitLogDatePreset = preset
+                        } label: {
+                            gitLogMenuItem(
+                                preset.menuTitle,
+                                selected: selectedGitLogDatePreset == preset
+                            )
+                        }
+                    }
+                } label: {
+                    Text(LocalizedStringKey(selectedGitLogDatePreset.filterTitle ?? "Date"))
+                        .font(GitVisual.toolbar)
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .macideaPointer()
+
+                if selectedGitLogDatePreset != .anyTime {
+                    gitLogFilterClearButton(help: "Clear date filter") {
+                        selectedGitLogDatePreset = .anyTime
+                    }
+                }
+            }
+
+            HStack(spacing: 2) {
+                Button {
+                    gitLogPathDraft = gitLogPathFilter
+                    showsGitLogPathPopover = true
+                } label: {
+                    gitLogFilterLabel(
+                        title: "Path",
+                        selection: gitLogPathFilter.isEmpty ? nil : gitLogPathFilter
+                    )
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .overlay {
+                    GitLogInstantPopover(isPresented: $showsGitLogPathPopover) {
+                        gitLogPathPopover
+                    }
+                }
+
+                if !gitLogPathFilter.isEmpty {
+                    gitLogFilterClearButton(help: "Clear path filter") {
+                        gitLogPathFilter = ""
+                        gitLogPathDraft = ""
+                    }
+                }
+            }
+        }
+        .lineLimit(1)
+        // Git Log filters follow IntelliJ's direct popup behavior. Keep their
+        // presentation state changes out of SwiftUI's implicit animation
+        // transaction so opening and dismissing a filter is immediate.
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+    }
+
+    private var gitLogPathPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Filter by changed path")
+                .font(GitVisual.bodyMedium)
+                .foregroundStyle(MacIDEATheme.primaryText)
+            TextField("Directory or file name", text: $gitLogPathDraft)
+                .textFieldStyle(.roundedBorder)
+                .font(GitVisual.body)
+                .onSubmit { applyGitLogPathFilter() }
+            HStack(spacing: 8) {
+                Button("Clear") {
+                    gitLogPathDraft = ""
+                    gitLogPathFilter = ""
+                    showsGitLogPathPopover = false
+                }
+                Spacer()
+                Button("Cancel") {
+                    showsGitLogPathPopover = false
+                }
+                Button("Apply") {
+                    applyGitLogPathFilter()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+
+    private func gitLogFilterLabel(title: LocalizedStringKey, selection: String?, localizeSelection: Bool = false) -> some View {
+        HStack(spacing: 3) {
+            Group {
+                if let selection {
+                    let value = localizeSelection ? Text(LocalizedStringKey(selection)) : Text(verbatim: selection)
+                    Text("\(Text(title)): \(value)")
+                } else {
+                    Text(title)
+                }
+            }
+                .font(GitVisual.toolbar)
+                .foregroundStyle(MacIDEATheme.secondaryText)
+            if selection == nil {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.tertiaryText)
+            }
+        }
+        .frame(height: 22)
+        .contentShape(Rectangle())
+    }
+
+    private func gitLogFilterClearButton(help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(MacIDEATheme.tertiaryText)
+                .frame(width: 14, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+        .help(LocalizedStringKey(help))
+    }
+
+    private func gitLogMenuItem(
+        _ title: String,
+        selected: Bool,
+        systemImage: String? = nil
+    ) -> some View {
+        HStack {
+            if let systemImage {
+                Image(systemName: systemImage)
+            }
+            Text(LocalizedStringKey(title))
+            Spacer()
+            if selected { Image(systemName: "checkmark") }
+        }
+    }
+
+    private func applyGitLogPathFilter() {
+        gitLogPathFilter = gitLogPathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        gitLogPathDraft = gitLogPathFilter
+        showsGitLogPathPopover = false
+    }
+
+    private var commitFileTree: GitCommitFileTreeNode {
+        GitCommitFileTreeNode.build(
+            from: model.selectedGitCommitFiles,
+            rootName: model.projectName
+        )
+    }
+
+    private var visibleCommitFileTreeItems: [GitCommitFileTreeItem] {
+        var items: [GitCommitFileTreeItem] = []
+        appendVisibleCommitFileTreeItems(
+            for: commitFileTree,
+            depth: 0,
+            into: &items
+        )
+        return items
+    }
+
+    private func appendVisibleCommitFileTreeItems(
+        for node: GitCommitFileTreeNode,
+        depth: Int,
+        into items: inout [GitCommitFileTreeItem]
+    ) {
+        items.append(.folder(node, depth: depth))
+        guard !collapsedFileGroups.contains(node.id) else { return }
+
+        for directory in node.directories {
+            appendVisibleCommitFileTreeItems(
+                for: directory,
+                depth: depth + 1,
+                into: &items
+            )
+        }
+        for file in node.files {
+            items.append(.file(file, depth: depth + 1))
+        }
+    }
+
+    private var commitFileRootSubtitle: String? {
+        guard let root = model.gitRepositoryRoot else { return nil }
+        let components = root.pathComponents.filter { $0 != "/" }
+        guard components.count >= 2 else { return nil }
+        return components.suffix(2).joined(separator: "/")
+    }
+
+    /// Asked for from many places in one body pass, so the linear scan is
+    /// memoized against the reference list it came from.
+    private var currentReference: GitReference? {
+        currentReferenceCache.reference(in: model.gitReferences)
+    }
+
+    /// Both inputs the flattened rows depend on. `gitReferences` is compared by
+    /// value because it is small and changes rarely; the collapse set changes
+    /// only on an explicit disclosure toggle.
+    private var referenceRowsTaskIdentity: GitReferenceRowsIdentity {
+        GitReferenceRowsIdentity(
+            references: model.gitReferences,
+            collapsedGroups: collapsedReferenceGroups
+        )
+    }
+
+    private func rebuildReferenceRows() {
+        let references = model.gitReferences
+        localReferenceRows = GitReferenceRowsBuilder.rows(
+            from: references.filter { $0.kind == .local },
+            kind: .local,
+            collapsedGroups: collapsedReferenceGroups
+        )
+        remoteReferenceRows = GitReferenceRowsBuilder.rows(
+            from: references.filter { $0.kind == .remote },
+            kind: .remote,
+            collapsedGroups: collapsedReferenceGroups
+        )
+        tagReferenceRows = GitReferenceRowsBuilder.rows(
+            from: references.filter { $0.kind == .tag },
+            kind: .tag,
+            collapsedGroups: collapsedReferenceGroups
+        )
+    }
+
+    private func referenceIcon(_ reference: GitReference) -> String {
+        switch reference.kind {
+        case .local: "point.3.connected.trianglepath.dotted"
+        case .remote: "cloud"
+        case .tag: "tag"
+        }
+    }
+
+    private func fileStatusColor(_ status: String) -> Color {
+        if status.hasPrefix("A") { return MacIDEATheme.success }
+        if status.hasPrefix("D") { return .red.opacity(0.85) }
+        if status.hasPrefix("R") { return MacIDEATheme.accent }
+        return MacIDEATheme.accent
+    }
+
+    private func gitToolbarButton(
+        systemImage: String,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            MacIDEASystemIcon(systemImage: systemImage, size: 15)
+        }
+        .macideaIconButton()
+        .accessibilityLabel(LocalizedStringKey(help))
+        .help(LocalizedStringKey(help))
+    }
+
+    private func constrained(_ value: CGFloat, minimum: CGFloat, maximum: CGFloat) -> CGFloat {
+        min(max(value, minimum), maximum)
+    }
+
+    private func commitFileRow(_ file: GitCommitFile, depth: Int) -> some View {
+        Button {
+            model.showGitCommitDiff(for: file)
+        } label: {
+            HStack(spacing: 7) {
+                MacIDEAIcon(kind: MacIDEAIcons.kind(forFilePath: file.path), size: 14)
+                    .frame(width: 14, height: 14)
+                Text((file.path as NSString).lastPathComponent)
+                    .font(GitVisual.body)
+                    .foregroundStyle(fileStatusColor(file.status))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            .padding(.leading, 30 + CGFloat(max(depth - 1, 0) * 16))
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, minHeight: GitVisual.treeRowHeight, alignment: .leading)
+            .macideaRowHover(
+                isActive: model.selectedGitCommitFile?.id == file.id,
+                cornerRadius: 4,
+                activeBackground: MacIDEATheme.gitSelection
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+    }
+}
+
+enum GitLogCommitSelection {
+    static func adjacentCommit(
+        in commits: [GitCommit],
+        selectedHash: String?,
+        offset: Int
+    ) -> GitCommit? {
+        guard !commits.isEmpty, offset == -1 || offset == 1 else { return nil }
+        guard let selectedHash,
+              let selectedIndex = commits.firstIndex(where: { $0.hash == selectedHash }) else {
+            return offset < 0 ? commits.last : commits.first
+        }
+        let targetIndex = selectedIndex + offset
+        guard commits.indices.contains(targetIndex) else { return nil }
+        return commits[targetIndex]
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func gitLogTopLeadingScrollAnchor() -> some View {
+        if #available(macOS 14.0, *) {
+            defaultScrollAnchor(.topLeading)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func gitLogFocusEffectHidden() -> some View {
+        if #available(macOS 14.0, *) {
+            focusEffectDisabled()
+        } else {
+            self
+        }
+    }
+}
+
+private struct GitLogFilterTaskIdentity: Hashable {
+    let searchQuery: String
+    let author: GitLogAuthorSelection?
+    let datePreset: GitLogDatePreset
+    let path: String
+    let commitsVersion: Int
+    let selectedReferenceName: String?
+    let showsAllReferences: Bool
+}
+
+/// Hosts Git Log filters in an AppKit popover so they open without SwiftUI's
+/// default presentation transition while retaining transient dismissal.
+private struct GitLogInstantPopover<Content: View>: NSViewRepresentable {
+    @Environment(\.locale) private var locale
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding var isPresented: Bool
+    let content: () -> Content
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isPresented: $isPresented, content: presentationContent)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.content = presentationContent
+        context.coordinator.isPresented = $isPresented
+        guard isPresented, let window = nsView.window else {
+            if !isPresented { context.coordinator.dismiss() }
+            return
+        }
+        context.coordinator.present(relativeTo: nsView, in: window)
+    }
+
+    private var presentationContent: () -> AnyView {
+        { AnyView(content().environment(\.locale, locale).environment(\.colorScheme, colorScheme)) }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.dismiss()
+    }
+
+    final class Coordinator: NSObject, NSPopoverDelegate {
+        var isPresented: Binding<Bool>
+        var content: () -> AnyView
+        private var popover: NSPopover?
+        private var hostingController: NSHostingController<AnyView>?
+
+        init(isPresented: Binding<Bool>, content: @escaping () -> AnyView) {
+            self.isPresented = isPresented
+            self.content = content
+        }
+
+        func present(relativeTo anchor: NSView, in window: NSWindow) {
+            if let hostingController {
+                hostingController.rootView = content()
+                return
+            }
+            let hostingController = NSHostingController(rootView: content())
+            let popover = NSPopover()
+            popover.contentViewController = hostingController
+            popover.behavior = .transient
+            popover.animates = false
+            popover.delegate = self
+            self.hostingController = hostingController
+            self.popover = popover
+            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        }
+
+        func dismiss() {
+            popover?.close()
+            popover = nil
+            hostingController = nil
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            popover = nil
+            hostingController = nil
+            if isPresented.wrappedValue { isPresented.wrappedValue = false }
+        }
+    }
+}
+
+enum GitLogDatePreset: String, CaseIterable, Identifiable, Hashable {
+    case anyTime
+    case today
+    case yesterday
+    case lastSevenDays
+    case lastThirtyDays
+
+    var id: String { rawValue }
+
+    var menuTitle: String {
+        switch self {
+        case .anyTime: return "Any Time"
+        case .today: return "Today"
+        case .yesterday: return "Yesterday"
+        case .lastSevenDays: return "Last 7 Days"
+        case .lastThirtyDays: return "Last 30 Days"
+        }
+    }
+
+    var filterTitle: String? {
+        self == .anyTime ? nil : menuTitle
+    }
+
+    func applying(to query: GitLogQuery, now: Date) -> GitLogQuery {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let today = calendar.startOfDay(for: now)
+        switch self {
+        case .anyTime:
+            return query
+        case .today:
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) else { return query }
+            return query.addingStructuredFilters(afterDate: today, beforeDate: tomorrow)
+        case .yesterday:
+            guard let yesterday = calendar.date(byAdding: .day, value: -1, to: today) else { return query }
+            return query.addingStructuredFilters(afterDate: yesterday, beforeDate: today)
+        case .lastSevenDays:
+            guard let firstDay = calendar.date(byAdding: .day, value: -6, to: today),
+                  let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) else { return query }
+            return query.addingStructuredFilters(afterDate: firstDay, beforeDate: tomorrow)
+        case .lastThirtyDays:
+            guard let firstDay = calendar.date(byAdding: .day, value: -29, to: today),
+                  let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) else { return query }
+            return query.addingStructuredFilters(afterDate: firstDay, beforeDate: tomorrow)
+        }
+    }
+}
+
+private enum GitCommitOperationKind {
+    case cherryPick
+    case revert
+    case reset
+
+    var title: String {
+        switch self {
+        case .cherryPick: "Cherry-pick this commit?"
+        case .revert: "Revert this commit?"
+        case .reset: "Reset current branch?"
+        }
+    }
+
+    var actionTitle: String {
+        switch self {
+        case .cherryPick: "Cherry-pick"
+        case .revert: "Revert"
+        case .reset: "Reset (Mixed)"
+        }
+    }
+
+    func message(for commit: GitCommit) -> LocalizedStringKey {
+        switch self {
+        case .cherryPick:
+            "Apply \(commit.shortHash) to the current branch."
+        case .revert:
+            "Create a new commit that reverses \(commit.shortHash)."
+        case .reset:
+            "Move the current branch to \(commit.shortHash) and keep changes unstaged."
+        }
+    }
+}
+
+private struct GitCommitOperationRequest: Identifiable {
+    let kind: GitCommitOperationKind
+    let commit: GitCommit
+
+    var id: String { "\(kind.title):\(commit.hash)" }
+}
+
+private enum GitBranchDialogKind {
+    case create
+    case rename
+}
+
+private struct GitBranchDialogRequest: Identifiable {
+    let id = UUID()
+    let kind: GitBranchDialogKind
+    let reference: GitReference
+}
+
+private enum GitBranchOperationKind {
+    case delete
+    case merge
+    case rebase
+    case checkoutAndRebase
+    case pullRebase
+    case pullMerge
+
+    var title: String {
+        switch self {
+        case .delete: "Delete branch?"
+        case .merge: "Merge branch?"
+        case .rebase: "Rebase branch?"
+        case .checkoutAndRebase: "Checkout and rebase branch?"
+        case .pullRebase: "Pull remote branch with rebase?"
+        case .pullMerge: "Pull remote branch with merge?"
+        }
+    }
+
+    var actionTitle: String {
+        switch self {
+        case .delete: "Delete"
+        case .merge: "Merge"
+        case .rebase: "Rebase"
+        case .checkoutAndRebase: "Checkout and Rebase"
+        case .pullRebase: "Pull with Rebase"
+        case .pullMerge: "Pull with Merge"
+        }
+    }
+
+    func message(for reference: GitReference) -> LocalizedStringKey {
+        switch self {
+        case .delete:
+            return "Delete the local branch \(reference.shortName)? Git will refuse if it contains unmerged work."
+        case .merge:
+            return "Merge \(reference.shortName) into the current branch. Conflicts may require terminal resolution."
+        case .rebase:
+            return "Replay the current branch onto \(reference.shortName). Conflicts may require terminal resolution."
+        case .checkoutAndRebase:
+            return "Checkout \(reference.shortName), then replay it onto the branch that is current now."
+        case .pullRebase:
+            return "Pull \(reference.shortName) into the current branch and replay local commits."
+        case .pullMerge:
+            return "Pull \(reference.shortName) into the current branch with a merge."
+        }
+    }
+}
+
+private struct GitBranchOperationRequest: Identifiable {
+    let kind: GitBranchOperationKind
+    let reference: GitReference
+
+    var id: String { "\(kind.title):\(reference.id)" }
+}
+
+private struct GitBranchNameDialog: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: GitBranchDialogRequest
+    let onSubmit: (String, Bool) -> Void
+
+    @State private var name: String
+    @State private var checkout: Bool
+    @FocusState private var nameFieldFocused: Bool
+
+    init(request: GitBranchDialogRequest, onSubmit: @escaping (String, Bool) -> Void) {
+        self.request = request
+        self.onSubmit = onSubmit
+        _name = State(initialValue: request.kind == .rename ? request.reference.shortName : "")
+        _checkout = State(initialValue: request.kind == .create)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(LocalizedStringKey(title))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+
+            TextField("Branch name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFieldFocused)
+                .onSubmit(submit)
+
+            if request.kind == .create {
+                Toggle("Checkout branch after creation", isOn: $checkout)
+                    .toggleStyle(.checkbox)
+                    .macideaPointer()
+                    .font(.system(size: 12.5))
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .macideaPointer()
+                Button(LocalizedStringKey(actionTitle), action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .macideaPointer()
+                    .tint(MacIDEATheme.accent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmedName.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .background(MacIDEATheme.raised)
+        .onAppear { nameFieldFocused = true }
+    }
+
+    private var title: String {
+        switch request.kind {
+        case .create: "New Branch"
+        case .rename: "Rename Branch"
+        }
+    }
+
+    private var message: LocalizedStringKey {
+        switch request.kind {
+        case .create: "Create from '\(request.reference.shortName)'."
+        case .rename: "Rename '\(request.reference.shortName)'."
+        }
+    }
+
+    private var actionTitle: String {
+        request.kind == .create ? "Create" : "Rename"
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func submit() {
+        guard !trimmedName.isEmpty else { return }
+        onSubmit(trimmedName, checkout)
+        dismiss()
+    }
+}
+
+private struct GitTagDialogRequest: Identifiable {
+    let id = UUID()
+    let commit: GitCommit
+}
+
+/// New Tag dialog mirroring IntelliJ's: a required name plus an optional
+/// message (annotated tag when non-empty). Local validation shows inline and
+/// keeps the dialog open; a server-side failure returned by `onSubmit` (for
+/// example a duplicate name) is shown here as well instead of a notification.
+private struct GitTagNameDialog: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: GitTagDialogRequest
+    let onSubmit: (String, String) async -> String?
+
+    @State private var name = ""
+    @State private var message = ""
+    @State private var submitError: String?
+    @State private var isSubmitting = false
+    @FocusState private var nameFieldFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("New Tag")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                Text("Create on commit \(request.commit.shortHash). Leave the message empty for a lightweight tag.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+
+            TextField("Tag name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFieldFocused)
+                .onSubmit(submit)
+
+            VStack(alignment: .leading, spacing: 3) {
+                TextField("Message (optional)", text: $message, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...4)
+                Text("A message creates an annotated tag.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+
+            if let error = validationError ?? submitError {
+                Text(LocalizedStringKey(error))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .macideaPointer()
+                Button("Create", action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .macideaPointer()
+                    .tint(MacIDEATheme.accent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmedName.isEmpty || validationError != nil || isSubmitting)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .background(MacIDEATheme.raised)
+        .onAppear { nameFieldFocused = true }
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Mirrors the refname rules the Rust core enforces so illegal names are
+    /// rejected before a request is sent.
+    private var validationError: String? {
+        let name = trimmedName
+        guard !name.isEmpty else { return nil }
+        return GitTagNameValidator.validationError(for: name)
+    }
+
+    private func submit() {
+        guard !trimmedName.isEmpty, validationError == nil, !isSubmitting else { return }
+        isSubmitting = true
+        submitError = nil
+        Task {
+            let error = await onSubmit(trimmedName, message)
+            isSubmitting = false
+            if let error {
+                submitError = error
+            } else {
+                dismiss()
+            }
+        }
+    }
+}
+
+/// Offered when local changes would be overwritten by a checkout, so the user can pick a
+/// resolution instead of being handed Git's raw refusal.
+/// Offers to stash when uncommitted changes block a merge or rebase.
+///
+/// Stash-and-retry is the only action besides cancelling. A force equivalent would
+/// mean `git reset --hard`, which discards commits rather than just working-tree
+/// edits, so it is deliberately absent.
+private struct GitConflictPathRow: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let path: String
+    let onRollback: (String) -> Void
+
+    private var change: GitChange? {
+        model.gitChanges.first(where: { $0.path == path })
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            if change != nil {
+                Button {
+                    dismiss()
+                    model.showGitConflictDiff(path: path)
+                } label: {
+                    Text(path)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(MacIDEATheme.primaryText)
+                        .underline()
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .help("Show Diff")
+
+                Button {
+                    dismiss()
+                    onRollback(path)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(MacIDEATheme.warning)
+                .macideaPointer()
+                .help("Discard this file and retry")
+            } else {
+                Text(path)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct GitIntegrationConflictDialog: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: GitIntegrationConflictRequest
+    let savePolicy: GitSaveChangesPolicy
+    let onStash: () -> Void
+    let onRollback: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(headline)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                Text(explanation)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(request.blockingPaths, id: \.self) { path in
+                        GitConflictPathRow(path: path, onRollback: onRollback)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 132)
+
+            Text(LocalizedStringKey(savePolicy == .shelve
+                ? "Shelving saves these changes in MacIDEA, runs the operation, then restores them. If conflicts stop the operation, the shelf stays saved until you finish it."
+                : "Stashing sets these changes aside, runs the operation, then restores them. If conflicts stop the operation, the changes stay stashed until you finish it."))
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .macideaPointer()
+                Button(LocalizedStringKey(savePolicy == .shelve ? "Shelve and Continue" : "Stash and Continue")) {
+                    onStash()
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .macideaPointer()
+                .tint(MacIDEATheme.accent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .background(MacIDEATheme.raised)
+    }
+
+    private var headline: LocalizedStringKey {
+        switch request.operation {
+        case .merge: "Uncommitted changes block this merge"
+        case .rebase: "Uncommitted changes block this rebase"
+        case .cherryPick: "Uncommitted changes block this cherry-pick"
+        case .revert: "Uncommitted changes block this revert"
+        }
+    }
+
+    private var explanation: LocalizedStringKey {
+        // Rebase blocks on all uncommitted changes; other operations only block
+        // on files they would overwrite. Preserve the interpolated target name.
+        if request.blocksEntirely {
+            return "A rebase cannot start with any uncommitted changes, including these unrelated to '\(request.target.displayName)':"
+        }
+        return "Your changes to these files would be overwritten by '\(request.target.displayName)':"
+    }
+}
+
+/// Asks how to reconcile a pull that cannot fast-forward.
+///
+/// No force option here: unlike a checkout, where forcing discards uncommitted
+/// edits, forcing a divergent pull means discarding commits. Merge and rebase both
+/// keep the local work, so there is no safe third choice to offer.
+struct GitPullStrategyDialog: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: GitPullStrategyRequest
+    let onResolve: (GitPullStrategy) -> Void
+
+    @State private var selectedStrategy: GitPullStrategy = .merge
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Update Project")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(MacIDEATheme.primaryText)
+                .padding(.bottom, 24)
+
+            Text("Updating \(request.upstream) (\(request.behind) incoming, \(request.ahead) local)")
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.bottom, 14)
+
+            VStack(alignment: .leading, spacing: 16) {
+                strategyRow(
+                    .merge,
+                    title: "Integrate incoming changes into current branch (M)"
+                )
+                strategyRow(
+                    .rebase,
+                    title: "Rebase current branch onto incoming changes (R)"
+                )
+            }
+
+            if request.hasLocalChanges {
+                Label(
+                    "Rebase requires a clean working tree. Commit or stash local changes before choosing Rebase.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.system(size: 11))
+                .foregroundStyle(MacIDEATheme.warning)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 14)
+            }
+
+            Spacer(minLength: 22)
+
+            HStack(spacing: 10) {
+                Spacer(minLength: 16)
+
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .macideaPointer()
+
+                Button("OK") {
+                    onResolve(selectedStrategy)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MacIDEATheme.accent)
+                .keyboardShortcut(.defaultAction)
+                .macideaPointer()
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .frame(minHeight: 248)
+        .background(MacIDEATheme.raised)
+    }
+
+    private func strategyRow(_ strategy: GitPullStrategy, title: LocalizedStringKey) -> some View {
+        Button {
+            selectedStrategy = strategy
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: selectedStrategy == strategy ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundStyle(selectedStrategy == strategy ? MacIDEATheme.accent : MacIDEATheme.secondaryText)
+                Text(title)
+                    .font(.system(size: 15))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+    }
+}
+
+/// A compact IDEA-style push review. The branch row is deliberately separate
+/// from the action so the user can verify the destination before pushing.
+struct GitPushDialog: View {
+    @Environment(\.locale) private var locale
+    @Environment(\.dismiss) private var dismiss
+    let projectName: String
+    let reference: GitReference
+    let onPush: () -> Void
+
+    var body: some View {
+        let presentation = GitPushDialogPresentation(reference: reference, locale: locale)
+
+        VStack(spacing: 0) {
+            HStack {
+                Text("Push to \(projectName)")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Rectangle()
+                .fill(MacIDEATheme.divider)
+                .frame(height: 1)
+
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                        Text(reference.shortName)
+                            .font(.system(size: 13))
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                        Text(presentation.destination)
+                            .font(.system(size: 13))
+                            .foregroundStyle(reference.upstreamShortName == nil ? MacIDEATheme.secondaryText : MacIDEATheme.accent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 38)
+                    .background(MacIDEATheme.selection.opacity(0.72))
+
+                    Spacer(minLength: 0)
+                }
+                .frame(width: 360)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                .background(MacIDEATheme.sidebar)
+
+                Rectangle()
+                    .fill(MacIDEATheme.divider)
+                    .frame(width: 1)
+
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "arrow.left.arrow.right")
+                        Image(systemName: "eye")
+                        Image(systemName: "pencil")
+                        Rectangle()
+                            .fill(MacIDEATheme.divider)
+                            .frame(width: 1, height: 20)
+                        Image(systemName: "doc.text")
+                        Spacer()
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .padding(.horizontal, 18)
+                    .frame(height: 48)
+
+                    Rectangle()
+                        .fill(MacIDEATheme.divider)
+                        .frame(height: 1)
+
+                    Spacer(minLength: 0)
+                    Text("No commit selected")
+                        .font(.system(size: 13))
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            Rectangle()
+                .fill(MacIDEATheme.divider)
+                .frame(height: 1)
+
+            HStack(spacing: 12) {
+                Spacer(minLength: 16)
+
+                Button("Cancel") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .macideaPointer()
+
+                Button(LocalizedStringKey(presentation.actionTitle)) {
+                    onPush()
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MacIDEATheme.accent)
+                .keyboardShortcut(.defaultAction)
+                .macideaPointer()
+            }
+            .padding(16)
+        }
+        .frame(width: 720, height: 430)
+        .background(MacIDEATheme.raised)
+    }
+}
+
+struct GitPushDialogPresentation {
+    let destination: String
+    let actionTitle: String
+
+    init(reference: GitReference, locale: Locale = .current, bundle: Bundle = .main) {
+        if let upstream = reference.upstreamShortName {
+            destination = gitLocalizedFormat("Tracking %@", upstream, locale: locale, bundle: bundle)
+            actionTitle = "Push"
+        } else {
+            destination = gitLocalizedFormat("Publish %@ (Core selects default remote)", reference.shortName, locale: locale, bundle: bundle)
+            actionTitle = "Publish Branch"
+        }
+    }
+}
+
+struct GitCheckoutConflictDialog: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: GitCheckoutConflictRequest
+    let savePolicy: GitSaveChangesPolicy
+    let onResolve: (GitCheckoutConflictStrategy) -> Void
+    let onRollback: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Local changes would be overwritten")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                Text("Your changes to these files conflict with '\(request.reference.shortName)':")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(request.blockingPaths, id: \.self) { path in
+                        GitConflictPathRow(path: path, onRollback: onRollback)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 132)
+
+            Text(LocalizedStringKey(savePolicy == .shelve
+                ? "Smart Checkout shelves your changes in MacIDEA, switches branch, then restores them. Force Checkout switches and discards them."
+                : "Smart Checkout stashes your changes, switches branch, then restores them. Force Checkout switches and discards them."))
+                .font(.system(size: 11.5))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Button("Force Checkout", role: .destructive) { resolve(.force) }
+                    .macideaPointer()
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .macideaPointer()
+                Button(LocalizedStringKey(savePolicy == .shelve ? "Smart Checkout (Shelve)" : "Smart Checkout")) { resolve(.smart) }
+                    .buttonStyle(.borderedProminent)
+                    .macideaPointer()
+                    .tint(MacIDEATheme.accent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .background(MacIDEATheme.raised)
+    }
+
+    private func resolve(_ strategy: GitCheckoutConflictStrategy) {
+        onResolve(strategy)
+        dismiss()
+    }
+}
+
+// MARK: - Git Reference Row Actions & View
+
+/// Combined `.task(id:)` key for the flattened reference rows, so the rows are
+/// rebuilt when either the references or the collapse state changes.
+private struct GitReferenceRowsIdentity: Equatable {
+    let references: [GitReference]
+    let collapsedGroups: Set<String>
+}
+
+private struct GitReferenceRowActions {
+    let select: (GitReference) -> Void
+    let toggleGroup: (String) -> Void
+    let newBranch: (GitReference) -> Void
+    let renameBranch: (GitReference) -> Void
+    let showDiffWithWorkingTree: (GitReference) -> Void
+    let compareWithCurrent: (GitReference) -> Void
+    let compareWithSelectedSource: (GitReference) -> Void
+    let selectForCompare: (GitReference) -> Void
+    let comparisonSourceName: String?
+    let checkout: (GitReference) -> Void
+    let updateCurrentBranch: (GitReference) -> Void
+    let push: (GitReference) -> Void
+    let branchOperation: (GitBranchOperationKind, GitReference) -> Void
+}
+
+private struct GitReferenceRowView: View, Equatable {
+    @Environment(\.locale) private var locale
+    let row: GitReferenceRow
+    let isSelected: Bool
+    let isPerformingBranchOperation: Bool
+    let currentReferenceID: String?
+    let comparisonSourceID: String?
+    let actions: GitReferenceRowActions
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isPerformingBranchOperation == rhs.isPerformingBranchOperation
+            && lhs.currentReferenceID == rhs.currentReferenceID
+            && lhs.comparisonSourceID == rhs.comparisonSourceID
+    }
+
+    var body: some View {
+        switch row.content {
+        case .group(let key, let isCollapsed):
+            groupRow(key: key, isCollapsed: isCollapsed)
+        case .reference(let reference):
+            referenceRow(reference)
+        }
+    }
+
+    private func groupRow(key: String, isCollapsed: Bool) -> some View {
+        Button {
+            actions.toggleGroup(key)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .frame(width: 10)
+                Image(systemName: "folder")
+                    .font(.system(size: 12))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                Text(row.name)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            .padding(.leading, CGFloat(row.depth * 16))
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+            .contentShape(Rectangle())
+            .macideaRowHover(cornerRadius: 4)
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+    }
+
+    private func referenceRow(_ reference: GitReference) -> some View {
+        Button {
+            actions.select(reference)
+        } label: {
+            HStack(spacing: 7) {
+                MacIDEASystemIcon(systemImage: referenceIcon(reference), size: 14)
+                    .foregroundStyle(reference.isCurrent ? MacIDEATheme.warning : MacIDEATheme.secondaryText)
+                    .frame(width: 16)
+                Text(row.name)
+                    .font(.system(size: 13))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                    .lineLimit(1)
+                if reference.isCurrent {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(MacIDEATheme.accent)
+                }
+                Spacer(minLength: 8)
+            }
+            .padding(.leading, CGFloat(row.depth * 16))
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+            .macideaRowHover(
+                isActive: isSelected,
+                cornerRadius: 4,
+                activeBackground: MacIDEATheme.gitSelection
+            )
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+        .macideaContextMenu {
+            var items: [MacIDEAContextMenuItem] = []
+            items.append(.action(gitNewBranchMenuTitle(reference.shortName, locale: locale), action: {
+                actions.newBranch(reference)
+            }))
+
+            items.append(.action("Show Diff with Working Tree", action: {
+                actions.showDiffWithWorkingTree(reference)
+            }))
+
+            if let currentReferenceID, currentReferenceID != reference.id {
+                items.append(.action("Compare with Current Branch", action: {
+                    actions.compareWithCurrent(reference)
+                }))
+            }
+
+            if let comparisonSourceID, comparisonSourceID != reference.id,
+               let sourceName = actions.comparisonSourceName {
+                items.append(.action(gitLocalizedFormat("Compare '%@' with '%@'", sourceName, reference.shortName, locale: locale), action: {
+                    actions.compareWithSelectedSource(reference)
+                }))
+            } else {
+                items.append(.action("Select for Compare", action: {
+                    actions.selectForCompare(reference)
+                }))
+            }
+
+            if !reference.isCurrent {
+                items.append(.separator)
+
+                items.append(.action("Checkout", isEnabled: !(isPerformingBranchOperation), action: {
+                    actions.checkout(reference)
+                }))
+
+                if reference.kind != .tag {
+                    items.append(.action("Checkout and Rebase onto Current Branch", isEnabled: !(isPerformingBranchOperation), action: {
+                        actions.branchOperation(.checkoutAndRebase, reference)
+                    }))
+
+                    items.append(.action("Merge into Current Branch", isEnabled: !(isPerformingBranchOperation), action: {
+                        actions.branchOperation(.merge, reference)
+                    }))
+
+                    items.append(.action("Rebase Current Branch onto…", isEnabled: !(isPerformingBranchOperation), action: {
+                        actions.branchOperation(.rebase, reference)
+                    }))
+                }
+            }
+
+            if reference.kind == .remote {
+                items.append(.separator)
+
+                items.append(.action("Pull with Rebase", isEnabled: !(isPerformingBranchOperation), action: {
+                    actions.branchOperation(.pullRebase, reference)
+                }))
+
+                items.append(.action("Pull with Merge", isEnabled: !(isPerformingBranchOperation), action: {
+                    actions.branchOperation(.pullMerge, reference)
+                }))
+            }
+
+            if reference.kind == .local {
+                items.append(.separator)
+
+                items.append(.action("Update", isEnabled: !(!reference.isCurrent || isPerformingBranchOperation), action: {
+                    actions.updateCurrentBranch(reference)
+                }))
+
+                items.append(.action("Push…", isEnabled: !(isPerformingBranchOperation), action: {
+                    actions.push(reference)
+                }))
+
+                if !reference.isCurrent {
+                    items.append(.action("Delete Branch", role: .destructive, isEnabled: !(isPerformingBranchOperation), action: {
+                        actions.branchOperation(.delete, reference)
+                    }))
+                }
+
+                items.append(.separator)
+
+                items.append(.action("Rename…", isEnabled: !(isPerformingBranchOperation), action: {
+                    actions.renameBranch(reference)
+                }))
+            }
+            return items
+        }
+    }
+
+    private func referenceIcon(_ reference: GitReference) -> String {
+        switch reference.kind {
+        case .local: "tag"
+        case .remote: "tag"
+        case .tag: "tag"
+        }
+    }
+}
+
+// MARK: - Git Log Three-Pane Layout
+
+private enum GitLogThreePaneMetrics {
+    static let minimumReferencePaneWidth: CGFloat = 180
+    static let minimumCommitPaneWidth: CGFloat = 340
+    static let minimumDetailPaneWidth: CGFloat = 250
+}
+
+private struct GitLogThreePaneLayout<ReferencePane: View, CommitPane: View, DetailPane: View>: View {
+    let availableWidth: CGFloat
+    private let referencePane: ReferencePane
+    private let commitPane: CommitPane
+    private let detailPane: DetailPane
+
+    init(
+        availableWidth: CGFloat,
+        @ViewBuilder referencePane: () -> ReferencePane,
+        @ViewBuilder commitPane: () -> CommitPane,
+        @ViewBuilder detailPane: () -> DetailPane
+    ) {
+        self.availableWidth = availableWidth
+        self.referencePane = referencePane()
+        self.commitPane = commitPane()
+        self.detailPane = detailPane()
+    }
+
+    // On narrow windows, share the available width instead of letting the
+    // three fixed minima force the workbench beyond its window bounds.
+    private var referencePaneMinimum: CGFloat { min(GitLogThreePaneMetrics.minimumReferencePaneWidth, availableWidth * 0.22) }
+    private var commitPaneMinimum: CGFloat { min(GitLogThreePaneMetrics.minimumCommitPaneWidth, availableWidth * 0.42) }
+    private var detailPaneMinimum: CGFloat { min(GitLogThreePaneMetrics.minimumDetailPaneWidth, availableWidth * 0.30) }
+
+    private var referencePaneMaximum: CGFloat {
+        max(
+            referencePaneMinimum,
+            min(
+                availableWidth * 0.35,
+                availableWidth
+                    - (SplitHandleView.thickness * 2)
+                    - commitPaneMinimum
+                    - detailPaneMinimum
+            )
+        )
+    }
+
+    private var detailPaneMaximum: CGFloat {
+        max(
+            detailPaneMinimum,
+            min(
+                availableWidth * 0.5,
+                availableWidth
+                    - (SplitHandleView.thickness * 2)
+                    - commitPaneMinimum
+                    - referencePaneMaximum
+            )
+        )
+    }
+
+    var body: some View {
+        MacIDEASplitPaneView(
+            axis: .horizontal,
+            placement: .leading,
+            defaultSize: 220,
+            minimum: referencePaneMinimum,
+            maximum: referencePaneMaximum,
+            flexibleMinimum: commitPaneMinimum,
+            sized: { referencePane },
+            flexible: {
+                MacIDEASplitPaneView(
+                    axis: .horizontal,
+                    placement: .trailing,
+                    defaultSize: 350,
+                    minimum: detailPaneMinimum,
+                    maximum: detailPaneMaximum,
+                    flexibleMinimum: commitPaneMinimum,
+                    sized: { detailPane },
+                    flexible: { commitPane }
+                )
+            }
+        )
+    }
+}
+
+func gitNewBranchMenuTitle(_ name: String, locale: Locale, bundle: Bundle = .main) -> String {
+    gitLocalizedFormat("New Branch from '%@'…", name, locale: locale, bundle: bundle)
+}
+
+/// Resolve native UI text with the app locale, independently of the system language.
+func gitLocalizedFormat(_ key: String, _ arguments: CVarArg..., locale: Locale, bundle: Bundle = .main) -> String {
+    let localizedBundle = bundle.url(forResource: locale.identifier, withExtension: "lproj")
+        .flatMap(Bundle.init(url:)) ?? bundle
+    let format = localizedBundle.localizedString(forKey: key, value: key, table: nil)
+    guard !arguments.isEmpty else { return format }
+    return String(format: format, locale: locale, arguments: arguments)
+}

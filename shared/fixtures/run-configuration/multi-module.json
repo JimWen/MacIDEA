@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "generated": {
+    "version": 1,
+    "configurations": [
+      {
+        "id": "module:backend",
+        "name": "backend",
+        "type": "java.main",
+        "module": "backend",
+        "toolchains": {
+          "java": "project-jdk"
+        },
+        "workingDirectory": ".",
+        "jvmArguments": [],
+        "programArguments": []
+      },
+      {
+        "id": "module:worker",
+        "name": "worker",
+        "type": "java.main",
+        "module": "worker",
+        "toolchains": {
+          "java": "project-jdk"
+        },
+        "workingDirectory": ".",
+        "jvmArguments": [],
+        "programArguments": []
+      }
+    ]
+  },
+  "team": {
+    "version": 1,
+    "configurations": [
+      {
+        "id": "module:worker"
+      }
+    ]
+  },
+  "local": {
+    "version": 1,
+    "configurations": [
+      {
+        "id": "module:backend",
+        "jvmArguments": [
+          "-Xmx2g"
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "configurationCount": 2,
+    "selectedId": "module:backend"
+  }
+}

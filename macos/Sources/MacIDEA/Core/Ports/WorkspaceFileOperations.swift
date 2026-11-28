@@ -1,0 +1,6 @@
+import MacIDEACoreContracts
+
+typealias WorkspaceFileOperations = MacIDEACoreContracts.WorkspaceFileOperations
+
+typealias DocumentWriteResult = MacIDEACoreContracts.DocumentWriteResult
+typealias DocumentFileObservation = MacIDEACoreContracts.DocumentFileObservation

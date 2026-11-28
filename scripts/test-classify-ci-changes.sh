@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEST_ROOT"' EXIT
+
+mkdir -p "$TEST_ROOT/scripts"
+cp "$ROOT_DIR/scripts/classify-ci-changes.sh" "$TEST_ROOT/scripts/"
+cd "$TEST_ROOT"
+
+git init -q
+git config user.email "ci@example.invalid"
+git config user.name "CI Test"
+mkdir -p \
+    Casks \
+    Plugins/mac/Official/GoSupport \
+    macos/Sources/MacIDEA/Platform/MacOS/Plugins \
+    macos/Sources/MacIDEA/Views/Database \
+    macos/Sources/MacIDEA/Core/Rust \
+    macos/Sources/MacIDEACoreContracts \
+    macos/Sources/MacIDEADatabaseModule \
+    Plugins/mac/Official/GoSupport/Sources/MacIDEAGoSupportModule \
+    macos/Tests/MacIDEADatabaseModuleTests \
+    Plugins/mac/Official/GoSupport/Tests/MacIDEAGoSupportModuleTests \
+    macos/Tests/MacIDEATests \
+    macos/Sources/MacIDEAGitModule \
+    macos/Tests/MacIDEAGitPerformanceTests \
+    infra/docker/database-validation \
+    rust/macidea-core/src/tests \
+    rust/macidea-core/src/lsp \
+    rust/macidea-core/tests \
+    rust/macidea-db-sidecar/src \
+    shared/fixtures/core
+printf '%s\n' '//! Test module.' 'pub fn value() -> u8 { 1 }' > rust/macidea-core/src/lib.rs
+printf '%s\n' '#[test]' 'fn source_test() { assert_eq!(1, 1); }' > rust/macidea-core/src/lsp/tests.rs
+printf '%s\n' '#[test]' 'fn value_is_one() { assert_eq!(1, 1); }' > rust/macidea-core/tests/value.rs
+printf '%s\n' 'fn main() {}' > rust/macidea-db-sidecar/src/main.rs
+printf '%s\n' 'services: {}' > infra/docker/database-validation/compose.yaml
+printf '%s\n' '#!/bin/zsh' 'print -- package' > scripts/verify-macos-package.sh
+printf '%s\n' 'struct App {}' > macos/Sources/MacIDEA/App.swift
+printf '%s\n' 'struct RustCoreBridge {}' > macos/Sources/MacIDEA/Core/Rust/RustCoreBridge.swift
+printf '%s\n' 'struct PluginManager {}' > macos/Sources/MacIDEA/Platform/MacOS/Plugins/MacPluginManager.swift
+printf '%s\n' 'struct DatabaseView {}' > macos/Sources/MacIDEA/Views/Database/DatabaseView.swift
+printf '%s\n' 'struct CoreContracts {}' > macos/Sources/MacIDEACoreContracts/CoreContracts.swift
+printf '%s\n' 'struct DatabaseModule {}' > macos/Sources/MacIDEADatabaseModule/DatabaseModule.swift
+printf '%s\n' 'struct GoSupportModule {}' > Plugins/mac/Official/GoSupport/Sources/MacIDEAGoSupportModule/GoSupportModule.swift
+printf '%s\n' 'struct AppTests {}' > macos/Tests/MacIDEATests/AppTests.swift
+printf '%s\n' 'struct GitFeature {}' > macos/Sources/MacIDEAGitModule/GitFeature.swift
+printf '%s\n' 'struct GitPerformanceTests {}' > macos/Tests/MacIDEAGitPerformanceTests/GitPerformanceTests.swift
+printf '%s\n' 'struct PluginManagerTests {}' > macos/Tests/MacIDEATests/PluginManagerTests.swift
+printf '%s\n' 'struct MacIDEACoreLogicTests {}' > macos/Tests/MacIDEATests/MacIDEACoreLogicTests.swift
+printf '%s\n' 'struct DatabaseTests {}' > macos/Tests/MacIDEADatabaseModuleTests/DatabaseTests.swift
+printf '%s\n' 'struct GoSupportTests {}' > Plugins/mac/Official/GoSupport/Tests/MacIDEAGoSupportModuleTests/GoSupportTests.swift
+printf '%s\n' '{"id":"dev.macidea.go-support"}' > Plugins/mac/Official/GoSupport/plugin.json
+printf '%s\n' '{"operation":"test"}' > shared/fixtures/core/test.json
+printf '%s\n' '# Test' > README.md
+printf '%s\n' 'cask "macidea" do' 'end' > Casks/macidea.rb
+git add .
+git commit -q -m base
+BASE_REVISION="$(git rev-parse HEAD)"
+
+classification() {
+    local swift="$1"
+    local plugins="$2"
+    local swift_database="$3"
+    local rust_core="$4"
+    local rust_database="$5"
+    local macos_release="$6"
+    local rust_comments="$7"
+    local metadata="$8"
+    local git_validation="${9:-false}"
+
+    printf 'swift=%s\n' "$swift"
+    printf 'plugins=%s\n' "$plugins"
+    printf 'swift_database=%s\n' "$swift_database"
+    printf 'rust_core=%s\n' "$rust_core"
+    printf 'rust_database=%s\n' "$rust_database"
+    printf 'macos_release=%s\n' "$macos_release"
+    printf 'rust_comments=%s\n' "$rust_comments"
+    printf 'metadata=%s\n' "$metadata"
+    printf 'git_validation=%s\n' "$git_validation"
+}
+
+assert_classification() {
+    local name="$1"
+    local expected="$2"
+    shift 2
+
+    git reset --hard -q "$BASE_REVISION"
+    git clean -fdq
+    "$@"
+    git add .
+    git commit -q -m "$name"
+
+    local actual
+    actual="$(scripts/classify-ci-changes.sh "$BASE_REVISION" HEAD)"
+    if [[ "$actual" != "$expected" ]]; then
+        printf 'Classifier case %s failed:\nExpected:\n%s\nActual:\n%s\n' \
+            "$name" "$expected" "$actual" >&2
+        exit 1
+    fi
+}
+
+modify_language_support_source() {
+    mkdir -p macos/Sources/MacIDEALanguageExtensionSupport
+    printf '%s\n' 'struct LanguageProjectToolResource {}' > macos/Sources/MacIDEALanguageExtensionSupport/LanguageProjectToolResource.swift
+}
+modify_language_support_test() {
+    mkdir -p macos/Tests/MacIDEALanguageExtensionSupportTests
+    printf '%s\n' 'struct LanguageProjectToolResourceTests {}' > macos/Tests/MacIDEALanguageExtensionSupportTests/LanguageProjectToolResourceTests.swift
+}
+modify_project_metadata_contract() {
+    mkdir -p macos/Sources/MacIDEACoreContracts/Execution
+    printf '%s\n' 'struct MetadataContract {}' > "macos/Sources/MacIDEACoreContracts/Execution/$1"
+}
+modify_project_metadata_bridge() {
+    mkdir -p macos/Sources/MacIDEA/Core/Rust
+    printf '%s\n' 'struct MetadataBridge {}' > "macos/Sources/MacIDEA/Core/Rust/$1"
+}
+modify_project_metadata_test() {
+    printf '%s\n' 'struct ProjectMetadataOperationsTests {}' > macos/Tests/MacIDEATests/ProjectMetadataOperationsTests.swift
+}
+modify_swift_package_graph() { printf '%s\n' '// package graph change' > "$1"; }
+modify_readme() { printf '%s\n' '# Updated' > README.md; }
+modify_rust_comment() { printf '%s\n' '//! Updated test module.' 'pub fn value() -> u8 { 1 }' > rust/macidea-core/src/lib.rs; }
+modify_rust_code() { printf '%s\n' '//! Test module.' 'pub fn value() -> u8 { 2 }' > rust/macidea-core/src/lib.rs; }
+modify_rust_test() { printf '%s\n' '#[test]' 'fn value_is_two() { assert_eq!(2, 2); }' > rust/macidea-core/tests/value.rs; }
+modify_rust_source_test() { printf '%s\n' '#[test]' 'fn source_test() { assert_eq!(2, 2); }' > rust/macidea-core/src/lsp/tests.rs; }
+modify_database_rust() { printf '%s\n' 'fn main() { println!("updated"); }' > rust/macidea-db-sidecar/src/main.rs; }
+modify_database_docker() { printf '%s\n' 'services:' '  mariadb: {}' > infra/docker/database-validation/compose.yaml; }
+modify_macos_package_verifier() { printf '%s\n' '#!/bin/zsh' 'print -- updated-package' > scripts/verify-macos-package.sh; }
+modify_localization_packaging() { printf '%s\n' '#!/bin/zsh' 'print -- localizations' > scripts/package-macos-localizations.sh; }
+modify_macos_performance_baseline() { printf '%s\n' '#!/bin/zsh' 'print -- baseline' > scripts/measure-macos-performance-baseline.sh; }
+modify_unknown_script() { printf '%s\n' '#!/bin/zsh' 'print -- unknown' > scripts/unclassified-fixture.sh; }
+modify_swift_source() { printf '%s\n' 'struct UpdatedApp {}' > macos/Sources/MacIDEA/App.swift; }
+modify_swift_bridge() { printf '%s\n' 'struct UpdatedRustCoreBridge {}' > macos/Sources/MacIDEA/Core/Rust/RustCoreBridge.swift; }
+modify_git_source() { printf '%s\n' 'struct UpdatedGitFeature {}' > macos/Sources/MacIDEAGitModule/GitFeature.swift; }
+modify_git_performance_test() { printf '%s\n' 'struct UpdatedGitPerformanceTests {}' > macos/Tests/MacIDEAGitPerformanceTests/GitPerformanceTests.swift; }
+modify_swift_test() { printf '%s\n' 'struct UpdatedAppTests {}' > macos/Tests/MacIDEATests/AppTests.swift; }
+modify_plugin_manifest() { printf '%s\n' '{"id":"dev.macidea.go-support","version":"2.0.0"}' > Plugins/mac/Official/GoSupport/plugin.json; }
+modify_plugin_source() { printf '%s\n' 'struct UpdatedGoSupportModule {}' > Plugins/mac/Official/GoSupport/Sources/MacIDEAGoSupportModule/GoSupportModule.swift; }
+modify_plugin_test() { printf '%s\n' 'struct UpdatedGoSupportTests {}' > Plugins/mac/Official/GoSupport/Tests/MacIDEAGoSupportModuleTests/GoSupportTests.swift; }
+modify_plugin_host_source() { printf '%s\n' 'struct UpdatedPluginManager {}' > macos/Sources/MacIDEA/Platform/MacOS/Plugins/MacPluginManager.swift; }
+modify_plugin_host_test() { printf '%s\n' 'struct UpdatedPluginManagerTests {}' > macos/Tests/MacIDEATests/PluginManagerTests.swift; }
+modify_shared_swift_contract() { printf '%s\n' 'struct UpdatedCoreContracts {}' > macos/Sources/MacIDEACoreContracts/CoreContracts.swift; }
+modify_database_swift() { printf '%s\n' 'struct UpdatedDatabaseModule {}' > macos/Sources/MacIDEADatabaseModule/DatabaseModule.swift; }
+modify_database_swift_test() { printf '%s\n' 'struct UpdatedDatabaseTests {}' > macos/Tests/MacIDEADatabaseModuleTests/DatabaseTests.swift; }
+modify_database_app_source() { printf '%s\n' 'struct UpdatedDatabaseView {}' > macos/Sources/MacIDEA/Views/Database/DatabaseView.swift; }
+modify_mixed_core_logic_test() { printf '%s\n' 'struct UpdatedMacIDEACoreLogicTests {}' > macos/Tests/MacIDEATests/MacIDEACoreLogicTests.swift; }
+modify_shared_fixture() { printf '%s\n' '{"operation":"updated"}' > shared/fixtures/core/test.json; }
+modify_download_cache_validator() { printf '%s\n' 'console.log("updated");' > scripts/verify-download-cache.mjs; }
+modify_test_stability_runner() {
+    mkdir -p .agents/skills/write-stable-tests/scripts
+    printf '%s\n' '#!/bin/zsh' 'print -- test-stability' > .agents/skills/write-stable-tests/scripts/test-stability-macos.sh
+}
+modify_macos_cache_action() {
+    mkdir -p .github/actions/prepare-macos-dependency-cache
+    printf '%s\n' 'name: updated' > .github/actions/prepare-macos-dependency-cache/action.yml
+}
+modify_metadata() { printf '%s\n' 'cask "macidea" do' '  version "1.0.0"' 'end' > Casks/macidea.rb; }
+modify_classifier() { printf '%s\n' '# classifier test change' >> scripts/classify-ci-changes.sh; }
+modify_swift_and_database() {
+    modify_swift_source
+    modify_database_swift
+}
+rename_rust_to_markdown() {
+    mkdir -p docs
+    git mv rust/macidea-core/src/lib.rs docs/lib.md
+}
+
+assert_classification readme \
+    "$(classification false false false false false false false false)" \
+    modify_readme
+assert_classification rust-comment \
+    "$(classification false false false false false false true false)" \
+    modify_rust_comment
+assert_classification rust-code \
+    "$(classification false false false true false true false false)" \
+    modify_rust_code
+assert_classification rust-test \
+    "$(classification false false false true false false false false)" \
+    modify_rust_test
+assert_classification rust-source-test \
+    "$(classification false false false true false false false false)" \
+    modify_rust_source_test
+assert_classification database-rust \
+    "$(classification false false false false true true false false)" \
+    modify_database_rust
+assert_classification database-docker \
+    "$(classification false false false false true false false false)" \
+    modify_database_docker
+assert_classification macos-package-verifier \
+    "$(classification false false false false false true false false)" \
+    modify_macos_package_verifier
+assert_classification swift-source \
+    "$(classification true false false false false false false false)" \
+    modify_swift_source
+assert_classification swift-bridge \
+    "$(classification true false false true false true false false)" \
+    modify_swift_bridge
+assert_classification git-source \
+    "$(classification true false false false false false false false true)" \
+    modify_git_source
+assert_classification git-performance-test \
+    "$(classification true false false false false false false false true)" \
+    modify_git_performance_test
+assert_classification localization-packaging \
+    "$(classification true false false false false true false false)" \
+    modify_localization_packaging
+assert_classification macos-performance-baseline \
+    "$(classification false false false false false true false false)" \
+    modify_macos_performance_baseline
+assert_classification unknown-script \
+    "$(classification true true true true true true false false true)" \
+    modify_unknown_script
+assert_classification swift-test \
+    "$(classification true false false false false false false false)" \
+    modify_swift_test
+assert_classification plugin-manifest \
+    "$(classification false true false false false false false false)" \
+    modify_plugin_manifest
+assert_classification language-support-source \
+    "$(classification true true false false false true false false)" \
+    modify_language_support_source
+assert_classification language-support-test \
+    "$(classification true true false false false false false false)" \
+    modify_language_support_test
+assert_classification plugin-source \
+    "$(classification false true false false false false false false)" \
+    modify_plugin_source
+assert_classification plugin-test \
+    "$(classification false true false false false false false false)" \
+    modify_plugin_test
+assert_classification plugin-host-source \
+    "$(classification true true false false false true false false)" \
+    modify_plugin_host_source
+assert_classification plugin-host-test \
+    "$(classification false true false false false false false false)" \
+    modify_plugin_host_test
+assert_classification shared-swift-contract \
+    "$(classification true true true false false true false false)" \
+    modify_shared_swift_contract
+for contract in ProjectMetadataContracts.swift ProjectMetadataModels.swift ProjectMetadataFeatures.swift; do
+    assert_classification "metadata-contract-$contract" \
+        "$(classification true true true true false true false false)" \
+        modify_project_metadata_contract "$contract"
+done
+for bridge in RustCoreBridge.swift RustProjectMetadataOperations.swift; do
+    assert_classification "metadata-bridge-$bridge" \
+        "$(classification true false false true false true false false)" \
+        modify_project_metadata_bridge "$bridge"
+done
+assert_classification project-metadata-test \
+    "$(classification true false false true false false false false)" \
+    modify_project_metadata_test
+for graph in Package.swift Package.resolved; do
+    assert_classification "swift-package-$graph" \
+        "$(classification true true true true false true false false true)" \
+        modify_swift_package_graph "$graph"
+done
+assert_classification database-swift \
+    "$(classification false false true false false true false false)" \
+    modify_database_swift
+assert_classification database-swift-test \
+    "$(classification false false true false false false false false)" \
+    modify_database_swift_test
+assert_classification database-app-source \
+    "$(classification false false true false false true false false)" \
+    modify_database_app_source
+assert_classification mixed-core-logic-test \
+    "$(classification true false true false false false false false)" \
+    modify_mixed_core_logic_test
+assert_classification swift-and-database \
+    "$(classification true false true false false true false false)" \
+    modify_swift_and_database
+assert_classification shared-fixture \
+    "$(classification true false false true false false false false)" \
+    modify_shared_fixture
+assert_classification download-cache-validator \
+    "$(classification true true true true false true false false)" \
+    modify_download_cache_validator
+assert_classification test-stability-runner \
+    "$(classification true true true true false false false false true)" \
+    modify_test_stability_runner
+assert_classification macos-cache-action \
+    "$(classification true true true true false true false false true)" \
+    modify_macos_cache_action
+assert_classification metadata \
+    "$(classification false false false false false false false true)" \
+    modify_metadata
+assert_classification classifier \
+    "$(classification true true true true true true false false true)" \
+    modify_classifier
+assert_classification rename-rust-to-markdown \
+    "$(classification true true true true true true false false true)" \
+    rename_rust_to_markdown
+
+printf '%s\n' 'CI change classifier tests passed'

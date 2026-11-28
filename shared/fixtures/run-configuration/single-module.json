@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "generated": {
+    "version": 1,
+    "configurations": [
+      {
+        "id": "java-main:com.example.App",
+        "name": "App",
+        "type": "java.main",
+        "module": ".",
+        "mainClass": "com.example.App",
+        "toolchains": {
+          "java": "project-jdk"
+        },
+        "workingDirectory": ".",
+        "jvmArguments": [],
+        "programArguments": []
+      }
+    ]
+  },
+  "team": {
+    "version": 1,
+    "configurations": []
+  },
+  "local": {
+    "version": 1,
+    "configurations": []
+  },
+  "expected": {
+    "configurationCount": 1,
+    "selectedId": "java-main:com.example.App"
+  }
+}

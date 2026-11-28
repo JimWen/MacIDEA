@@ -1,0 +1,446 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version to release, for example 0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve release version
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      build_number: ${{ steps.version.outputs.build_number }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            version="$MANUAL_VERSION"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release version must use the form MAJOR.MINOR.PATCH: $version"
+            exit 1
+          fi
+
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "build_number=$GITHUB_RUN_NUMBER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate release notes
+        env:
+          MACIDEA_VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          notes_file="docs/releases/v${MACIDEA_VERSION}.md"
+          node scripts/validate-stable-release-notes.mjs "$notes_file"
+
+  verify:
+    name: Pre-release verification
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Swift
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.2"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Prepare verified dependency caches
+        uses: ./.github/actions/prepare-macos-dependency-cache
+        with:
+          swiftpm: "true"
+          cargo: "true"
+          restore-only: "true"
+
+      - name: Verify contracts, Rust workspace, and official plugins
+        run: |
+          ./scripts/verify-service-boundaries.sh
+          ./scripts/verify-module-boundaries.sh
+          ./scripts/verify-shared-contracts.sh
+          ./scripts/verify-rust-core-comments.sh
+          ./scripts/verify-rust-core-layout.sh
+          cargo fmt --manifest-path rust/Cargo.toml --all --check
+          cargo test --manifest-path rust/Cargo.toml --workspace
+          ./scripts/verify-official-plugins.sh
+
+  build:
+    name: Build ${{ matrix.architecture }} release
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture:
+          - arm64
+          - x86_64
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Swift
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.2"
+
+      - name: Set up Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.architecture == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+
+      - name: Prepare verified dependency caches
+        uses: ./.github/actions/prepare-macos-dependency-cache
+        with:
+          swiftpm: "true"
+          cargo: "true"
+          restore-only: "true"
+
+      - name: Import Developer ID signing identity
+        env:
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+          MACIDEA_CODESIGN_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
+        run: |
+          if [[ -n "$MACOS_SIGNING_CERTIFICATE" ]]; then
+            zsh scripts/import-macos-signing.sh
+          elif [[ -n "$MACOS_SIGNING_PASSWORD" || -n "$MACIDEA_CODESIGN_IDENTITY" ]]; then
+            echo "Incomplete Developer ID configuration: provide the certificate or remove the optional identity and password."
+            exit 1
+          else
+            echo "Developer ID is not configured; using ad-hoc app signing."
+          fi
+
+      - name: Build and package the App
+        env:
+          MACIDEA_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+          MACIDEA_ARCH: ${{ matrix.architecture }}
+          MACIDEA_VERSION: ${{ needs.prepare.outputs.version }}
+          MACIDEA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+        run: |
+          ./scripts/package-app.sh
+          ./scripts/create-dmg.sh
+          dmg_name="MacIDEA-${MACIDEA_VERSION}-${MACIDEA_ARCH}.dmg"
+          (cd dist && shasum -a 256 "$dmg_name" > "$dmg_name.sha256")
+
+      - name: Verify the bundle and disk image
+        env:
+          MACIDEA_ARCH: ${{ matrix.architecture }}
+          MACIDEA_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          app_path="dist/MacIDEA-${MACIDEA_ARCH}.app"
+          dmg_path="dist/MacIDEA-${MACIDEA_VERSION}-${MACIDEA_ARCH}.dmg"
+          codesign --verify --deep --strict "$app_path"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app_path/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app_path/Contents/Info.plist"
+          for build_key in \
+            MacIDEABuildGitRevision \
+            MacIDEABuildGitBranch \
+            MacIDEABuildGitDirty \
+            MacIDEABuildTimestamp; do
+            /usr/libexec/PlistBuddy -c "Print :${build_key}" "$app_path/Contents/Info.plist"
+          done
+          lipo "$app_path/Contents/MacOS/MacIDEA" -verify_arch "$MACIDEA_ARCH"
+          for plugin in \
+            dev.macidea.plugin.go-support/GoSupport.bundle \
+            dev.macidea.plugin.rust-support/RustSupport.bundle \
+            dev.macidea.plugin.python-support/PythonSupport.bundle; do
+            test -d "$app_path/Contents/Resources/OfficialPlugins/$plugin"
+          done
+          hdiutil imageinfo "$dmg_path" > /dev/null
+          test -s "$dmg_path"
+          (cd dist && shasum -a 256 -c "MacIDEA-${MACIDEA_VERSION}-${MACIDEA_ARCH}.dmg.sha256")
+
+      - name: Generate signed Sparkle updates (optional)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACIDEA_ARCH: ${{ matrix.architecture }}
+          MACIDEA_VERSION: ${{ needs.prepare.outputs.version }}
+          MACIDEA_BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+          MACIDEA_SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
+          MACIDEA_SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$MACIDEA_SPARKLE_PUBLIC_KEY" && -n "$MACIDEA_SPARKLE_PRIVATE_KEY" ]]; then
+            zsh scripts/create-sparkle-update.sh
+          else
+            echo "Sparkle EdDSA signing keys not configured; publishing DMG, SHA-256, and update manifest without Sparkle appcast."
+          fi
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-release-${{ matrix.architecture }}
+          path: |
+            dist/MacIDEA-${{ needs.prepare.outputs.version }}-${{ matrix.architecture }}.dmg*
+            dist/sparkle-${{ matrix.architecture }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/macidea-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/macidea-signing.keychain-db"
+          fi
+
+  publish:
+    name: Publish macOS release
+    needs:
+      - prepare
+      - verify
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ needs.prepare.outputs.version }}
+      tag: ${{ needs.prepare.outputs.tag }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: macos-release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify downloaded assets
+        env:
+          MACIDEA_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          for architecture in arm64 x86_64; do
+            (cd dist && shasum -a 256 -c "MacIDEA-${MACIDEA_VERSION}-${architecture}.dmg.sha256")
+          done
+
+      - name: Generate macOS update manifest
+        env:
+          MACIDEA_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          manifest_args=(
+            --version "$MACIDEA_VERSION"
+            --repository "$GITHUB_REPOSITORY"
+            --release-tag "$RELEASE_TAG"
+            --release-notes-path "docs/releases/v${MACIDEA_VERSION}.md"
+          )
+          if [[ -f "dist/MacIDEA-${MACIDEA_VERSION}-arm64.dmg.edsig" && -f "dist/MacIDEA-${MACIDEA_VERSION}-x86_64.dmg.edsig" ]]; then
+            manifest_args+=(--require-signatures)
+          fi
+          ruby scripts/create-macos-update-manifest.rb "${manifest_args[@]}"
+          ruby -rjson -e 'manifest = JSON.parse(File.read("dist/latest-macos.json")); abort "Invalid schema" unless manifest["schemaVersion"] == 1'
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          MACIDEA_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          notes_file="docs/releases/v${MACIDEA_VERSION}.md"
+          create_args=(
+            "$RELEASE_TAG"
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "MacIDEA $RELEASE_TAG"
+            --notes-file "$notes_file"
+          )
+          edit_args=(
+            "$RELEASE_TAG"
+            --repo "$GITHUB_REPOSITORY"
+            --target "$GITHUB_SHA"
+            --title "MacIDEA $RELEASE_TAG"
+            --notes-file "$notes_file"
+          )
+          upload_args=(
+            "dist/MacIDEA-${MACIDEA_VERSION}-arm64.dmg"
+            "dist/MacIDEA-${MACIDEA_VERSION}-arm64.dmg.sha256"
+            "dist/MacIDEA-${MACIDEA_VERSION}-x86_64.dmg"
+            "dist/MacIDEA-${MACIDEA_VERSION}-x86_64.dmg.sha256"
+          )
+          shopt -s nullglob
+          for architecture in arm64 x86_64; do
+            for sparkle_file in dist/sparkle-"$architecture"/*; do
+              upload_args+=("$sparkle_file")
+            done
+          done
+
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "${create_args[@]}" || \
+              gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          fi
+          gh release edit "${edit_args[@]}"
+          # Invalidate any existing completion marker before replacing release
+          # assets so a partial re-upload can never appear complete with stale
+          # or mismatched DMGs and checksums.
+          existing_assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if printf '%s\n' "$existing_assets" | grep -Fxq "latest-macos.json"; then
+            gh release delete-asset "$RELEASE_TAG" "latest-macos.json" \
+              --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          gh release upload "$RELEASE_TAG" "${upload_args[@]}" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          # Upload the update manifest strictly last so its presence alongside
+          # both DMGs and checksums serves as an atomic completion marker.
+          gh release upload "$RELEASE_TAG" "dist/latest-macos.json" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  update-cask:
+    name: Update Homebrew Cask
+    needs: publish
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-macos-cask-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Resolve highest complete release and download checksums
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          checksum_dir="$RUNNER_TEMP/macidea-release"
+          mkdir -p "$checksum_dir"
+
+          retry_gh() {
+            local attempt output
+            for attempt in 1 2 3; do
+              if output=$("$@"); then
+                printf '%s' "$output"
+                return 0
+              fi
+              echo "GitHub API call failed on attempt ${attempt}/3: $*" >&2
+              if (( attempt < 3 )); then
+                sleep $(( attempt * 2 ))
+              fi
+            done
+            return 1
+          }
+
+          # Reconcile the highest published stable release that already has both
+          # DMGs, both checksums, and the trailing latest-macos.json completion
+          # marker. Fail visibly if GitHub API discovery fails so a newer
+          # release is never silently skipped.
+          resolved_tag=""
+          resolved_version=""
+          candidate_tags=$(retry_gh gh release list \
+            --repo "$GITHUB_REPOSITORY" \
+            --exclude-drafts \
+            --exclude-pre-releases \
+            --limit 50 \
+            --json tagName \
+            --jq '.[] | .tagName | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' | sort -Vr)
+
+          for candidate_tag in $candidate_tags; do
+            candidate_version="${candidate_tag#v}"
+            assets=$(retry_gh gh release view "$candidate_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '.assets[] | select(.size > 0) | .name')
+            if printf '%s\n' "$assets" | grep -Fxq "MacIDEA-${candidate_version}-arm64.dmg" && \
+               printf '%s\n' "$assets" | grep -Fxq "MacIDEA-${candidate_version}-arm64.dmg.sha256" && \
+               printf '%s\n' "$assets" | grep -Fxq "MacIDEA-${candidate_version}-x86_64.dmg" && \
+               printf '%s\n' "$assets" | grep -Fxq "MacIDEA-${candidate_version}-x86_64.dmg.sha256" && \
+               printf '%s\n' "$assets" | grep -Fxq "latest-macos.json"; then
+              resolved_tag="$candidate_tag"
+              resolved_version="$candidate_version"
+              break
+            fi
+          done
+
+          if [[ -z "$resolved_tag" ]]; then
+            echo "No complete published stable release found (expected arm64/x86_64 DMGs, SHA-256s, and latest-macos.json)." >&2
+            exit 1
+          fi
+
+          gh release download "$resolved_tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "MacIDEA-${resolved_version}-arm64.dmg.sha256" \
+            --pattern "MacIDEA-${resolved_version}-x86_64.dmg.sha256" \
+            --dir "$checksum_dir"
+          {
+            echo "tag=$resolved_tag"
+            echo "version=$resolved_version"
+          } >> "$GITHUB_OUTPUT"
+          echo "CHECKSUM_DIR=$checksum_dir" >> "$GITHUB_ENV"
+
+      - name: Update, validate, and push Cask to main
+        env:
+          MACIDEA_VERSION: ${{ steps.target.outputs.version }}
+        shell: bash
+        run: |
+          arm_sha=$(awk 'NR == 1 { print $1 }' "$CHECKSUM_DIR/MacIDEA-${MACIDEA_VERSION}-arm64.dmg.sha256")
+          intel_sha=$(awk 'NR == 1 { print $1 }' "$CHECKSUM_DIR/MacIDEA-${MACIDEA_VERSION}-x86_64.dmg.sha256")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            MACIDEA_ARM64_SHA256="$arm_sha" \
+            MACIDEA_X86_64_SHA256="$intel_sha" \
+            ruby scripts/update-homebrew-cask.rb
+            ruby -c Casks/macidea.rb
+            git add Casks/macidea.rb
+            if git diff --cached --quiet; then
+              exit 0
+            fi
+            git commit -m "chore(cask): update macidea ${MACIDEA_VERSION} [skip ci]"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Cask push conflict on attempt ${attempt}/3; retrying against updated origin/main."
+          done
+          echo "Failed to push updated Cask to main after 3 attempts." >&2
+          exit 1

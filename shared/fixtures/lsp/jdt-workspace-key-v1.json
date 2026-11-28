@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "legacy-workspace-path",
+      "workspaceRoot": "/workspace/demo",
+      "workspaceFingerprint": null,
+      "workspaceKey": "4de1d2f8b60db00ae8307a6fe19690b23893974b259297719107bb84e767148a"
+    },
+    {
+      "name": "build-files-and-jdtls-version",
+      "workspaceRoot": "/workspace/demo",
+      "workspaceFingerprint": "build=build.gradle@1700000000000:42|jdtls=1.38.0",
+      "workspaceKey": "59057dd6d21c67ab53d42c1522f0e445b5d0c74076d82c249bcaf5f9cce11bd5"
+    }
+  ]
+}

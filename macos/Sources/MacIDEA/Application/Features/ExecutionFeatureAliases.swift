@@ -1,0 +1,6 @@
+import MacIDEAExecutionModule
+
+typealias RunFeatureModel = MacIDEAExecutionModule.RunFeatureModel
+typealias ProjectDevelopmentFeatureModel = MacIDEAExecutionModule.ProjectDevelopmentFeatureModel
+typealias RunConfigurationGenerationIntent = MacIDEAExecutionModule.RunConfigurationGenerationIntent
+typealias JavaRunFeatureModel = MacIDEAExecutionModule.RunFeatureModel

@@ -1,0 +1,4 @@
+import MacIDEAExecutionModule
+
+typealias RunService = MacIDEAExecutionModule.RunService
+typealias JavaRunService = MacIDEAExecutionModule.RunService

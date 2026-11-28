@@ -1,0 +1,9 @@
+[workspace]
+members = ["macidea-core", "macidea-git-host", "macidea-db-sidecar", "macidea-db-mcp"]
+resolver = "2"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"

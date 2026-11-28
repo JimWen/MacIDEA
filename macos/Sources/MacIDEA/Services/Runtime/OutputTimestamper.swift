@@ -1,0 +1,3 @@
+import MacIDEACoreContracts
+
+typealias OutputTimestamper = MacIDEACoreContracts.OutputTimestamper

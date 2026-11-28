@@ -1,0 +1,4 @@
+interface:
+  display_name: "MacIDEA Development"
+  short_description: "Apply MacIDEA architecture and coding rules"
+  default_prompt: "Use $develop-macidea to implement and verify a change in the MacIDEA repository."
