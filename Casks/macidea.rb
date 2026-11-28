@@ -2,8 +2,8 @@ cask "macidea" do
   arch arm: "arm64", intel: "x86_64"
 
   version "0.1.0"
-  sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
-         intel: "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 arm:   "c9330b8bca6a82978212bf588525fe538b7ca70bfc8bdb3a46907f1d7c93722e",
+         intel: "c58a9827b3d15b636b6888e11e3f05d9b82477dc9b2a16ecb39f13fa5e0bb914"
 
   url "https://github.com/JimWen/MacIDEA/releases/download/v#{version}/MacIDEA-#{version}-#{arch}.dmg"
   name "MacIDEA"
