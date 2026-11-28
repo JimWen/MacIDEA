@@ -143,10 +143,19 @@ jobs:
         with:
           swift-version: "6.2"
 
-      - name: Prepare verified SwiftPM cache
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare verified dependency caches
         uses: ./.github/actions/prepare-macos-dependency-cache
         with:
           swiftpm: "true"
+          cargo: "true"
+
+      - name: Build Rust Core for Swift tests
+        run: |
+          rust_lib="$(./scripts/build-rust-core.sh --debug)"
+          echo "MACIDEA_TEST_RUST_LIBRARY=$rust_lib" >> "$GITHUB_ENV"
 
       - name: Run Swift unit tests
         timeout-minutes: 20
@@ -157,7 +166,8 @@ jobs:
             --skip GitStatusObservationTests \
             --skip ProjectMetadataOperationsTests \
             --skip '(MacIDEADatabaseModuleTests|MacIDEATests\.MacIDEACoreLogicTests/database)' \
-            --skip '([Pp]lugin|MacIDEAGoSupportModuleTests|MacIDEARustSupportModuleTests|MacIDEAPythonSupportModuleTests)'
+            --skip '([Pp]lugin|MacIDEAGoSupportModuleTests|MacIDEARustSupportModuleTests|MacIDEAPythonSupportModuleTests)' \
+            -Xlinker -force_load -Xlinker "$MACIDEA_TEST_RUST_LIBRARY"
 
       - name: Run Git performance baseline
         if: needs.changes.outputs.git_validation == 'true'
