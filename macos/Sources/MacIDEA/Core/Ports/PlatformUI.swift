@@ -3,6 +3,9 @@ import Foundation
 enum FocusHandoffTarget: Equatable, Sendable {
     case terminal
     case searchEverywhere
+    case recentFiles
+    case quickSwitchScheme
+    case fileStructure
 }
 
 /// Small platform-facing UI capabilities used by application orchestration.

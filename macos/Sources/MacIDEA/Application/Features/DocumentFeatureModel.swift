@@ -309,6 +309,52 @@ final class DocumentFeatureModel: ObservableObject {
         let fileStorage = self.fileStorage
         standaloneOpenTask = Task { [weak self] in
             guard let self else { return }
+            let metadata = await Task.detached(priority: .userInitiated) {
+                fileStorage.metadata(for: normalizedURL)
+            }.value
+            if let metadata,
+               metadata.isRegularFile,
+               !metadata.isDirectory,
+               let byteCount = metadata.byteCount,
+               byteCount > EditorDocumentTier.virtualizedThresholdBytes {
+                let opened = await Task.detached(priority: .userInitiated) {
+                    VirtualizedDocumentBridge.open(path: normalizedURL.path)
+                }.value
+                guard self.standaloneOpenRequestID == requestID else {
+                    if case let .success(info) = opened, info.handle != 0 {
+                        VirtualizedDocumentBridge.close(handle: info.handle)
+                    }
+                    return
+                }
+                self.standaloneOpenTask = nil
+                switch opened {
+                case .success(let info) where !info.isBinary && info.handle != 0:
+                    let document = EditorDocument(
+                        url: normalizedURL,
+                        text: "",
+                        modificationDate: EditorDocument.modificationDate(for: normalizedURL),
+                        isReadOnly: true,
+                        isFileWritable: false,
+                        tier: .virtualized(
+                            handle: info.handle,
+                            byteCount: Int64(info.byteLength),
+                            lineCount: Int(info.lineCount)
+                        )
+                    )
+                    self.openDocuments = [document]
+                    self.activeDocumentID = document.id
+                    self.standaloneFileLoadState = .loaded
+                    self.onDocumentCollectionChanged?()
+                    return
+                case .success:
+                    self.standaloneFileLoadState = .failed(.notText)
+                    return
+                case .failure:
+                    self.standaloneFileLoadState = .failed(.tooLarge)
+                    return
+                }
+            }
+
             let result = await Task.detached(priority: .userInitiated) {
                 Self.readStandaloneFile(at: normalizedURL, using: fileStorage)
             }.value
@@ -435,6 +481,61 @@ final class DocumentFeatureModel: ObservableObject {
             return
         }
 
+        // Files larger than 20 MiB bypass full-buffer UTF-8 loading and open directly
+        // in the Rust `memmap2` + `memchr` virtualized engine.
+        let isInsideWorkspace = workspaceRelativePath(for: normalizedURL, root: openingWorkspaceURL) != nil
+        if isInsideWorkspace || isReadOnly {
+            let fileStorage = self.fileStorage
+            let probedMeta = await Task.detached(priority: .userInitiated) {
+                fileStorage.metadata(for: normalizedURL)
+            }.value
+            if let probedMeta,
+               probedMeta.isRegularFile,
+               !probedMeta.isDirectory,
+               let byteCount = probedMeta.byteCount,
+               byteCount > EditorDocumentTier.virtualizedThresholdBytes {
+                let opened = await Task.detached(priority: .userInitiated) {
+                    VirtualizedDocumentBridge.open(path: normalizedURL.path)
+                }.value
+                guard !Task.isCancelled,
+                      workspaceURLProvider() == openingWorkspaceURL,
+                      pendingFileOpenRequests[filePath]?.id == requestID else {
+                    if case let .success(info) = opened, info.handle != 0 {
+                        VirtualizedDocumentBridge.close(handle: info.handle)
+                    }
+                    return
+                }
+                if case let .success(info) = opened, !info.isBinary, info.handle != 0 {
+                    let document = EditorDocument(
+                        url: normalizedURL,
+                        text: "",
+                        modificationDate: EditorDocument.modificationDate(for: normalizedURL),
+                        isReadOnly: true,
+                        isFileWritable: false,
+                        displayPath: displayPath,
+                        tier: .virtualized(
+                            handle: info.handle,
+                            byteCount: Int64(info.byteLength),
+                            lineCount: Int(info.lineCount)
+                        )
+                    )
+                    guard !openDocuments.contains(where: {
+                        $0.url.standardizedFileURL.path == filePath
+                    }) else { return }
+                    if pendingFileOpenRequests[filePath]?.isPreview == true {
+                        previewDocuments[filePath] = document
+                        return
+                    }
+                    openDocuments.append(document)
+                    if latestFileOpenRequestID == requestID {
+                        activeDocumentID = document.id
+                    }
+                    onDocumentCollectionChanged?()
+                    return
+                }
+            }
+        }
+
         let text: String?
         if let relativePath = workspaceRelativePath(for: normalizedURL, root: openingWorkspaceURL) {
             let operations = self.operations
@@ -559,6 +660,13 @@ final class DocumentFeatureModel: ObservableObject {
         onDocumentCollectionChanged?()
         onDocumentOpened?(document)
     }
+
+    #if DEBUG
+    func attachDocumentForTesting(_ document: EditorDocument) {
+        openDocuments.append(document)
+        activeDocumentID = document.id
+    }
+    #endif
 
     func moveDocument(_ documentID: UUID, before targetDocumentID: UUID) {
         guard documentID != targetDocumentID,
@@ -860,6 +968,31 @@ final class DocumentFeatureModel: ObservableObject {
                 }
             }
             do {
+                if document.documentTier.isVirtualized {
+                    let metadata = self.fileStorage.metadata(for: url)
+                    if let size = metadata?.byteCount, size > EditorDocumentTier.virtualizedThresholdBytes {
+                        let openOutcome = await Task.detached(priority: .userInitiated) {
+                            VirtualizedDocumentBridge.open(path: url.path)
+                        }.value
+                        if case let .success(info) = openOutcome {
+                            guard !Task.isCancelled, !document.hasMutationLease,
+                                  document.lifecycleState.status != .saving, document.url == url,
+                                  document.locationRevision == locationRevision,
+                                  self.observedDocuments.contains(where: { $0.id == document.id }) else {
+                                VirtualizedDocumentBridge.close(handle: info.handle)
+                                return
+                            }
+                            if !info.isBinary {
+                                document.replaceVirtualizedHandle(openInfo: info)
+                                self.onDocumentChanged?(document)
+                                self.notify?("Loaded file-system version")
+                                return
+                            } else {
+                                VirtualizedDocumentBridge.close(handle: info.handle)
+                            }
+                        }
+                    }
+                }
                 guard let content = try await self.fileOperations.readDocumentTextAsync(from: url),
                       !Task.isCancelled, !document.hasMutationLease, document.lifecycleState.status != .saving, document.url == url,
                       document.locationRevision == locationRevision,
@@ -940,8 +1073,34 @@ final class DocumentFeatureModel: ObservableObject {
                 let url = document.url
                 let locationRevision = document.locationRevision
                 let revision = document.lifecycleState.revision
-                let baseline = document.expectedDiskContent.map { Data($0.utf8) }
+                let baseline = document.expectedDiskContent
                 do {
+                    if document.documentTier.isVirtualized {
+                        let metadata = self.fileStorage.metadata(for: url)
+                        if let size = metadata?.byteCount, size > EditorDocumentTier.virtualizedThresholdBytes {
+                            let openOutcome = await Task.detached(priority: .userInitiated) {
+                                VirtualizedDocumentBridge.open(path: url.path)
+                            }.value
+                            if case let .success(info) = openOutcome {
+                                guard !Task.isCancelled, document.url == url,
+                                      document.locationRevision == locationRevision,
+                                      !document.hasMutationLease,
+                                      self.observedDocuments.contains(where: { $0.id == document.id }) else {
+                                    VirtualizedDocumentBridge.close(handle: info.handle)
+                                    return
+                                }
+                                if !info.isBinary {
+                                    document.replaceVirtualizedHandle(openInfo: info)
+                                    if self.openDocuments.contains(where: { $0 === document }) {
+                                        self.onDocumentChanged?(document)
+                                    }
+                                    return
+                                } else {
+                                    VirtualizedDocumentBridge.close(handle: info.handle)
+                                }
+                            }
+                        }
+                    }
                     let content = try await self.fileOperations.readDocumentTextAsync(from: url)
                     guard !Task.isCancelled, document.url == url, document.locationRevision == locationRevision,
                           self.observedDocuments.contains(where: { $0.id == document.id }) else { return }
@@ -950,10 +1109,21 @@ final class DocumentFeatureModel: ObservableObject {
                         return
                     }
                     if document.lifecycleState.status == .saving { return }
-                    guard baseline == document.expectedDiskContent.map({ Data($0.utf8) }) else {
+                    let currentBaseline = document.expectedDiskContent
+                    let baselineUnchanged: Bool = switch (baseline, currentBaseline) {
+                    case (.none, .none): true
+                    case (.some(let a), .some(let b)): a.utf8.elementsEqual(b.utf8)
+                    default: false
+                    }
+                    guard baselineUnchanged else {
                         self.processExternalChanges([url]); return
                     }
-                    if content.map({ Data($0.utf8) }) == baseline { return }
+                    let contentMatchesBaseline: Bool = switch (content, baseline) {
+                    case (.none, .none): true
+                    case (.some(let a), .some(let b)): a.utf8.elementsEqual(b.utf8)
+                    default: false
+                    }
+                    if contentMatchesBaseline { return }
                     // New local input stays owned by the editor. The reducer sees its latest state.
                     let decision = try self.documentLifecycleDecider.decide(state: document.lifecycleState,
                         event: content == nil ? .diskConflict : .externalChanged, operationID: id.uuidString)

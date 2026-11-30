@@ -169,8 +169,20 @@ struct KeyboardShortcutTests {
                 == [replacement]
         )
         #expect(
-            feature.primaryKeyPress(for: "search-everywhere")
+            feature.primaryKeyPress(for: "go-to-file")
                 == .keyPress(key: "o", modifiers: [.shift, .command])
+        )
+        #expect(
+            feature.primaryKeyPress(for: "go-to-type")
+                == .keyPress(key: "o", modifiers: [.command])
+        )
+        #expect(
+            feature.primaryKeyPress(for: "recent-files")
+                == .keyPress(key: "e", modifiers: [.command])
+        )
+        #expect(
+            feature.primaryKeyPress(for: "quick-switch-scheme")
+                == .keyPress(key: "`", modifiers: [.control])
         )
     }
 

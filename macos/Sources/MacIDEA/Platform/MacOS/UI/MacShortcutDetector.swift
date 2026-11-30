@@ -123,7 +123,10 @@ enum MacKeyboardShortcutEventMapper {
         123: "left",
         124: "right",
         125: "down",
-        126: "up"
+        126: "up",
+        24: "=",
+        27: "-",
+        50: "`"
     ]
 
     static func binding(

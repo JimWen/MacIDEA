@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import MacIDEAGitModule
 import MacIDEATerminalModule
 
@@ -59,9 +60,12 @@ struct EditorAreaView: View {
     @State private var editorViewportStore = EditorViewportStore()
     @State private var warmEditorDocumentIDs: [UUID] = []
     @State private var resolvedJavaDocumentIconKinds: [String: MacIDEAIconKind] = [:]
+    @State private var isEmptyEditorDropTargeted = false
+    @State private var dismissedLargeFileBannerIDs: Set<UUID> = []
 
-    private static let maxWarmEditorPoolCount = 8
-    private static let maxWarmEditorByteCount = 512 * 1024
+    private static let maxWarmEditorPoolCount = 16
+    private static let maxWarmEditorByteCount = 20 * 1024 * 1024
+    private static let maxWarmEditorTotalBytes = 128 * 1024 * 1024
 
     var body: some View {
         let _ = MacIDEASignpost.bodyEvaluated("EditorAreaView")
@@ -116,9 +120,15 @@ struct EditorAreaView: View {
         }
         .onChange(of: model.activeDocumentID) { _ in
             recordWarmEditorDocument(model.activeDocument)
+            if let doc = model.activeDocument {
+                model.recordRecentOpenedFile(doc.url)
+            }
         }
         .onAppear {
             recordWarmEditorDocument(model.activeDocument)
+            if let doc = model.activeDocument {
+                model.recordRecentOpenedFile(doc.url)
+            }
         }
         .onChange(of: model.editorTabItems) { items in
             if let hoveredTabItem, !items.contains(hoveredTabItem) { self.hoveredTabItem = nil }
@@ -1408,21 +1418,27 @@ struct EditorAreaView: View {
                 case .preview:
                     SVGPreviewView(document: document)
                 }
+            } else if case let .virtualized(handle, byteCount, lineCount) = document.documentTier {
+                VirtualizedCodeView(
+                    document: document,
+                    handle: handle,
+                    byteCount: byteCount,
+                    lineCount: lineCount
+                )
+                .id(document.id)
             } else if isMarkdownFile(document) {
                 switch documentPreviewModes[document.id] ?? .editor {
                 case .editor:
                     warmPooledCodeEditor(activeDocument: document)
                 case .split:
                     let scrollPosition = markdownScrollPosition(for: document)
-                    HStack(spacing: 0) {
-                        editorWithFindBar(document, markdownScrollPosition: scrollPosition)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        MarkdownPreviewView(
+                    SourcePreviewSplitView(
+                        editor: editorWithFindBar(document, markdownScrollPosition: scrollPosition),
+                        preview: MarkdownPreviewView(
                             document: document,
                             scrollPosition: scrollPosition
                         )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                    )
                 case .preview:
                     MarkdownPreviewView(document: document)
                 }
@@ -1447,6 +1463,9 @@ struct EditorAreaView: View {
     }
 
     private func usesWarmPlainCodePool(_ document: EditorDocument) -> Bool {
+        if document.documentTier.isVirtualized {
+            return false
+        }
         if isSVGFile(document) || isHTMLFile(document) {
             return false
         }
@@ -1466,6 +1485,16 @@ struct EditorAreaView: View {
         warmEditorDocumentIDs.append(document.id)
         if warmEditorDocumentIDs.count > Self.maxWarmEditorPoolCount {
             warmEditorDocumentIDs.removeFirst(warmEditorDocumentIDs.count - Self.maxWarmEditorPoolCount)
+        }
+        // Memory-budgeted eviction: keep total cached UTF-8 bytes <= 128 MiB while
+        // always retaining the active document.
+        let docsByID = Dictionary(uniqueKeysWithValues: model.openDocuments.map { ($0.id, $0) })
+        var totalBytes = warmEditorDocumentIDs.reduce(0) { partial, id in
+            partial + (docsByID[id]?.text.utf8.count ?? 0)
+        }
+        while totalBytes > Self.maxWarmEditorTotalBytes && warmEditorDocumentIDs.count > 1 {
+            let evictedID = warmEditorDocumentIDs.removeFirst()
+            totalBytes -= docsByID[evictedID]?.text.utf8.count ?? 0
         }
     }
 
@@ -1488,30 +1517,81 @@ struct EditorAreaView: View {
 
     private func warmPooledCodeEditor(activeDocument: EditorDocument) -> some View {
         let pooledDocuments = warmPooledDocuments(activeDocument: activeDocument)
-        return ZStack {
-            ForEach(pooledDocuments, id: \.id) { pooledDocument in
-                let isActive = pooledDocument.id == activeDocument.id
-                CodeEditorView(
-                    document: pooledDocument,
-                    shouldFocus: isActive,
-                    isActiveInPane: isActive,
-                    viewportStore: editorViewportStore
+        return VStack(spacing: 0) {
+            if case let .fastNative(byteCount, lineCount, maxLineLength) = activeDocument.documentTier,
+               !dismissedLargeFileBannerIDs.contains(activeDocument.id) {
+                fastLargeFileBanner(
+                    documentID: activeDocument.id,
+                    byteCount: byteCount,
+                    lineCount: lineCount,
+                    maxLineLength: maxLineLength
                 )
-                .id(pooledDocument.id)
-                .clipped()
-                .opacity(isActive ? 1 : 0)
-                .allowsHitTesting(isActive)
-                .accessibilityHidden(!isActive)
-                .zIndex(isActive ? 1 : 0)
+            }
+            ZStack {
+                ForEach(pooledDocuments, id: \.id) { pooledDocument in
+                    let isActive = pooledDocument.id == activeDocument.id
+                    CodeEditorView(
+                        document: pooledDocument,
+                        shouldFocus: isActive,
+                        isActiveInPane: isActive,
+                        viewportStore: editorViewportStore
+                    )
+                    .id(pooledDocument.id)
+                    .clipped()
+                    .opacity(isActive ? 1 : 0)
+                    .allowsHitTesting(isActive)
+                    .accessibilityHidden(!isActive)
+                    .zIndex(isActive ? 1 : 0)
+                }
+            }
+            .overlay(alignment: .top) {
+                FindBarOverlay()
+            }
+            .overlay(alignment: .topTrailing) {
+                EditorSoftWrapToggle()
+                    .padding(.top, 8)
+                    .padding(.trailing, 10)
             }
         }
-        .overlay(alignment: .top) {
-            FindBarOverlay()
+    }
+
+    private func fastLargeFileBanner(
+        documentID: UUID,
+        byteCount: Int,
+        lineCount: Int,
+        maxLineLength: Int
+    ) -> some View {
+        let sizeMB = Double(byteCount) / (1024.0 * 1024.0)
+        return HStack(spacing: 8) {
+            Image(systemName: "gauge.with.needle.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Color.orange)
+            Text(
+                String(
+                    format: "Fast Large-File Mode (%.1f MB, %d lines, max line %d B) — LSP, folding, and soft wrap paused for responsiveness.",
+                    sizeMB,
+                    lineCount,
+                    maxLineLength
+                )
+            )
+            .font(.system(size: 11.5))
+            .foregroundStyle(MacIDEATheme.primaryText)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            Spacer(minLength: 8)
+            Button(action: { dismissedLargeFileBannerIDs.insert(documentID) }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
         }
-        .overlay(alignment: .topTrailing) {
-            EditorSoftWrapToggle()
-                .padding(.top, 8)
-                .padding(.trailing, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
         }
     }
 
@@ -1552,18 +1632,103 @@ struct EditorAreaView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "doc.text.magnifyingglass")
-                .font(.system(size: 44, weight: .ultraLight))
-                .foregroundStyle(MacIDEATheme.secondaryText)
-            Text("Select a file to review")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(MacIDEATheme.primaryText)
-            Text("Changes from external tools will appear automatically.")
-                .font(MacIDEATheme.uiFont)
-                .foregroundStyle(MacIDEATheme.secondaryText)
+        VStack(alignment: .leading, spacing: 14) {
+            emptyShortcutRow(
+                title: "Go to Type",
+                shortcut: model.keyboardShortcutFeature.displayText(for: "go-to-type") ?? "⌘O"
+            ) {
+                model.openSearchEverywhere(scope: .classes)
+            }
+            emptyShortcutRow(
+                title: "Go to File",
+                shortcut: model.keyboardShortcutFeature.displayText(for: "go-to-file") ?? "⇧⌘O"
+            ) {
+                model.openSearchEverywhere(scope: .files)
+            }
+            emptyShortcutRow(
+                title: "Recent Files",
+                shortcut: model.keyboardShortcutFeature.displayText(for: "recent-files") ?? "⌘E"
+            ) {
+                model.toggleRecentFiles()
+            }
+            emptyShortcutRow(
+                title: "Switch View or Keymap",
+                shortcut: model.keyboardShortcutFeature.displayText(for: "quick-switch-scheme") ?? "⌃`"
+            ) {
+                model.toggleQuickSwitchScheme()
+            }
+            emptyShortcutRow(
+                title: "Search Everywhere",
+                shortcut: model.keyboardShortcutFeature.displayText(for: "search-everywhere") ?? "⇧ ⇧"
+            ) {
+                model.openSearchEverywhere(scope: .all)
+            }
+            HStack(spacing: 12) {
+                Text("Drop files here to open")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(
+                        isEmptyEditorDropTargeted ? MacIDEATheme.accent : MacIDEATheme.secondaryText
+                    )
+            }
+            .padding(.top, 2)
         }
+        .padding(32)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(
+                    isEmptyEditorDropTargeted ? MacIDEATheme.accent : Color.clear,
+                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                )
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL], isTargeted: $isEmptyEditorDropTargeted) { providers in
+            handleDroppedFileProviders(providers)
+        }
+    }
+
+    private func emptyShortcutRow(
+        title: LocalizedStringKey,
+        shortcut: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Text(title)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                Text(shortcut)
+                    .font(.system(size: 13.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(MacIDEATheme.tertiaryText)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+    }
+
+    private func handleDroppedFileProviders(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        for provider in matching {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedURL: URL?
+                if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let url = item as? URL {
+                    resolvedURL = url
+                } else if let path = item as? String {
+                    resolvedURL = URL(fileURLWithPath: path)
+                } else {
+                    resolvedURL = nil
+                }
+                guard let resolvedURL else { return }
+                Task { @MainActor in
+                    model.openDroppedFiles([resolvedURL])
+                }
+            }
+        }
+        return true
     }
 
 }

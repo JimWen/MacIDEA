@@ -2,17 +2,6 @@ import AppKit
 import MacIDEASearchModule
 import SwiftUI
 
-enum SearchEverywhereScope: String, CaseIterable, Identifiable {
-    case all = "All"
-    case classes = "Classes"
-    case files = "Files"
-    case symbols = "Symbols"
-    case actions = "Actions"
-    case text = "Text"
-
-    var id: String { rawValue }
-}
-
 enum SearchEverywhereQueryMode: Equatable {
     case workspace(String)
     case commands(String)
@@ -188,7 +177,12 @@ struct SearchEverywhereView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .onAppear {
+            scope = model.quickPopups.searchEverywhereInitialScope
             query = model.searchEverywhereQuery
+            selectedIndex = 0
+        }
+        .onChange(of: model.quickPopups.searchEverywhereInitialScope) { nextScope in
+            scope = nextScope
             selectedIndex = 0
         }
         .background(MacSearchKeyboardHandler(isEnabled: { model.isSearchEverywhereVisible }, handle: handleKey))

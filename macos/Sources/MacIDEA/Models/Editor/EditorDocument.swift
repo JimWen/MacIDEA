@@ -27,6 +27,7 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
     /// Invalidates asynchronous reads even after a rename away and back.
     private(set) var locationRevision: UInt64 = 0
     private let isProductReadOnly: Bool
+    private var isFileSystemWritable: Bool
     @Published private(set) var isReadOnly: Bool
     let displayPath: String?
     /// Preview subscribers receive live edits without invalidating the editor hierarchy.
@@ -45,6 +46,12 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
     @Published private(set) var savedText: String
     private var pendingLanguageServerBaseText: String?
     private(set) var nativeHistoryGeneration: UInt64 = 0
+    /// Monotonic counter incremented whenever `storedText` mutates so `CodeEditorView`
+    /// can skip O(N) full-buffer comparisons on cursor movement or chrome redraws.
+    private(set) var bufferRevision: UInt64 = 0
+    /// Performance tier (standard, fast-native large file, or Rust virtualized).
+    @Published private(set) var documentTier: EditorDocumentTier = .standard
+    private var ownedVirtualHandle: UInt64?
     private(set) var lifecycleState: DocumentLifecycleState
     private(set) var lastKnownModificationDate: Date?
     private var activeMutationLease: MutationLease?
@@ -75,11 +82,16 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         modificationDate: Date?,
         isReadOnly: Bool = false,
         isFileWritable: Bool = true,
-        displayPath: String? = nil
+        displayPath: String? = nil,
+        tier: EditorDocumentTier? = nil
     ) {
         self.url = url
         self.isProductReadOnly = isReadOnly
-        self.isReadOnly = isReadOnly || !isFileWritable
+        self.isFileSystemWritable = isFileWritable
+        let resolvedTier = tier ?? EditorDocumentTier.classify(text: text)
+        self.documentTier = resolvedTier
+        self.ownedVirtualHandle = resolvedTier.virtualHandle
+        self.isReadOnly = isReadOnly || !isFileWritable || resolvedTier.isVirtualized
         self.displayPath = displayPath
         self.storedText = text
         self.savedText = text
@@ -87,8 +99,15 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         self.lastKnownModificationDate = modificationDate
     }
 
+    deinit {
+        if let handle = ownedVirtualHandle, handle != 0 {
+            VirtualizedDocumentBridge.close(handle: handle)
+        }
+    }
+
     func updateFileSystemWritable(_ isWritable: Bool) {
-        let next = isProductReadOnly || !isWritable
+        isFileSystemWritable = isWritable
+        let next = isProductReadOnly || !isWritable || documentTier.isVirtualized
         guard isReadOnly != next else { return }
         isReadOnly = next
     }
@@ -270,8 +289,36 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
             objectWillChange.send()
         }
         storedText = newText
+        bufferRevision &+= 1
         lifecycleState = nextLifecycle
+        reclassifyNativeTierIfNeeded(for: newText, forceScan: publish)
         textDidChange.send()
+    }
+
+    private func reclassifyNativeTierIfNeeded(for text: String, forceScan: Bool) {
+        guard !documentTier.isVirtualized else { return }
+        let byteCount = text.utf8.count
+        if !forceScan {
+            // Avoid O(N) full-buffer scanning on every live keystroke inside an
+            // already large buffer (> 2 MiB): keep fast-native byteCount updated in O(1).
+            if byteCount > EditorDocumentTier.fastNativeByteThreshold {
+                if case let .fastNative(_, lines, maxLen) = documentTier {
+                    documentTier = .fastNative(
+                        byteCount: byteCount,
+                        lineCount: lines,
+                        maxLineLength: maxLen
+                    )
+                    return
+                }
+            } else if documentTier == .standard && byteCount < 4_096 {
+                // Under 4 KiB cannot exceed 2 MiB, 50,000 lines, or 4,096 chars/line.
+                return
+            }
+        }
+        let nextTier = EditorDocumentTier.classify(text: text)
+        if nextTier != documentTier {
+            documentTier = nextTier
+        }
     }
 
     func save() throws {
@@ -284,20 +331,79 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
 
     func reloadFromDisk() throws {
         guard !hasMutationLease else { throw DocumentError.mutationInProgress }
+        if documentTier.isVirtualized {
+            let info = try VirtualizedDocumentBridge.open(path: url.path).get()
+            if info.byteLength > UInt64(EditorDocumentTier.virtualizedThresholdBytes) {
+                replaceVirtualizedHandle(openInfo: info)
+                return
+            }
+            VirtualizedDocumentBridge.close(handle: info.handle)
+        }
         let contents = try String(contentsOf: url, encoding: .utf8)
         replaceWithDiskContent(contents)
     }
 
+    /// Replaces the backing Rust virtualized handle after an external disk change
+    /// (including atomic-save inode swaps) so `VirtualizedCodeView` never shows stale mmap bytes.
+    func replaceVirtualizedHandle(openInfo: VirtualizedDocumentBridge.OpenInfo) {
+        guard !hasMutationLease else {
+            VirtualizedDocumentBridge.close(handle: openInfo.handle)
+            return
+        }
+        let previousHandle = ownedVirtualHandle
+        pendingLanguageServerBaseText = nil
+        nativeHistoryGeneration &+= 1
+        storedText = ""
+        savedText = ""
+        ownedVirtualHandle = openInfo.handle
+        documentTier = .virtualized(
+            handle: openInfo.handle,
+            byteCount: Int64(openInfo.byteLength),
+            lineCount: Int(openInfo.lineCount)
+        )
+        isReadOnly = true
+        bufferRevision &+= 1
+        hasAcknowledgedDiskContent = false
+        hasObservedDiskConflict = false
+        lifecycleState = .clean(revision: lifecycleState.revision + 1)
+        lastKnownModificationDate = Self.modificationDate(for: url)
+        if let previousHandle, previousHandle != 0, previousHandle != openInfo.handle {
+            VirtualizedDocumentBridge.close(handle: previousHandle)
+        }
+        textDidChange.send()
+    }
+
     func replaceWithDiskContent(_ contents: String) {
         guard !hasMutationLease else { return }
+        if let previousHandle = ownedVirtualHandle, previousHandle != 0 {
+            if contents.isEmpty || contents.utf8.count > EditorDocumentTier.virtualizedThresholdBytes,
+               case let .success(info) = VirtualizedDocumentBridge.open(path: url.path),
+               !info.isBinary {
+                replaceVirtualizedHandle(openInfo: info)
+                return
+            }
+            // File shrank into native text range (or caller provided full native text):
+            // release the stale mmap handle and reclassify into native tier.
+            VirtualizedDocumentBridge.close(handle: previousHandle)
+            ownedVirtualHandle = nil
+        }
         pendingLanguageServerBaseText = nil
         nativeHistoryGeneration &+= 1
         storedText = contents
+        bufferRevision &+= 1
         savedText = contents
         hasAcknowledgedDiskContent = false
         hasObservedDiskConflict = false
         lifecycleState = .clean(revision: lifecycleState.revision + 1)
         lastKnownModificationDate = Self.modificationDate(for: url)
+        let nextTier = EditorDocumentTier.classify(text: contents)
+        if documentTier != nextTier {
+            documentTier = nextTier
+        }
+        let nextReadOnly = isProductReadOnly || !isFileSystemWritable || nextTier.isVirtualized
+        if isReadOnly != nextReadOnly {
+            isReadOnly = nextReadOnly
+        }
         textDidChange.send()
     }
 

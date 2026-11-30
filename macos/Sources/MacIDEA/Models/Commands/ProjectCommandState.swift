@@ -17,11 +17,13 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
     case hideAllToolWindows, resetLayout, splitRight, closeSplit
     case toggleSoftWrap, toggleBlame, zoomIn, zoomOut, resetZoom
     case mergeWindows, detachWindow, previousProject, nextProject
-    case back, forward, searchEverywhere, goToLine, definition, implementation, usages
+    case back, forward, searchEverywhere, goToType, goToFile, recentFiles, quickSwitchScheme, fileStructurePopup, goToLine, definition, implementation, usages
     case selectInProjectView, nextError, previousError, previousEditorTab, nextEditorTab
     case renameSymbol, formatDocument, sourceActions, refactorThis, completeSymbol, parameterInfo, quickDocumentation
     case commentLine, duplicateLine, deleteLine, moveLineUp, moveLineDown
     case foldExpand, foldCollapse, foldExpandAll, foldCollapseAll
+    case foldExpandRecursively, foldCollapseRecursively, foldSelection
+    case extendSelection, shrinkSelection, jumpToMatchingDelimiter
     case toggleLanguageIntelligenceMode
     case runConfiguration, debugConfiguration, stopRun, stopDebug
     case debugResume, debugStepOver, debugStepInto, debugStepOut, toggleBreakpoint, viewBreakpoints
@@ -59,6 +61,11 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .back: "navigate-back"
         case .forward: "navigate-forward"
         case .searchEverywhere: "search-everywhere"
+        case .goToType: "go-to-type"
+        case .goToFile: "go-to-file"
+        case .recentFiles: "recent-files"
+        case .quickSwitchScheme: "quick-switch-scheme"
+        case .fileStructurePopup: "file-structure-popup"
         case .goToLine: "go-to-line"
         case .definition: "go-to-definition"
         case .implementation: "go-to-implementation"
@@ -68,6 +75,16 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .previousError: "previous-error"
         case .previousEditorTab: "previous-editor-tab"
         case .nextEditorTab: "next-editor-tab"
+        case .foldCollapse: "fold-collapse"
+        case .foldExpand: "fold-expand"
+        case .foldCollapseAll: "fold-collapse-all"
+        case .foldExpandAll: "fold-expand-all"
+        case .foldCollapseRecursively: "fold-collapse-recursively"
+        case .foldExpandRecursively: "fold-expand-recursively"
+        case .foldSelection: "fold-selection"
+        case .extendSelection: "extend-selection"
+        case .shrinkSelection: "shrink-selection"
+        case .jumpToMatchingDelimiter: "jump-to-matching-delimiter"
         case .renameSymbol: "rename-symbol"
         case .formatDocument: "format-document"
         case .sourceActions: "source-actions"
@@ -134,6 +151,8 @@ struct ProjectCommandRequest: Equatable {
              .sourceActions, .refactorThis, .completeSymbol, .parameterInfo, .quickDocumentation,
              .commentLine, .duplicateLine, .deleteLine, .moveLineUp, .moveLineDown,
              .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll,
+             .foldExpandRecursively, .foldCollapseRecursively, .foldSelection,
+             .extendSelection, .shrinkSelection, .jumpToMatchingDelimiter,
              .toggleBlame, .gitFileDiff, .gitFileHistory, .gitFileRollback,
              .selectInProjectView, .nextError, .previousError,
              .fileHistory, .findNext, .findPrevious:

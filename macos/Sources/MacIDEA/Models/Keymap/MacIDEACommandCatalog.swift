@@ -10,7 +10,7 @@ struct MacIDEACommandDefinition: Identifiable, Equatable, Sendable {
 
 enum MacIDEACommandCatalog {
     static let commands: [MacIDEACommandDefinition] = validated([
-        command("open-project", "Open Project", "Open a local project folder", .project, "o", [.command]),
+        command("open-project", "Open Project", "Open a local project folder", .project, "o", [.option, .command]),
         command("save", "Save", "Save the active document", .project, "s", [.command]),
         command("close-project", "Close Project", "Return to the Welcome screen", .project, "w", [.shift, .command]),
         command("settings", "Settings", "Configure editor and project behavior", .project, ",", [.command]),
@@ -35,10 +35,14 @@ enum MacIDEACommandCatalog {
             subtitle: "Find files and actions",
             group: .navigation,
             defaultBindings: [
-                .doubleTap(.shift),
-                .keyPress(key: "o", modifiers: [.shift, .command])
+                .doubleTap(.shift)
             ]
         ),
+        command("go-to-type", "Go to Type", "Jump to a class, struct, interface, or type", .navigation, "o", [.command]),
+        command("go-to-file", "Go to File", "Jump directly to a file in the project", .navigation, "o", [.shift, .command]),
+        command("recent-files", "Recent Files", "Show recently opened files and panels", .navigation, "e", [.command]),
+        command("quick-switch-scheme", "Switch View or Keymap", "Quickly switch theme, appearance, view mode, language, or keymap", .navigation, "`", [.control]),
+        command("file-structure-popup", "File Structure", "Show an interactive outline popup for the active file", .navigation, "f12", [.command]),
         command("navigate-back", "Back", "Navigate to the previous editor location", .navigation, "[", [.command]),
         command("navigate-forward", "Forward", "Navigate to the next editor location", .navigation, "]", [.command]),
         command("find-in-file", "Find in File", "Search within the active editor", .navigation, "f", [.command]),
@@ -63,6 +67,16 @@ enum MacIDEACommandCatalog {
         command("previous-error", "Previous Highlighted Error", "Jump to the previous diagnostic in the active file", .navigation, "f2", [.shift]),
         command("previous-editor-tab", "Previous Tab", "Switch to the previous open editor tab", .navigation, "[", [.shift, .command]),
         command("next-editor-tab", "Next Tab", "Switch to the next open editor tab", .navigation, "]", [.shift, .command]),
+        command("fold-collapse", "Collapse", "Collapse the code fold at the caret", .navigation, "-", [.command]),
+        command("fold-expand", "Expand", "Expand the code fold at the caret", .navigation, "=", [.command]),
+        command("fold-collapse-all", "Collapse All", "Collapse all code folds in the active editor", .navigation, "-", [.shift, .command]),
+        command("fold-expand-all", "Expand All", "Expand all code folds in the active editor", .navigation, "=", [.shift, .command]),
+        command("fold-collapse-recursively", "Collapse Recursively", "Collapse the current region and nested folds", .navigation, "-", [.option, .command]),
+        command("fold-expand-recursively", "Expand Recursively", "Expand the current region and nested folds", .navigation, "=", [.option, .command]),
+        command("fold-selection", "Fold Selection / Remove Region", "Toggle a custom fold over the selected lines", .navigation, ".", [.command]),
+        command("extend-selection", "Extend Selection", "Expand selection to the enclosing syntax node", .navigation, "up", [.option]),
+        command("shrink-selection", "Shrink Selection", "Shrink selection back to the previous range", .navigation, "down", [.option]),
+        command("jump-to-matching-delimiter", "Move Caret to Matching Brace", "Jump between matching brackets or XML tags", .navigation, "m", [.control, .shift]),
 
         command("toggle-project", "Project", "Show or hide the Project tool window", .window, "1", [.command]),
         command("toggle-structure", "Structure", "Show or hide the file Structure outline", .window, "7", [.command]),

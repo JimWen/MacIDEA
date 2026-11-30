@@ -197,9 +197,13 @@ extension AppModel {
     func triggerFormatDocument() {
         guard let document = activeDocument, !document.isReadOnly else { return }
         guard supportsLanguageServerFeature(.formatting) else {
+            if isStructuredDataDocument(document.url) {
+                applyStructuredDataTransform(action: .format)
+                return
+            }
             if isLightweightIntelligenceMode {
                 requestPrecisionLSPEscalation(
-                    forAction: settings.language == .simplifiedChinese ? "格式化文档" : "Format Document",
+                    forAction: L10n.string("Format Document"),
                     fileURL: document.url
                 )
             }
@@ -503,18 +507,23 @@ extension AppModel {
     }
 
     func requestLanguageFormatting() {
-        guard let document = activeDocument,
-              languageToolingSessionsIfActive?.features(for: document.url).contains(.formatting) == true else { return }
-        do {
-            let context = try captureLanguageEditContext(requireSession: true)
-            try originalLanguageSession(context).format(fileURL: context.requestURL) { [weak self] result in
-                switch result {
-                case .success(let edits): self?.beginLanguageWorkspaceEdit(.init(operations: [
-                    .edit(.init(uri: context.requestURL.absoluteString, edits: edits))]), context: context)
-                case .failure(let error): self?.showNotification(error.localizedDescription)
+        guard let document = activeDocument else { return }
+        if languageToolingSessionsIfActive?.features(for: document.url).contains(.formatting) == true {
+            do {
+                let context = try captureLanguageEditContext(requireSession: true)
+                try originalLanguageSession(context).format(fileURL: context.requestURL) { [weak self] result in
+                    switch result {
+                    case .success(let edits): self?.beginLanguageWorkspaceEdit(.init(operations: [
+                        .edit(.init(uri: context.requestURL.absoluteString, edits: edits))]), context: context)
+                    case .failure(let error): self?.showNotification(error.localizedDescription)
+                    }
                 }
-            }
-        } catch { showNotification(error.localizedDescription) }
+            } catch { showNotification(error.localizedDescription) }
+            return
+        }
+        if isStructuredDataDocument(document.url) {
+            applyStructuredDataTransform(action: .format)
+        }
     }
 
     func requestLanguageCodeActions(line: Int, utf16Column: Int,

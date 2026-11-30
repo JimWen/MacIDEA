@@ -90,8 +90,10 @@ extension AppModel {
             case .reloadFromDisk: enabled = document != nil
             case .save, .replaceInFile, .commentLine, .duplicateLine, .deleteLine, .moveLineUp, .moveLineDown:
                 enabled = writable
-            case .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll:
-                enabled = document != nil
+            case .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll,
+                 .foldExpandRecursively, .foldCollapseRecursively, .foldSelection,
+                 .extendSelection, .shrinkSelection, .jumpToMatchingDelimiter:
+                enabled = document != nil && document?.documentTier.isVirtualized != true
             case .saveAll: enabled = openDocuments.contains { $0.isDirty && !$0.isReadOnly }
             case .closeEditor:
                 enabled = document != nil || activeMediaDocument != nil
@@ -100,7 +102,10 @@ extension AppModel {
                 // A sleeping module has no live repository projection. Its
                 // tool-window command must remain able to wake the module.
                 enabled = git
-            case .find, .searchEverywhere, .findInFiles, .replaceInFiles: enabled = search
+            case .find, .searchEverywhere, .goToType, .goToFile, .findInFiles, .replaceInFiles: enabled = search
+            case .recentFiles: enabled = workspace
+            case .quickSwitchScheme: enabled = true
+            case .fileStructurePopup: enabled = document != nil
             case .terminal: enabled = workspace && available(.terminal)
             case .run, .tests, .editConfigurations, .rescan, .runConfiguration, .stopRun: enabled = execution
             case .debug, .debugConfiguration, .stopDebug, .viewBreakpoints: enabled = execution && available(.debug)
@@ -120,7 +125,8 @@ extension AppModel {
             case .renameSymbol:
                 enabled = language && writable && (supportsLanguageServerFeature(.rename) || canEscalatePrecisionLSP)
             case .formatDocument:
-                enabled = language && writable && (supportsLanguageServerFeature(.formatting) || canEscalatePrecisionLSP)
+                let structuredWritable = writable && (document.map { isStructuredDataDocument($0.url) } ?? false)
+                enabled = structuredWritable || (language && writable && (supportsLanguageServerFeature(.formatting) || canEscalatePrecisionLSP))
             case .sourceActions:
                 enabled = language && writable && (supportsLanguageServerFeature(.codeActions) || canEscalatePrecisionLSP)
             case .refactorThis:
@@ -217,6 +223,11 @@ extension AppModel {
         case .back: navigateBack()
         case .forward: navigateForward()
         case .searchEverywhere: toggleSearchEverywhere()
+        case .goToType: openSearchEverywhere(scope: .classes)
+        case .goToFile: openSearchEverywhere(scope: .files)
+        case .recentFiles: toggleRecentFiles()
+        case .quickSwitchScheme: toggleQuickSwitchScheme()
+        case .fileStructurePopup: toggleFileStructurePopup()
         case .goToLine: showGoToLine()
         case .definition: goToDefinition()
         case .implementation: goToImplementation()
@@ -237,6 +248,12 @@ extension AppModel {
         case .foldCollapse: requestEditorFold(.collapseCurrent)
         case .foldExpandAll: requestEditorFold(.expandAll)
         case .foldCollapseAll: requestEditorFold(.collapseAll)
+        case .foldExpandRecursively: requestEditorFold(.expandRecursively)
+        case .foldCollapseRecursively: requestEditorFold(.collapseRecursively)
+        case .foldSelection: requestEditorFold(.foldSelection)
+        case .extendSelection: requestEditorFold(.extendSelection)
+        case .shrinkSelection: requestEditorFold(.shrinkSelection)
+        case .jumpToMatchingDelimiter: requestEditorFold(.jumpToMatchingDelimiter)
         case .findInFile: showFindBar()
         case .replaceInFile: showReplaceBar()
         case .findInFiles: openProjectSearch()

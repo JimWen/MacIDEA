@@ -213,12 +213,29 @@ struct EditorLineEditCommandRequest: Equatable, Sendable {
     let kind: EditorLineEditCommandKind
 }
 
+enum SearchEverywhereScope: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case classes = "Classes"
+    case files = "Files"
+    case symbols = "Symbols"
+    case actions = "Actions"
+    case text = "Text"
+
+    var id: String { rawValue }
+}
+
 enum EditorFoldCommandKind: Equatable, Sendable {
     case toggleCurrent
     case expandCurrent
     case collapseCurrent
     case expandAll
     case collapseAll
+    case expandRecursively
+    case collapseRecursively
+    case foldSelection
+    case extendSelection
+    case shrinkSelection
+    case jumpToMatchingDelimiter
 }
 
 struct EditorFoldCommandRequest: Equatable, Sendable {

@@ -102,6 +102,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     @Published var selectedProjectReplacementPaths: Set<String> = []
     let editorChrome = EditorChromeModel()
     let editorDiagnosticsStore = EditorDiagnosticsStore()
+    let quickPopups = QuickPopupsState()
     /// 编辑器当前选中的单行文本，供 Find/Replace in Files 预填查询词。
     var editorSelectedText: String {
         get { editorChrome.selectedText }
@@ -815,6 +816,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         } else {
             shortcutDetector?.stop()
             isSearchEverywhereVisible = false
+            quickPopups.dismissAll()
         }
     }
 
@@ -1216,6 +1218,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         projectSearchError = nil
         isSearchEverywhereVisible = false
         searchEverywhereQuery = ""
+        quickPopups.reset()
         isProjectReplaceVisible = false
         projectReplaceQuery = ""
         projectReplaceText = ""
