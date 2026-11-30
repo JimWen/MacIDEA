@@ -19,7 +19,7 @@ enum YAMLSyntaxHighlightingAdapter {
     private static let anchorOrAliasExpression = expression(#"(?:&|\*)[A-Za-z0-9_-]+"#)
     private static let tagExpression = expression(#"![A-Za-z][A-Za-z0-9!:_-]*"#)
     private static let mappingKeyExpression = expression(
-        #"(?:^|[,{])[ \t]*(?:-[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*|\"(?:\\.|[^\"\\])*\"|'(?:''|[^'])*')(?=[ \t]*:)"#,
+        #"(?:^|[,{])[ \t]*(?:-[ \t]+)?([^\s:\"'#,\[\]{}][^:\"'#,\[\]{}]*?|\"(?:\\.|[^\"\\])*\"|'(?:''|[^'])*')(?=[ \t]*:(?:[ \t]|$))"#,
         options: [.anchorsMatchLines]
     )
     private static let explicitKeyExpression = expression(
@@ -322,8 +322,29 @@ enum YAMLSyntaxHighlightingAdapter {
     }
 
     private static func isBlockScalarHeader(in source: NSString, range: NSRange) -> Bool {
-        guard let separator = firstUnquotedColon(in: source, range: range) else { return false }
-        var cursor = separator + 1
+        if let separator = firstUnquotedColon(in: source, range: range) {
+            var cursor = separator + 1
+            while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
+                cursor += 1
+            }
+            if cursor < NSMaxRange(range) {
+                let marker = source.character(at: cursor)
+                if marker == 124 || marker == 62 {
+                    return true
+                }
+            }
+        }
+        // Also detect sequence-item block scalars such as `- |`, `- |-`, `- >+`.
+        var cursor = range.location
+        while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
+            cursor += 1
+        }
+        guard cursor + 1 < NSMaxRange(range),
+              source.character(at: cursor) == 45, // '-'
+              isWhitespace(source.character(at: cursor + 1)) else {
+            return false
+        }
+        cursor += 2
         while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
             cursor += 1
         }

@@ -47,7 +47,7 @@ struct EditorViewportRefreshTests {
             view.updateFolds(regions: [], collapsedIDs: [], onToggle: { _ in })
         }
 
-        #expect(layout.containerLayoutRequests == 0)
+        #expect(layout.totalLayoutRequests == 0)
         #expect(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: 0,
                                          effectiveRange: nil) as? NSColor == .magenta)
     }
@@ -62,11 +62,12 @@ struct EditorViewportRefreshTests {
         view.updateFolds(regions: [fold], collapsedIDs: [fold.id], onToggle: { _ in })
         #expect(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: 6,
                                          effectiveRange: nil) as? NSColor == .clear)
-        layout.containerLayoutRequests = 0
+        layout.resetCounters()
 
         view.updateFolds(regions: [], collapsedIDs: [], onToggle: { _ in })
 
-        #expect(layout.containerLayoutRequests > 0)
+        #expect(layout.boundedLayoutRequests > 0)
+        #expect(layout.containerLayoutRequests == 0)
         #expect(layout.temporaryAttribute(.foregroundColor, atCharacterIndex: 6,
                                          effectiveRange: nil) == nil)
     }
@@ -132,10 +133,30 @@ private final class GenericViewportAttributeRecorder: NSObject, NSTextStorageDel
 
 private final class GenericViewportLayoutRecorder: NSLayoutManager {
     var containerLayoutRequests = 0
+    var boundedLayoutRequests = 0
+
+    var totalLayoutRequests: Int {
+        containerLayoutRequests + boundedLayoutRequests
+    }
+
+    func resetCounters() {
+        containerLayoutRequests = 0
+        boundedLayoutRequests = 0
+    }
 
     override func ensureLayout(for container: NSTextContainer) {
         containerLayoutRequests += 1
         super.ensureLayout(for: container)
+    }
+
+    override func ensureLayout(forBoundingRect bounds: NSRect, in container: NSTextContainer) {
+        boundedLayoutRequests += 1
+        super.ensureLayout(forBoundingRect: bounds, in: container)
+    }
+
+    override func ensureLayout(forCharacterRange charRange: NSRange) {
+        boundedLayoutRequests += 1
+        super.ensureLayout(forCharacterRange: charRange)
     }
 }
 

@@ -388,25 +388,70 @@ private final class AIAgentCodeHighlightCache {
         return store
     }()
 
-    func highlighted(code: String, language: String, isDark: Bool) -> AttributedString {
+    func highlighted(
+        code: String,
+        language: String,
+        isDark: Bool,
+        allowCacheWrite: Bool = true
+    ) -> AttributedString {
         let normalizedExtension = Self.fileExtension(forLanguageTag: language)
         let cacheKey = "\(isDark ? "d" : "l")|\(normalizedExtension)|\(code.hashValue)|\(code.utf8.count)" as NSString
         if let cached = cache.object(forKey: cacheKey) {
             return cached.value
         }
 
-        let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        let storage = NSTextStorage(string: code)
-        SyntaxHighlighter.apply(
-            to: storage,
-            font: font,
-            fileName: normalizedExtension == "gomod" ? "go.mod" : nil,
-            fileExtension: normalizedExtension,
-            isDark: isDark
-        )
-        let result = AttributedString(storage)
-        cache.setObject(Entry(result), forKey: cacheKey)
+        let font = MacIDEATheme.editorFont(size: 11.5)
+        let result: AttributedString
+        if normalizedExtension == "diff" {
+            result = Self.highlightedDiff(code: code, font: font, isDark: isDark)
+        } else {
+            let storage = NSTextStorage(string: code)
+            SyntaxHighlighter.apply(
+                to: storage,
+                font: font,
+                fileName: normalizedExtension == "gomod" ? "go.mod" : nil,
+                fileExtension: normalizedExtension,
+                isDark: isDark
+            )
+            result = AttributedString(storage)
+        }
+        if allowCacheWrite {
+            cache.setObject(Entry(result), forKey: cacheKey)
+        }
         return result
+    }
+
+    private static func highlightedDiff(code: String, font: NSFont, isDark: Bool) -> AttributedString {
+        let storage = NSTextStorage(string: code)
+        let ns = code as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        let baseColor = isDark
+            ? NSColor(calibratedWhite: 0.86, alpha: 1)
+            : NSColor(calibratedWhite: 0.16, alpha: 1)
+        storage.addAttributes([.font: font, .foregroundColor: baseColor], range: fullRange)
+        let addedColor = isDark
+            ? NSColor(calibratedRed: 0.42, green: 0.78, blue: 0.49, alpha: 1)
+            : NSColor(calibratedRed: 0.10, green: 0.50, blue: 0.22, alpha: 1)
+        let removedColor = isDark
+            ? NSColor(calibratedRed: 0.96, green: 0.44, blue: 0.46, alpha: 1)
+            : NSColor(calibratedRed: 0.78, green: 0.14, blue: 0.18, alpha: 1)
+        let hunkColor = isDark
+            ? NSColor(calibratedRed: 0.43, green: 0.66, blue: 0.99, alpha: 1)
+            : NSColor(calibratedRed: 0.04, green: 0.41, blue: 0.85, alpha: 1)
+        var offset = 0
+        while offset < ns.length {
+            let lineRange = ns.lineRange(for: NSRange(location: offset, length: 0))
+            let line = ns.substring(with: lineRange)
+            if line.hasPrefix("@@") {
+                storage.addAttribute(.foregroundColor, value: hunkColor, range: lineRange)
+            } else if line.hasPrefix("+") && !line.hasPrefix("+++") {
+                storage.addAttribute(.foregroundColor, value: addedColor, range: lineRange)
+            } else if line.hasPrefix("-") && !line.hasPrefix("---") {
+                storage.addAttribute(.foregroundColor, value: removedColor, range: lineRange)
+            }
+            offset = NSMaxRange(lineRange)
+        }
+        return AttributedString(storage)
     }
 
     static func fileExtension(forLanguageTag raw: String) -> String {
@@ -433,7 +478,7 @@ private final class AIAgentCodeHighlightCache {
         case "ini": "ini"
         case "env", "dotenv": "env"
         case "properties": "properties"
-        case "diff", "patch": "txt"
+        case "diff", "patch": "diff"
         default: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
     }
@@ -533,6 +578,53 @@ struct AIAgentMarkdownBlockView: View, Equatable {
             }
 
         case .blockquote(let lines):
+            blockquoteView(lines: lines)
+
+        case .codeBlock(let language, let code, let isClosed):
+            AIAgentMarkdownCodeBlockView(language: language, code: code, isClosed: isClosed)
+
+        case .table(let headers, let alignments, let rows):
+            tableView(headers: headers, alignments: alignments, rows: rows)
+
+        case .thematicBreak:
+            Rectangle()
+                .fill(MacIDEATheme.divider)
+                .frame(height: 1)
+                .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func blockquoteView(lines: [String]) -> some View {
+        if let callout = Self.parseCallout(lines: lines) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Image(systemName: callout.icon)
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(callout.title)
+                        .font(.system(size: 11, weight: .bold))
+                        .textCase(.uppercase)
+                }
+                .foregroundStyle(callout.color)
+
+                if !callout.body.isEmpty {
+                    inlineText(callout.body)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MacIDEATheme.primaryText)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(callout.color.opacity(0.09))
+            .overlay(alignment: .leading) {
+                Rectangle().fill(callout.color).frame(width: 3)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        } else {
             HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(MacIDEATheme.accent.opacity(0.65))
@@ -549,19 +641,23 @@ struct AIAgentMarkdownBlockView: View, Equatable {
             .padding(.vertical, 6)
             .background(MacIDEATheme.raised.opacity(0.45))
             .clipShape(RoundedRectangle(cornerRadius: 6))
-
-        case .codeBlock(let language, let code, _):
-            AIAgentMarkdownCodeBlockView(language: language, code: code)
-
-        case .table(let headers, let alignments, let rows):
-            tableView(headers: headers, alignments: alignments, rows: rows)
-
-        case .thematicBreak:
-            Rectangle()
-                .fill(MacIDEATheme.divider)
-                .frame(height: 1)
-                .padding(.vertical, 2)
         }
+    }
+
+    private static func parseCallout(lines: [String]) -> (title: String, icon: String, color: Color, body: String)? {
+        guard let first = lines.first?.trimmingCharacters(in: .whitespaces) else { return nil }
+        let tag = first.uppercased()
+        let spec: (String, String, Color)?
+        switch tag {
+        case "[!NOTE]": spec = ("Note", "info.circle.fill", MacIDEATheme.accent)
+        case "[!TIP]": spec = ("Tip", "lightbulb.fill", MacIDEATheme.success)
+        case "[!IMPORTANT]": spec = ("Important", "exclamationmark.bubble.fill", .purple)
+        case "[!WARNING]": spec = ("Warning", "exclamationmark.triangle.fill", .orange)
+        case "[!CAUTION]": spec = ("Caution", "xmark.octagon.fill", .red)
+        default: spec = nil
+        }
+        guard let spec else { return nil }
+        return (spec.0, spec.1, spec.2, lines.dropFirst().joined(separator: "\n"))
     }
 
     private func headingFont(for level: Int) -> Font {
@@ -581,8 +677,8 @@ struct AIAgentMarkdownBlockView: View, Equatable {
             for run in attributed.runs {
                 if let intent = run.inlinePresentationIntent, intent.contains(.code) {
                     attributed[run.range].font = .system(size: 11.5, design: .monospaced)
-                    attributed[run.range].foregroundColor = MacIDEATheme.accent
-                    attributed[run.range].backgroundColor = MacIDEATheme.raised.opacity(0.75)
+                    attributed[run.range].foregroundColor = MacIDEATheme.primaryText
+                    attributed[run.range].backgroundColor = MacIDEATheme.raised.opacity(0.92)
                 }
                 if run.link != nil {
                     attributed[run.range].foregroundColor = MacIDEATheme.accent
@@ -656,17 +752,43 @@ private struct AIAgentMarkdownCodeBlockView: View {
     @Environment(\.colorScheme) private var colorScheme
     let language: String
     let code: String
+    let isClosed: Bool
     @State private var didCopy = false
+    @State private var isCollapsed = false
     @State private var resetCopyTask: Task<Void, Never>?
 
+    private var lineCount: Int {
+        code.isEmpty ? 0 : code.reduce(into: 1) { if $1 == "\n" { $0 += 1 } }
+    }
+
     var body: some View {
+        let isCollapsible = isClosed && lineCount > 24
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text(language.isEmpty ? "code" : language)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(MacIDEATheme.secondaryText)
                     .lineLimit(1)
+                if isCollapsible {
+                    Text("· \(lineCount) lines")
+                        .font(.system(size: 10))
+                        .foregroundStyle(MacIDEATheme.tertiaryText)
+                }
                 Spacer(minLength: 4)
+                if isCollapsible {
+                    Button {
+                        isCollapsed.toggle()
+                    } label: {
+                        Label(
+                            isCollapsed ? "Expand" : "Collapse",
+                            systemImage: isCollapsed ? "chevron.down" : "chevron.up"
+                        )
+                        .font(.system(size: 10, weight: .medium))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .macideaPointer()
+                }
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(code, forType: .string)
@@ -689,17 +811,20 @@ private struct AIAgentMarkdownCodeBlockView: View {
             .padding(.vertical, 4)
             .background(MacIDEATheme.raised.opacity(0.75))
 
-            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+            if !isCollapsed {
+                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
 
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(AIAgentCodeHighlightCache.shared.highlighted(
-                    code: code,
-                    language: language,
-                    isDark: colorScheme == .dark
-                ))
-                .textSelection(.enabled)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Text(AIAgentCodeHighlightCache.shared.highlighted(
+                        code: code,
+                        language: language,
+                        isDark: colorScheme == .dark,
+                        allowCacheWrite: isClosed
+                    ))
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .background(MacIDEATheme.inputBackground)

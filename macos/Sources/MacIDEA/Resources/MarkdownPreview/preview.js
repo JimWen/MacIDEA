@@ -9,10 +9,12 @@
   const fullImage = document.getElementById('image-full');
   const imageClose = document.getElementById('image-close');
   let renderVersion = 0;
-  let markmaps = [];
+  const markmapInstances = new Map();
   let scrollCommandVersion = 0;
   let suppressScrollReportsUntil = 0;
   let scrollReportFrame = 0;
+  const mermaidSvgCache = new Map();
+  let lastRawBlockHtmls = [];
 
   function setTheme(theme) {
     document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
@@ -30,17 +32,18 @@
     return `macidea-resource://${scope}?path=${encodeURIComponent(path)}`;
   }
 
-  function rewriteLocalAssets() {
-    content.querySelectorAll('img[src], video[src], audio[src], source[src]').forEach(element => {
+  function rewriteLocalAssets(root) {
+    root.querySelectorAll('img[src], video[src], audio[src], source[src]').forEach(element => {
       const scoped = scopedAssetURL(element.getAttribute('src'));
       if (scoped) element.setAttribute('src', scoped);
       else element.removeAttribute('src');
     });
   }
 
-  function renderMath() {
+  function renderMath(root) {
     if (!window.katex) return;
-    content.querySelectorAll('[data-math-style]').forEach(element => {
+    root.querySelectorAll('[data-math-style]').forEach(element => {
+      if (element.dataset.katexRendered === '1') return;
       const source = element.textContent || '';
       const displayMode = element.dataset.mathStyle === 'display';
       try {
@@ -51,6 +54,7 @@
           trust: false,
           output: 'htmlAndMathml'
         });
+        element.dataset.katexRendered = '1';
         if (displayMode && element.closest('pre')) element.closest('pre').classList.add('math-block');
       } catch (_) {
         element.textContent = source;
@@ -58,45 +62,104 @@
     });
   }
 
-  function highlightCode() {
-    if (!window.hljs) return;
-    content.querySelectorAll('pre code').forEach(code => {
-      if (code.matches('.language-mermaid, .language-markmap, [data-math-style]')) return;
-      const languageClass = Array.from(code.classList).find(name => name.startsWith('language-'));
-      const language = languageClass?.slice('language-'.length);
-      if (language && !window.hljs.getLanguage(language)) {
-        code.classList.add('nohighlight');
+  async function copyText(text, button) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.append(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+      }
+      button.textContent = 'Copied';
+      button.classList.add('copied');
+      setTimeout(() => {
+        button.textContent = 'Copy';
+        button.classList.remove('copied');
+      }, 1500);
+    } catch (_) {
+      // Clipboard may be restricted in headless contexts.
+    }
+  }
+
+  function enhanceCodeBlocks(root) {
+    root.querySelectorAll('pre').forEach(pre => {
+      if (pre.classList.contains('math-block') || pre.parentElement?.classList.contains('code-block-shell')) {
         return;
       }
-      try {
-        window.hljs.highlightElement(code);
-      } catch (_) {
-        // Unknown language identifiers remain readable as plain code.
+      const code = pre.querySelector(':scope > code');
+      if (!code || code.matches('.language-mermaid, .language-markmap, [data-math-style]')) {
+        return;
       }
+      const languageClass = Array.from(code.classList).find(name => name.startsWith('language-'));
+      const language = languageClass ? languageClass.slice('language-'.length) : 'code';
+
+      const shell = document.createElement('div');
+      shell.className = 'code-block-shell';
+      if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
+
+      const header = document.createElement('div');
+      header.className = 'code-block-header';
+
+      const label = document.createElement('span');
+      label.className = 'code-block-lang';
+      label.textContent = language;
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'code-copy-button';
+      button.textContent = 'Copy';
+      button.addEventListener('click', () => copyText(code.textContent || '', button));
+
+      header.append(label, button);
+      pre.replaceWith(shell);
+      shell.append(header, pre);
     });
   }
 
-  async function renderMermaid(version) {
+  async function renderMermaid(root, version) {
     if (!window.mermaid) return;
     const dark = document.documentElement.dataset.theme === 'dark';
+    const themeKey = dark ? 'dark' : 'neutral';
     window.mermaid.initialize({
       startOnLoad: false,
       securityLevel: 'strict',
-      theme: dark ? 'dark' : 'neutral',
+      theme: themeKey,
       fontFamily: '-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif',
       flowchart: { htmlLabels: false, useMaxWidth: true },
       sequence: { useMaxWidth: true }
     });
 
-    const diagrams = Array.from(content.querySelectorAll('pre > code.language-mermaid'));
+    const diagrams = Array.from(root.querySelectorAll('pre > code.language-mermaid'));
     await Promise.all(diagrams.map(async (code, index) => {
       const source = code.textContent || '';
       const pre = code.parentElement;
+      const cacheKey = `${themeKey}|${source}`;
+      const cachedSvg = mermaidSvgCache.get(cacheKey);
+      if (cachedSvg) {
+        const shell = document.createElement('div');
+        shell.className = 'diagram-shell mermaid-shell';
+        if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
+        shell.innerHTML = cachedSvg;
+        pre.replaceWith(shell);
+        return;
+      }
       try {
         const result = await window.mermaid.render(`macidea-mermaid-${version}-${index}`, source);
         if (version !== renderVersion) return;
+        if (mermaidSvgCache.size >= 64) {
+          const oldestKey = mermaidSvgCache.keys().next().value;
+          mermaidSvgCache.delete(oldestKey);
+        }
+        mermaidSvgCache.set(cacheKey, result.svg);
         const shell = document.createElement('div');
         shell.className = 'diagram-shell mermaid-shell';
+        if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
         shell.innerHTML = result.svg;
         pre.replaceWith(shell);
         result.bindFunctions?.(shell);
@@ -114,18 +177,36 @@
     return source.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   }
 
-  function renderMarkmaps() {
-    markmaps.forEach(instance => instance.destroy?.());
-    markmaps = [];
+  function destroyMarkmapsIn(root) {
+    if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
+    if (markmapInstances.has(root)) {
+      markmapInstances.get(root)?.destroy?.();
+      markmapInstances.delete(root);
+    }
+    root.querySelectorAll('.markmap-shell').forEach(shell => {
+      if (markmapInstances.has(shell)) {
+        markmapInstances.get(shell)?.destroy?.();
+        markmapInstances.delete(shell);
+      }
+    });
+  }
+
+  function destroyAllMarkmaps() {
+    markmapInstances.forEach(instance => instance.destroy?.());
+    markmapInstances.clear();
+  }
+
+  function renderMarkmaps(root) {
     if (!window.markmap?.Transformer || !window.markmap?.Markmap) return;
 
-    content.querySelectorAll('pre > code.language-markmap').forEach(code => {
+    root.querySelectorAll('pre > code.language-markmap').forEach(code => {
       const pre = code.parentElement;
       try {
         const transformer = new window.markmap.Transformer([]);
         const transformed = transformer.transform(escapedMarkmapSource(code.textContent || ''));
         const shell = document.createElement('div');
         shell.className = 'diagram-shell markmap-shell';
+        if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('aria-label', 'Markmap diagram');
         shell.append(svg);
@@ -138,7 +219,7 @@
           spacingHorizontal: 72,
           spacingVertical: 8
         }, transformed.root);
-        markmaps.push(instance);
+        markmapInstances.set(shell, instance);
         shell.querySelectorAll('a').forEach(anchor => {
           const href = anchor.getAttribute('href') || '';
           if (!/^(https?:|mailto:|#)/i.test(href)) anchor.removeAttribute('href');
@@ -198,8 +279,10 @@
     fullImage.alt = '';
   }
 
-  function setupImages() {
-    content.querySelectorAll('img').forEach(image => {
+  function setupImages(root) {
+    root.querySelectorAll('img').forEach(image => {
+      if (image.dataset.viewerBound === '1') return;
+      image.dataset.viewerBound = '1';
       image.loading = 'lazy';
       image.addEventListener('click', () => {
         if (!image.currentSrc && !image.src) return;
@@ -239,20 +322,81 @@
     return true;
   }
 
+  /**
+   * Patches top-level block elements incrementally so editing one paragraph
+   * leaves unchanged Mermaid diagrams, Markmaps, and KaTeX blocks intact
+   * with zero visual flicker.
+   */
+  async function patchContentBlocks(html, themeChanged, version) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const incomingNodes = Array.from(template.content.childNodes);
+    const incomingSignatures = incomingNodes.map(node =>
+      node.nodeType === Node.ELEMENT_NODE ? node.outerHTML : `#text:${node.textContent}`
+    );
+
+    if (themeChanged || content.childNodes.length !== lastRawBlockHtmls.length) {
+      destroyAllMarkmaps();
+      content.replaceChildren(...incomingNodes);
+      lastRawBlockHtmls = incomingSignatures;
+      rewriteLocalAssets(content);
+      renderMath(content);
+      enhanceCodeBlocks(content);
+      renderMarkmaps(content);
+      setupImages(content);
+      await renderMermaid(content, version);
+      return;
+    }
+
+    const dirtyRoots = [];
+    const maxLen = Math.max(incomingNodes.length, lastRawBlockHtmls.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i >= incomingNodes.length) {
+        while (content.childNodes.length > incomingNodes.length) {
+          destroyMarkmapsIn(content.lastChild);
+          content.lastChild?.remove();
+        }
+        break;
+      }
+      if (incomingSignatures[i] === lastRawBlockHtmls[i]) {
+        continue;
+      }
+      const wrapper = document.createElement('div');
+      wrapper.append(incomingNodes[i]);
+      rewriteLocalAssets(wrapper);
+      renderMath(wrapper);
+      enhanceCodeBlocks(wrapper);
+      renderMarkmaps(wrapper);
+      setupImages(wrapper);
+      const patchedNode = wrapper.firstChild;
+      if (patchedNode) {
+        if (i < content.childNodes.length) {
+          destroyMarkmapsIn(content.childNodes[i]);
+          content.replaceChild(patchedNode, content.childNodes[i]);
+        } else {
+          content.append(patchedNode);
+        }
+        if (patchedNode.nodeType === Node.ELEMENT_NODE) {
+          dirtyRoots.push(patchedNode);
+        }
+      }
+    }
+    lastRawBlockHtmls = incomingSignatures;
+    for (const root of dirtyRoots) {
+      await renderMermaid(root, version);
+    }
+  }
+
   async function update(payload) {
     const version = ++renderVersion;
     const initialScrollCommandVersion = scrollCommandVersion;
     const scrollRatio = currentScrollRatio();
+    const prevTheme = document.documentElement.dataset.theme;
     setTheme(payload?.appearance);
-    content.innerHTML = payload?.html || '';
-    rewriteLocalAssets();
-    renderMath();
-    highlightCode();
-    renderMarkmaps();
-    buildTOC();
-    setupImages();
-    await renderMermaid(version);
+    const themeChanged = prevTheme !== document.documentElement.dataset.theme;
+    await patchContentBlocks(payload?.html || '', themeChanged, version);
     if (version !== renderVersion) return false;
+    buildTOC();
     if (initialScrollCommandVersion === scrollCommandVersion) {
       requestAnimationFrame(() => restoreScrollRatio(scrollRatio));
     }

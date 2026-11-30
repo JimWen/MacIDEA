@@ -1,36 +1,142 @@
 import AppKit
 
-/// Highlights JSON tokens without applying comment rules from the generic code adapter.
+/// Single-pass UTF-16 JSON/JSONC lexical highlighter.
+/// Distinguishes object property keys from string values (even when string
+/// literals contain `"key":`), supports JSONC `//` and `/* ... */` comments,
+/// and avoids regex backtracking on large or minified files.
 enum JSONSyntaxHighlightingAdapter {
-    private static let numberExpression = expression(
-        #"(?<![A-Za-z0-9_.-])-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?![A-Za-z0-9_.-])"#
-    )
-    private static let keywordExpression = expression(#"\b(?:true|false|null)\b"#)
-    private static let stringExpression = expression(#"\"(?:\\.|[^\"\\])*\""#)
-    private static let propertyExpression = try! NSRegularExpression(
-        pattern: #"\"(?:\\.|[^\"\\])*\"(?=\s*:)"#
-    )
-
     static func apply(to storage: NSTextStorage, palette: SyntaxHighlightingPalette, range: NSRange) {
-        apply(numberExpression, color: palette.number, storage: storage, range: range)
-        apply(keywordExpression, color: palette.keyword, storage: storage, range: range)
-        apply(stringExpression, color: palette.string, storage: storage, range: range)
-        apply(propertyExpression, color: palette.property, storage: storage, range: range)
-    }
+        let source = storage.string as NSString
+        guard range.length > 0, range.location >= 0, NSMaxRange(range) <= source.length else { return }
 
-    private static func apply(
-        _ expression: NSRegularExpression,
-        color: NSColor,
-        storage: NSTextStorage,
-        range: NSRange
-    ) {
-        expression.enumerateMatches(in: storage.string, range: range) { match, _, _ in
-            guard let match else { return }
-            storage.addAttribute(.foregroundColor, value: color, range: match.range)
+        let end = NSMaxRange(range)
+        var cursor = range.location
+
+        while cursor < end {
+            let ch = source.character(at: cursor)
+
+            // Skip whitespace
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+                cursor += 1
+                continue
+            }
+
+            // JSONC comments: `// ...` and `/* ... */`
+            if ch == 47, cursor + 1 < end {
+                let next = source.character(at: cursor + 1)
+                if next == 47 {
+                    let start = cursor
+                    cursor += 2
+                    while cursor < end && source.character(at: cursor) != 10 && source.character(at: cursor) != 13 {
+                        cursor += 1
+                    }
+                    storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: start, length: cursor - start))
+                    continue
+                }
+                if next == 42 {
+                    let start = cursor
+                    cursor += 2
+                    while cursor + 1 < end {
+                        if source.character(at: cursor) == 42 && source.character(at: cursor + 1) == 47 {
+                            cursor += 2
+                            break
+                        }
+                        cursor += 1
+                    }
+                    if cursor < end && !(cursor >= start + 4 && source.character(at: cursor - 2) == 42 && source.character(at: cursor - 1) == 47) {
+                        cursor = end
+                    }
+                    storage.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: start, length: cursor - start))
+                    continue
+                }
+            }
+
+            // String literal or property key
+            if ch == 34 {
+                let start = cursor
+                cursor += 1
+                while cursor < end {
+                    let unit = source.character(at: cursor)
+                    if unit == 92 { // '\'
+                        cursor += 2
+                        continue
+                    }
+                    if unit == 34 { // '"'
+                        cursor += 1
+                        break
+                    }
+                    if unit == 10 || unit == 13 {
+                        break
+                    }
+                    cursor += 1
+                }
+                let tokenEnd = min(cursor, end)
+                let tokenRange = NSRange(location: start, length: tokenEnd - start)
+                var lookahead = tokenEnd
+                while lookahead < end {
+                    let ws = source.character(at: lookahead)
+                    if ws == 32 || ws == 9 || ws == 10 || ws == 13 {
+                        lookahead += 1
+                    } else {
+                        break
+                    }
+                }
+                let isPropertyKey = lookahead < end && source.character(at: lookahead) == 58 // ':'
+                storage.addAttribute(
+                    .foregroundColor,
+                    value: isPropertyKey ? palette.property : palette.string,
+                    range: tokenRange
+                )
+                continue
+            }
+
+            // Number literal
+            if (ch >= 48 && ch <= 57) || (ch == 45 && cursor + 1 < end && isDigit(source.character(at: cursor + 1))) {
+                let start = cursor
+                cursor += 1
+                while cursor < end {
+                    let unit = source.character(at: cursor)
+                    if isDigit(unit) || unit == 46 || unit == 101 || unit == 69 || unit == 43 || unit == 45 {
+                        cursor += 1
+                    } else {
+                        break
+                    }
+                }
+                storage.addAttribute(.foregroundColor, value: palette.number, range: NSRange(location: start, length: cursor - start))
+                continue
+            }
+
+            // Keywords: true, false, null
+            if isAlpha(ch) {
+                let start = cursor
+                cursor += 1
+                while cursor < end && isIdentPart(source.character(at: cursor)) {
+                    cursor += 1
+                }
+                let wordRange = NSRange(location: start, length: cursor - start)
+                let word = source.substring(with: wordRange)
+                if word == "true" || word == "false" || word == "null" {
+                    storage.addAttribute(.foregroundColor, value: palette.keyword, range: wordRange)
+                }
+                continue
+            }
+
+            cursor += 1
         }
     }
 
-    private static func expression(_ pattern: String) -> NSRegularExpression {
-        try! NSRegularExpression(pattern: pattern)
+    @inline(__always)
+    private static func isDigit(_ unit: unichar) -> Bool {
+        unit >= 48 && unit <= 57
+    }
+
+    @inline(__always)
+    private static func isAlpha(_ unit: unichar) -> Bool {
+        (unit >= 65 && unit <= 90) || (unit >= 97 && unit <= 122) || unit == 95
+    }
+
+    @inline(__always)
+    private static func isIdentPart(_ unit: unichar) -> Bool {
+        isAlpha(unit) || isDigit(unit)
     }
 }

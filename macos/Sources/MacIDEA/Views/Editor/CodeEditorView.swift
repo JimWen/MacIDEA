@@ -130,7 +130,10 @@ enum EditorCaretGeometry {
         }
 
         if safeLocation >= sourceLength {
-            layoutManager.ensureLayout(for: textContainer)
+            let tailStart = max(0, sourceLength - 1)
+            layoutManager.ensureLayout(
+                forCharacterRange: NSRange(location: tailStart, length: sourceLength - tailStart)
+            )
             return documentEndRect(
                 sourceLength: sourceLength,
                 layoutManager: layoutManager,
@@ -791,10 +794,13 @@ struct CodeEditorView: NSViewRepresentable {
         // 软换行按 AppSettings 全局开关应用；超大文件超出行数阈值时退回
         // 不换行几何，避免拖分栏时整文件 rewrap 卡顿。makeNSView 的缓冲
         // 区就是本次待显示内容，无需 incoming 修正。
+        let initialMetrics = MacIDEATextViewportLayout.metrics(of: document.text)
         let softWrapResolution = MacIDEATextViewportLayout.resolveSoftWrap(
             enabled: settings.editorSoftWrapEnabled,
             bufferedLineCount: textView.lineCount(),
-            incomingLineCount: nil
+            incomingLineCount: initialMetrics.lineCount,
+            utf8ByteCount: initialMetrics.utf8ByteCount,
+            maxLineLength: initialMetrics.maxLineLength
         )
         let softWrapAvailable = softWrapResolution.isAvailable
         let softWrapEffective = softWrapResolution.isEffective
@@ -804,6 +810,10 @@ struct CodeEditorView: NSViewRepresentable {
             softWrap: softWrapEffective
         )
         context.coordinator.appliedSoftWrap = softWrapEffective
+        context.coordinator.seedAppliedDocumentBuffer(
+            id: document.id,
+            bufferRevision: document.bufferRevision
+        )
         if previewLine == nil, model.activeDocumentID == document.id {
             model.editorChrome.updateSoftWrapAvailability(softWrapAvailable)
         }
@@ -813,13 +823,20 @@ struct CodeEditorView: NSViewRepresentable {
         let editorParagraphStyle = MacIDEATheme.editorParagraphStyle
         textView.font = editorFont
         textView.defaultParagraphStyle = editorParagraphStyle
+        textView.typingAttributes = [
+            .font: editorFont,
+            .paragraphStyle: editorParagraphStyle,
+            .foregroundColor: palette.text,
+            .ligature: 0
+        ]
         if let storage = textView.textStorage, storage.length > 0 {
             let fullRange = NSRange(location: 0, length: storage.length)
             storage.beginEditing()
             storage.addAttributes([
                 .font: editorFont,
                 .paragraphStyle: editorParagraphStyle,
-                .foregroundColor: palette.text
+                .foregroundColor: palette.text,
+                .ligature: 0
             ], range: fullRange)
             storage.endEditing()
         }
@@ -861,6 +878,11 @@ struct CodeEditorView: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isAutomaticDataDetectionEnabled = false
+        textView.isAutomaticLinkDetectionEnabled = false
+        textView.smartInsertDeleteEnabled = false
         textView.languageServerFeatures = languageFeatures
         textView.hasActivePrecisionLanguageServer = hasActivePrecisionLanguageServer
         textView.documentFileURL = document.url
@@ -939,6 +961,13 @@ struct CodeEditorView: NSViewRepresentable {
                 model?.showNotification(message)
             }
             textView.onFormatRequested = { [weak model] in model?.requestLanguageFormatting() }
+            textView.structuredDataFormatKind = model.structuredDataFormatKind(for: document.url)
+            textView.onCopyStructuredPath = { [weak model] line, column in
+                model?.copyStructuredPathAtCursor(line: line, utf16Column: column)
+            }
+            textView.onStructuredDataTransform = { [weak model] action in
+                model?.applyStructuredDataTransform(action: action)
+            }
             textView.onAskAIAgent = { [weak model] presetPrompt in
                 model?.askAIAgentFromEditor(presetPrompt: presetPrompt)
             }
@@ -991,7 +1020,8 @@ struct CodeEditorView: NSViewRepresentable {
         gutter.applyAppearance(palette, isTransparent: true)
         context.coordinator.attachMarkdownScrollSync(to: scrollView)
         context.coordinator.attachViewportTracking(to: scrollView)
-        if let initialImportFold = JavaInitialImportFold.region(in: document.text as NSString) {
+        if document.url.pathExtension.lowercased() == "java",
+           let initialImportFold = JavaInitialImportFold.region(in: document.text as NSString) {
             context.coordinator.primeJavaImportFold(initialImportFold)
         }
 
@@ -1013,6 +1043,7 @@ struct CodeEditorView: NSViewRepresentable {
         context.coordinator.updateCodeVisionAndBlame()
         context.coordinator.updateGitLineChanges()
         context.coordinator.updateDiagnostics()
+        model.refreshStructuredDiagnostics(for: document)
         context.coordinator.refreshRunnableMarkersIfNeeded()
         context.coordinator.scheduleDocumentSymbolRefresh()
         context.coordinator.scheduleSemanticTokensRefresh()
@@ -1102,21 +1133,31 @@ struct CodeEditorView: NSViewRepresentable {
         // 的内容判定——外部重载在 chrome 之后才替换缓冲区，若仍按旧缓冲
         // 区行数判定，大文件会先进入折行布局、绕过重排保护；反向缩回
         // 阈值内也会滞留旧的禁用状态。
-        let textChanged = !textView.string.utf8.elementsEqual(document.text.utf8)
+        let bufferChanged = context.coordinator.appliedDocumentID != document.id
+            || context.coordinator.appliedDocumentBufferRevision != document.bufferRevision
+        let textChanged = bufferChanged
             && !textView.hasMarkedText()
             && !context.coordinator.isApplyingEditorChange
-        let incomingSoftWrapLineCount = textChanged
-            ? MacIDEATextViewportLayout.lineCount(of: document.text)
+            && !textView.string.utf8.elementsEqual(document.text.utf8)
+        if bufferChanged, !textChanged, !textView.hasMarkedText(), !context.coordinator.isApplyingEditorChange {
+            context.coordinator.seedAppliedDocumentBuffer(
+                id: document.id,
+                bufferRevision: document.bufferRevision
+            )
+        }
+        let incomingSoftWrapMetrics = textChanged
+            ? MacIDEATextViewportLayout.metrics(of: document.text)
             : nil
         if let codeTextView = textView as? CodeTextView {
             codeTextView.hasActivePrecisionLanguageServer = hasActivePrecisionLanguageServer
             codeTextView.documentFileURL = document.url
+            codeTextView.structuredDataFormatKind = model.structuredDataFormatKind(for: document.url)
         }
         let chromeChanged = context.coordinator.applyEditorChromeIfNeeded(
             fontSize: fontSize,
             tabWidth: tabWidth,
             softWrapEnabled: settings.editorSoftWrapEnabled,
-            incomingSoftWrapLineCount: incomingSoftWrapLineCount,
+            incomingSoftWrapMetrics: incomingSoftWrapMetrics,
             languageFeatures: languageFeatures,
             isReadOnly: document.isReadOnly,
             isTransparent: true,
@@ -1133,6 +1174,10 @@ struct CodeEditorView: NSViewRepresentable {
             context.coordinator.isApplyingEditorChange = true
             if textChanged {
                 textView.string = document.text
+                context.coordinator.seedAppliedDocumentBuffer(
+                    id: document.id,
+                    bufferRevision: document.bufferRevision
+                )
                 context.coordinator.bumpTextRevision()
                 (textView as? CodeTextView)?.markFoldAttributesDirtyAfterTextReplacement()
                 (textView as? CodeTextView)?.rebuildLineIndex()
@@ -1323,12 +1368,21 @@ struct CodeEditorView: NSViewRepresentable {
         private var cachedInlayHints: [LanguageServerInlayHint] = []
         private var lastInlayHintLineRange: ClosedRange<Int>?
         private var cachedSemanticTokens: [LanguageServerSemanticToken] = []
+        private var selectionExpansionHistory: [NSRange] = []
+        private var customFoldRegions: [JavaFoldRegion] = []
         private var appliedShowInlayHints = true
         private var highlightedRanges = HighlightedRangeCache()
         private var appliedFontSize: CGFloat?
         private var appliedTabWidth: Int?
         var appliedSelectionRestorationRevision: UInt64 = 0
+        fileprivate var appliedDocumentID: UUID?
+        fileprivate var appliedDocumentBufferRevision: UInt64 = 0
         fileprivate var appliedSoftWrap = false
+
+        fileprivate func seedAppliedDocumentBuffer(id: UUID, bufferRevision: UInt64) {
+            appliedDocumentID = id
+            appliedDocumentBufferRevision = bufferRevision
+        }
         private var appliedLanguageFeatures: LanguageServerFeatureSet?
         private var appliedReadOnly: Bool?
         private var appliedCodeVisionHints: [JavaCodeVisionHint]?
@@ -1475,6 +1529,7 @@ struct CodeEditorView: NSViewRepresentable {
             isApplyingEditorChange = true
             if !textView.string.utf8.elementsEqual(document.text.utf8) {
                 textView.string = document.text
+                seedAppliedDocumentBuffer(id: document.id, bufferRevision: document.bufferRevision)
                 bumpTextRevision()
                 textView.markFoldAttributesDirtyAfterTextReplacement()
                 textView.rebuildLineIndex()
@@ -1983,7 +2038,24 @@ struct CodeEditorView: NSViewRepresentable {
                 // painted for the previous text, even when its length is unchanged.
                 resetHighlightCache()
             } else if let replacedRange = pendingReplacedRange, let replacement = pendingReplacement {
-                codeTextView?.applyLineIndexEdit(replacedRange: replacedRange, replacement: replacement)
+                let removedUTF8Bytes: Int = {
+                    if let removedText = nativeEdit?.removedText {
+                        return removedText.utf8.count
+                    }
+                    guard let previousSource else { return replacedRange.length }
+                    let nsSource = previousSource as NSString
+                    guard replacedRange.location >= 0,
+                          replacedRange.length >= 0,
+                          NSMaxRange(replacedRange) <= nsSource.length else {
+                        return replacedRange.length
+                    }
+                    return nsSource.substring(with: replacedRange).utf8.count
+                }()
+                codeTextView?.applyLineIndexEdit(
+                    replacedRange: replacedRange,
+                    replacement: replacement,
+                    removedUTF8ByteCount: removedUTF8Bytes
+                )
             }
             gutter?.refreshLineNumberLayout()
             isApplyingEditorChange = true
@@ -1996,10 +2068,14 @@ struct CodeEditorView: NSViewRepresentable {
                 if !document.applyLiveEditorEdit(replacedRange: replacedRange, replacement: replacement) {
                     document.applyLiveEditorText(textView.string)
                 }
+                seedAppliedDocumentBuffer(id: document.id, bufferRevision: document.bufferRevision)
             } else {
                 // Programmatic edits may not provide shouldChangeTextIn
                 // metadata. Keep this recovery path for those edits only.
                 document?.applyLiveEditorText(textView.string)
+                if let document {
+                    seedAppliedDocumentBuffer(id: document.id, bufferRevision: document.bufferRevision)
+                }
             }
             if let document,
                let previousSource,
@@ -2193,7 +2269,7 @@ struct CodeEditorView: NSViewRepresentable {
             fontSize: CGFloat,
             tabWidth: Int,
             softWrapEnabled: Bool,
-            incomingSoftWrapLineCount: Int?,
+            incomingSoftWrapMetrics: MacIDEATextViewportLayout.TextWrapMetrics?,
             languageFeatures: LanguageServerFeatureSet,
             isReadOnly: Bool,
             isTransparent: Bool,
@@ -2233,7 +2309,7 @@ struct CodeEditorView: NSViewRepresentable {
                 }
                 if applySoftWrapIfNeeded(
                     enabled: softWrapEnabled,
-                    incomingLineCount: incomingSoftWrapLineCount
+                    incomingMetrics: incomingSoftWrapMetrics
                 ) { changed = true }
                 if appliedLanguageFeatures != languageFeatures {
                     let featureTransition = EditorLanguageFeatureTransition(
@@ -2290,11 +2366,18 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         @discardableResult
-        func applySoftWrapIfNeeded(enabled: Bool, incomingLineCount: Int? = nil) -> Bool {
+        func applySoftWrapIfNeeded(
+            enabled: Bool,
+            incomingMetrics: MacIDEATextViewportLayout.TextWrapMetrics? = nil
+        ) -> Bool {
             guard let textView = textView as? CodeTextView else { return false }
+            let metrics = incomingMetrics ?? textView.softWrapMetrics()
             let resolution = MacIDEATextViewportLayout.resolveSoftWrap(
-                enabled: enabled, bufferedLineCount: textView.lineCount(),
-                incomingLineCount: incomingLineCount
+                enabled: enabled,
+                bufferedLineCount: textView.lineCount(),
+                incomingLineCount: incomingMetrics?.lineCount,
+                utf8ByteCount: metrics.utf8ByteCount,
+                maxLineLength: metrics.maxLineLength
             )
             textView.isSoftWrapAvailable = resolution.isAvailable
             textView.isSoftWrapEnabled = resolution.isEffective
@@ -2387,6 +2470,10 @@ struct CodeEditorView: NSViewRepresentable {
 
         func scheduleFoldRefresh(useDefaultImportFold: Bool = false) {
             foldRefreshTask?.cancel()
+            if document?.documentTier.isLargeFileMode == true {
+                clearJavaStructure()
+                return
+            }
             let ext = fileExtension.lowercased()
             if ext == "java" {
                 scheduleJavaNavigationMarkerRefresh()
@@ -2469,11 +2556,14 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func scheduleDocumentChange(_ document: EditorDocument) {
+            customFoldRegions.removeAll()
+            selectionExpansionHistory.removeAll()
             documentChangeTask?.cancel()
             documentChangeTask = Task { @MainActor [weak self, weak document] in
                 try? await Task.sleep(for: .milliseconds(80))
                 guard !Task.isCancelled, let document else { return }
                 self?.model?.documentDidChange(document)
+                self?.model?.refreshStructuredDiagnostics(for: document)
             }
         }
 
@@ -2519,7 +2609,8 @@ struct CodeEditorView: NSViewRepresentable {
 
         func scheduleInlayHintRefresh() {
             inlayHintRefreshTask?.cancel()
-            guard let model, model.settings.showInlayHints else {
+            guard let model, model.settings.showInlayHints,
+                  document?.documentTier.isLargeFileMode != true else {
                 cachedInlayHints = []
                 lastInlayHintLineRange = nil
                 inlayHintOverlay?.clear()
@@ -2621,6 +2712,7 @@ struct CodeEditorView: NSViewRepresentable {
 
         func scheduleDocumentSymbolRefresh() {
             documentSymbolRefreshTask?.cancel()
+            guard document?.documentTier.isLargeFileMode != true else { return }
             documentSymbolRefreshTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled,
@@ -2634,6 +2726,7 @@ struct CodeEditorView: NSViewRepresentable {
 
         func scheduleSemanticTokensRefresh() {
             semanticTokensRefreshTask?.cancel()
+            guard document?.documentTier.isLargeFileMode != true else { return }
             semanticTokensRefreshTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(220))
                 guard !Task.isCancelled,
@@ -2698,6 +2791,22 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func performFoldCommand(_ kind: EditorFoldCommandKind) {
+            switch kind {
+            case .extendSelection:
+                performExtendSelection()
+                return
+            case .shrinkSelection:
+                performShrinkSelection()
+                return
+            case .jumpToMatchingDelimiter:
+                performJumpToMatchingDelimiter()
+                return
+            case .foldSelection:
+                performFoldSelection()
+                return
+            default:
+                break
+            }
             guard !foldRegions.isEmpty else { return }
             switch kind {
             case .expandAll:
@@ -2709,7 +2818,8 @@ struct CodeEditorView: NSViewRepresentable {
                 guard collapsedFoldIDs != allIDs else { return }
                 collapsedFoldIDs = allIDs
                 applyFoldState()
-            case .toggleCurrent, .expandCurrent, .collapseCurrent:
+            case .toggleCurrent, .expandCurrent, .collapseCurrent,
+                 .expandRecursively, .collapseRecursively:
                 let currentLine = currentEditorZeroBasedLine()
                 // Prefer the narrowest region covering the caret line.
                 let target = foldRegions
@@ -2727,9 +2837,223 @@ struct CodeEditorView: NSViewRepresentable {
                     if collapsedFoldIDs.insert(target.id).inserted {
                         applyFoldState()
                     }
+                case .expandRecursively:
+                    let nestedIDs = foldRegions
+                        .filter { $0.startLine >= target.startLine && $0.endLine <= target.endLine }
+                        .map(\.id)
+                    let before = collapsedFoldIDs
+                    for id in nestedIDs { collapsedFoldIDs.remove(id) }
+                    if collapsedFoldIDs != before { applyFoldState() }
+                case .collapseRecursively:
+                    let nestedIDs = foldRegions
+                        .filter { $0.startLine >= target.startLine && $0.endLine <= target.endLine }
+                        .map(\.id)
+                    let before = collapsedFoldIDs
+                    for id in nestedIDs { collapsedFoldIDs.insert(id) }
+                    if collapsedFoldIDs != before { applyFoldState() }
                 default:
                     break
                 }
+            case .foldSelection, .extendSelection, .shrinkSelection, .jumpToMatchingDelimiter:
+                break
+            }
+        }
+
+        private func performFoldSelection() {
+            guard let codeTextView = textView as? CodeTextView else { return }
+            let selection = codeTextView.selectedRange()
+            guard selection.length > 0 else {
+                performFoldCommand(.toggleCurrent)
+                return
+            }
+            let source = codeTextView.string as NSString
+            let startLine = codeTextView.lineNumber(at: selection.location, in: source)
+            let endOffset = max(selection.location, NSMaxRange(selection) - 1)
+            let endLine = codeTextView.lineNumber(at: endOffset, in: source)
+            guard endLine > startLine else {
+                performFoldCommand(.toggleCurrent)
+                return
+            }
+            if let existing = foldRegions.first(where: { $0.startLine == startLine && $0.endLine == endLine }) {
+                toggleFold(existing)
+                return
+            }
+            let firstLineRange = source.lineRange(for: NSRange(location: selection.location, length: 0))
+            let lastLineOffset = codeTextView.characterOffset(forLine: endLine, in: source)
+            let lastLineRange = source.lineRange(for: NSRange(location: min(lastLineOffset, source.length), length: 0))
+            let hiddenStart = NSMaxRange(firstLineRange)
+            let hiddenEnd = NSMaxRange(lastLineRange)
+            guard hiddenEnd > hiddenStart, hiddenEnd <= source.length else { return }
+            let region = JavaFoldRegion(
+                kind: .block,
+                startLine: startLine,
+                endLine: endLine,
+                hiddenRange: NSRange(location: hiddenStart, length: hiddenEnd - hiddenStart),
+                summary: "… \(endLine - startLine + 1) lines"
+            )
+            customFoldRegions.removeAll { $0.id == region.id }
+            customFoldRegions.append(region)
+            if !foldRegions.contains(where: { $0.id == region.id }) {
+                foldRegions.append(region)
+            }
+            collapsedFoldIDs.insert(region.id)
+            applyFoldState()
+        }
+
+        private func performExtendSelection() {
+            guard let codeTextView = textView as? CodeTextView,
+                  let document, let model else { return }
+            let source = codeTextView.string as NSString
+            let current = codeTextView.selectedRange()
+            if selectionExpansionHistory.last != current {
+                selectionExpansionHistory.append(current)
+                if selectionExpansionHistory.count > 64 {
+                    selectionExpansionHistory.removeFirst(selectionExpansionHistory.count - 64)
+                }
+            }
+            if model.isStructuredDataDocument(document.url), source.length <= 2_000_000 {
+                let pos = codeTextView.currentLanguageServerPosition(at: current.location)
+                let path = document.url.path
+                let text = codeTextView.string
+                let expectedDocID = document.id
+                let expectedLen = source.length
+                Task { @MainActor [weak self] in
+                    let payload = await model.inspectStructuredData(
+                        path: path,
+                        source: text,
+                        line: pos.line,
+                        utf16Column: pos.utf16Column
+                    )
+                    guard let self,
+                          self.document?.id == expectedDocID,
+                          let tv = self.textView as? CodeTextView,
+                          (tv.string as NSString).length == expectedLen,
+                          tv.selectedRange() == current else { return }
+                    if let stack = payload?.selectionStack {
+                        for range in stack {
+                            let nsRange = NSRange(location: range.start, length: max(0, range.length))
+                            if NSMaxRange(nsRange) <= expectedLen,
+                               nsRange.location <= current.location,
+                               NSMaxRange(nsRange) >= NSMaxRange(current),
+                               nsRange.length > current.length {
+                                tv.setSelectedRange(nsRange)
+                                tv.scrollRangeToVisible(nsRange)
+                                return
+                            }
+                        }
+                    }
+                    self.applyFallbackExtendSelection(in: tv, from: current)
+                }
+                return
+            }
+            applyFallbackExtendSelection(in: codeTextView, from: current)
+        }
+
+        private func applyFallbackExtendSelection(in codeTextView: CodeTextView, from current: NSRange) {
+            let source = codeTextView.string as NSString
+            guard source.length > 0 else { return }
+            let safeLocation = min(current.location, source.length)
+            // 1. Word range
+            if current.length == 0 {
+                let wordRange = codeTextView.selectionRange(forProposedRange: current, granularity: .selectByWord)
+                if wordRange.length > 0 {
+                    codeTextView.setSelectedRange(wordRange)
+                    return
+                }
+            }
+            // 2. Enclosing line content (without trailing newline)
+            let lineRange = source.lineRange(for: current)
+            var trimmedEnd = NSMaxRange(lineRange)
+            while trimmedEnd > lineRange.location,
+                  [10, 13].contains(source.character(at: trimmedEnd - 1)) {
+                trimmedEnd -= 1
+            }
+            let contentLineRange = NSRange(location: lineRange.location, length: max(0, trimmedEnd - lineRange.location))
+            if contentLineRange.length > current.length,
+               contentLineRange.location <= current.location,
+               NSMaxRange(contentLineRange) >= NSMaxRange(current) {
+                codeTextView.setSelectedRange(contentLineRange)
+                return
+            }
+            // 3. Narrowest enclosing fold region
+            let startLine = codeTextView.lineNumber(at: safeLocation, in: source)
+            let endLine = codeTextView.lineNumber(at: max(safeLocation, NSMaxRange(current) - 1), in: source)
+            let enclosingFolds = foldRegions
+                .filter { $0.startLine <= startLine && $0.endLine >= endLine }
+                .sorted { ($0.endLine - $0.startLine) < ($1.endLine - $1.startLine) }
+            for fold in enclosingFolds {
+                let startOff = codeTextView.characterOffset(forLine: fold.startLine, in: source)
+                let endOff = codeTextView.characterOffset(forLine: fold.endLine, in: source)
+                let endLineRange = source.lineRange(for: NSRange(location: min(endOff, source.length), length: 0))
+                let foldRange = NSRange(location: startOff, length: max(0, NSMaxRange(endLineRange) - startOff))
+                if foldRange.length > current.length,
+                   foldRange.location <= current.location,
+                   NSMaxRange(foldRange) >= NSMaxRange(current) {
+                    codeTextView.setSelectedRange(foldRange)
+                    return
+                }
+            }
+            // 4. Full document
+            let fullRange = NSRange(location: 0, length: source.length)
+            if fullRange.length > current.length {
+                codeTextView.setSelectedRange(fullRange)
+            }
+        }
+
+        private func performShrinkSelection() {
+            guard let codeTextView = textView as? CodeTextView else { return }
+            let sourceLength = (codeTextView.string as NSString).length
+            let current = codeTextView.selectedRange()
+            while let previous = selectionExpansionHistory.popLast() {
+                if previous != current, NSMaxRange(previous) <= sourceLength {
+                    codeTextView.setSelectedRange(previous)
+                    codeTextView.scrollRangeToVisible(previous)
+                    return
+                }
+            }
+        }
+
+        private func performJumpToMatchingDelimiter() {
+            guard let codeTextView = textView as? CodeTextView,
+                  let document, let model else { return }
+            let source = codeTextView.string as NSString
+            let caret = min(codeTextView.selectedRange().location, source.length)
+            if model.structuredDataFormatKind(for: document.url) == "xml", source.length <= 2_000_000 {
+                let pos = codeTextView.currentLanguageServerPosition(at: caret)
+                let path = document.url.path
+                let text = codeTextView.string
+                let expectedDocID = document.id
+                let expectedLen = source.length
+                Task { @MainActor [weak self] in
+                    let payload = await model.inspectStructuredData(
+                        path: path,
+                        source: text,
+                        line: pos.line,
+                        utf16Column: pos.utf16Column
+                    )
+                    guard let self,
+                          self.document?.id == expectedDocID,
+                          let tv = self.textView as? CodeTextView,
+                          (tv.string as NSString).length == expectedLen else { return }
+                    if let matching = payload?.matchingTagRange,
+                       matching.start >= 0, matching.start <= expectedLen {
+                        let target = NSRange(location: matching.start, length: 0)
+                        tv.setSelectedRange(target)
+                        tv.scrollRangeToVisible(target)
+                        return
+                    }
+                    if let targetOffset = tv.matchingBracketTarget(at: caret) {
+                        let target = NSRange(location: targetOffset, length: 0)
+                        tv.setSelectedRange(target)
+                        tv.scrollRangeToVisible(target)
+                    }
+                }
+                return
+            }
+            if let targetOffset = codeTextView.matchingBracketTarget(at: caret) {
+                let target = NSRange(location: targetOffset, length: 0)
+                codeTextView.setSelectedRange(target)
+                codeTextView.scrollRangeToVisible(target)
             }
         }
 
@@ -2792,6 +3116,7 @@ struct CodeEditorView: NSViewRepresentable {
 
         func refreshRunnableMarkersIfNeeded() {
             guard let document else { return }
+            guard !document.documentTier.isLargeFileMode else { return }
             let url = document.url.standardizedFileURL
             let languageEnabled = isRunnableLanguageEnabled(for: document.url)
             guard lastRunnableRevision != textRevision
@@ -3435,6 +3760,9 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     var onRenameRequested: ((Int, Int, String) -> Void)?
     var onLanguageActionMessage: ((String) -> Void)?
     var onFormatRequested: (() -> Void)?
+    var structuredDataFormatKind: String?
+    var onCopyStructuredPath: ((Int, Int) -> Void)?
+    var onStructuredDataTransform: ((StructuredDataAction) -> Void)?
     var onAskAIAgent: ((String?) -> Void)?
     var onCodeActionsRequested: ((LanguageServerRange) -> Void)?
     var onSignatureHelpRequested: ((Int, Int, @escaping (LanguageServerSignatureHelp?) -> Void) -> Void)?
@@ -3505,6 +3833,14 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     private var appliedColorTheme: AppColorTheme?
     private var foldRegions: [JavaFoldRegion] = []
     private var collapsedFoldIDs: Set<String> = []
+    private var cachedHiddenLines: Set<Int> = []
+    private var cachedSoftWrapMetricsRevision: Int = -1
+    private var cachedSoftWrapMetrics = MacIDEATextViewportLayout.TextWrapMetrics(
+        lineCount: 1,
+        utf8ByteCount: 0,
+        maxLineLength: 0
+    )
+    private var lineIndexEditRevision: Int = 0
     private var onToggleFold: ((JavaFoldRegion) -> Void)?
     private var diagnostics: [EditorDiagnostic] = []
     private var fadedCodeRanges: [NSRange] = []
@@ -3589,9 +3925,58 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
                 }
             } else if inserted == ")" || inserted.contains("\n") {
                 signatureHelpPanel.dismiss()
+            } else if inserted == ">", isEditable, structuredDataFormatKind == "xml" {
+                autoCloseXMLTagIfNeeded()
             }
             handlePostInsertCompletionTrigger(inserted: inserted)
         }
+    }
+
+    private func autoCloseXMLTagIfNeeded() {
+        let caret = selectedRange().location
+        let source = string as NSString
+        guard caret >= 2, caret <= source.length, source.character(at: caret - 1) == 62 else { return } // '>'
+        // Skip self-closing `/>`, processing instructions `?>`, comments `-->`.
+        let prev = source.character(at: caret - 2)
+        if prev == 47 || prev == 63 || prev == 45 { return }
+        let scanStart = max(0, caret - 256)
+        var openIndex: Int?
+        var idx = caret - 2
+        while idx >= scanStart {
+            let ch = source.character(at: idx)
+            if ch == 62 || ch == 10 || ch == 13 { break }
+            if ch == 60 { // '<'
+                openIndex = idx
+                break
+            }
+            idx -= 1
+        }
+        guard let start = openIndex, start + 1 < caret - 1 else { return }
+        let firstAfterOpen = source.character(at: start + 1)
+        // Skip closing tags `</`, declarations `<!`, processing instructions `<?`.
+        if firstAfterOpen == 47 || firstAfterOpen == 33 || firstAfterOpen == 63 { return }
+        var nameEnd = start + 1
+        while nameEnd < caret - 1 {
+            let ch = source.character(at: nameEnd)
+            let isTagChar = (ch >= 65 && ch <= 90)
+                || (ch >= 97 && ch <= 122)
+                || (ch >= 48 && ch <= 57)
+                || ch == 95 || ch == 45 || ch == 58 || ch == 46
+            if !isTagChar { break }
+            nameEnd += 1
+        }
+        guard nameEnd > start + 1 else { return }
+        let tagName = source.substring(with: NSRange(location: start + 1, length: nameEnd - (start + 1)))
+        guard let firstChar = tagName.first, firstChar.isLetter || firstChar == "_" else { return }
+        let closing = "</\(tagName)>"
+        // Avoid duplicating if the user already has the closing tag immediately ahead.
+        let lookaheadLen = min(closing.utf16.count, source.length - caret)
+        if lookaheadLen == closing.utf16.count,
+           source.substring(with: NSRange(location: caret, length: lookaheadLen)) == closing {
+            return
+        }
+        super.insertText(closing, replacementRange: NSRange(location: caret, length: 0))
+        setSelectedRange(NSRange(location: caret, length: 0))
     }
 
     override func deleteBackward(_ sender: Any?) {
@@ -3645,11 +4030,16 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         defer { endNativeEditScope() }
         super.insertNewline(sender)
         guard isEditable else { return }
-        // Resolve the extra line fragment before revealing a trailing newline.
-        // The insertion point must stay visible even when AppKit has only sized
-        // the document to the previously laid-out lines.
-        if let textContainer {
-            layoutManager?.ensureLayout(for: textContainer)
+        // Resolve only the local character range around the insertion point so
+        // non-contiguous layout stays lazy on multi-megabyte documents.
+        let sourceLength = (string as NSString).length
+        if sourceLength > 0 {
+            let caretLocation = min(selectedRange().location, sourceLength)
+            let localStart = max(0, caretLocation - 1)
+            let localLength = min(2, sourceLength - localStart)
+            layoutManager?.ensureLayout(
+                forCharacterRange: NSRange(location: localStart, length: localLength)
+            )
         }
         synchronizeCaretPresentation()
         guard let caret = insertionPointRect() else { return }
@@ -3829,13 +4219,66 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
 
     func rebuildLineIndex() {
         lineIndex = TextLineIndex(source: string as NSString)
+        lineIndexEditRevision &+= 1
     }
 
-    func applyLineIndexEdit(replacedRange: NSRange, replacement: String) {
+    func applyLineIndexEdit(
+        replacedRange: NSRange,
+        replacement: String,
+        removedUTF8ByteCount: Int = 0
+    ) {
+        let hadValidMetrics = cachedSoftWrapMetricsRevision == lineIndexEditRevision
+        let previousMetrics = cachedSoftWrapMetrics
         if replacement.contains("\n") || replacement.contains("\r")
             || !lineIndex.applySingleLineEdit(replacedRange: replacedRange, insertedLength: (replacement as NSString).length) {
             rebuildLineIndex()
+            if hadValidMetrics {
+                let nextBytes = max(0, previousMetrics.utf8ByteCount - removedUTF8ByteCount + replacement.utf8.count)
+                // If wrapping is already disabled by byte or line count after the edit,
+                // keep metrics updated in O(1) without rescanning the whole buffer.
+                if nextBytes > MacIDEATextViewportLayout.softWrapMaximumUTF8Bytes
+                    || lineIndex.lineCount > MacIDEATextViewportLayout.softWrapMaximumLineCount {
+                    cachedSoftWrapMetrics = MacIDEATextViewportLayout.TextWrapMetrics(
+                        lineCount: lineIndex.lineCount,
+                        utf8ByteCount: nextBytes,
+                        maxLineLength: previousMetrics.maxLineLength
+                    )
+                    cachedSoftWrapMetricsRevision = lineIndexEditRevision
+                }
+            }
+        } else {
+            lineIndexEditRevision &+= 1
+            if hadValidMetrics {
+                let nextBytes = max(0, previousMetrics.utf8ByteCount - removedUTF8ByteCount + replacement.utf8.count)
+                let nsText = string as NSString
+                let editedLine = lineIndex.lineNumber(at: min(replacedRange.location, nsText.length))
+                let editedLineRange = lineIndex.lineRange(forLine: editedLine)
+                let editedLineBytes = (editedLineRange.length > 0 && NSMaxRange(editedLineRange) <= nsText.length)
+                    ? nsText.substring(with: editedLineRange).utf8.count
+                    : 0
+                let wrappingAlreadyDisabled = nextBytes > MacIDEATextViewportLayout.softWrapMaximumUTF8Bytes
+                    || lineIndex.lineCount > MacIDEATextViewportLayout.softWrapMaximumLineCount
+                let canKeepMaxWithoutFullScan = editedLineBytes >= previousMetrics.maxLineLength
+                    || previousMetrics.maxLineLength <= MacIDEATextViewportLayout.softWrapMaximumLineLength
+                    || wrappingAlreadyDisabled
+                if canKeepMaxWithoutFullScan {
+                    cachedSoftWrapMetrics = MacIDEATextViewportLayout.TextWrapMetrics(
+                        lineCount: lineIndex.lineCount,
+                        utf8ByteCount: nextBytes,
+                        maxLineLength: max(previousMetrics.maxLineLength, editedLineBytes)
+                    )
+                    cachedSoftWrapMetricsRevision = lineIndexEditRevision
+                }
+            }
         }
+    }
+
+    func softWrapMetrics() -> MacIDEATextViewportLayout.TextWrapMetrics {
+        if cachedSoftWrapMetricsRevision != lineIndexEditRevision {
+            cachedSoftWrapMetrics = MacIDEATextViewportLayout.metrics(of: string)
+            cachedSoftWrapMetricsRevision = lineIndexEditRevision
+        }
+        return cachedSoftWrapMetrics
     }
 
     func visibleCharacterRange() -> NSRange? {
@@ -4003,9 +4446,11 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         var cursor = windowStart
         var inLineComment = false
         var activeQuote: unichar = 0
-        // Align comment/quote state cleanly at line start of `windowStart`.
+        // Align comment/quote state cleanly at line start of `windowStart`, capped
+        // so multi-megabyte single-line minified files never scan backward to 0.
         var lineOrigin = windowStart
-        while lineOrigin > 0 && source.character(at: lineOrigin - 1) != 10 {
+        let minimumLineOrigin = max(0, windowStart - 4_096)
+        while lineOrigin > minimumLineOrigin && source.character(at: lineOrigin - 1) != 10 {
             lineOrigin -= 1
         }
         cursor = lineOrigin
@@ -4372,6 +4817,11 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             self.hoveredFoldID = nil
         }
         // Uncollapsed fold regions only render gutter chevrons and do not alter text layout.
+        cachedHiddenLines = EditorFoldVisibility.hiddenLines(
+            in: string as NSString,
+            regions: foldRegions,
+            collapsedIDs: collapsedFoldIDs
+        )
         // Reapply temporary fold attributes whenever collapsed ranges change OR a full buffer
         // replacement (external reload / Undo) cleared AppKit's temporary layout attributes.
         let needsReapplyAfterBufferReplace = foldAttributesDirtyAfterTextReplacement
@@ -4387,7 +4837,14 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         let fullRange = NSRange(location: 0, length: string.utf16.count)
         layoutManager.invalidateLayout(forCharacterRange: fullRange, actualCharacterRange: nil)
         if let textContainer {
-            layoutManager.ensureLayout(for: textContainer)
+            let targetRect = enclosingScrollView?.documentVisibleRect ?? visibleRect
+            if !targetRect.isEmpty {
+                layoutManager.ensureLayout(forBoundingRect: targetRect, in: textContainer)
+            } else {
+                layoutManager.ensureLayout(
+                    forCharacterRange: NSRange(location: 0, length: min(fullRange.length, 8_192))
+                )
+            }
         }
         needsDisplay = true
     }
@@ -4550,17 +5007,13 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         let lastVisibleCharacter = layoutManager.characterIndexForGlyph(at: lastVisibleGlyph)
         let firstVisibleLine = lineNumber(at: firstVisibleCharacter, in: source)
         let lastVisibleLine = lineNumber(at: lastVisibleCharacter, in: source)
-        let firstLine = max(0, firstVisibleLine - 200)
-        let lastLine = min(lineIndex.lineCount - 1, lastVisibleLine + 200)
+        let firstLine = max(0, firstVisibleLine - 60)
+        let lastLine = min(lineIndex.lineCount - 1, lastVisibleLine + 60)
         guard firstLine <= lastLine else { return }
 
         var indentations: [Int: Int] = [:]
         var blankLines: Set<Int> = []
-        let hiddenLines = EditorFoldVisibility.hiddenLines(
-            in: source,
-            regions: foldRegions,
-            collapsedIDs: collapsedFoldIDs
-        )
+        let hiddenLines = cachedHiddenLines
         for line in firstLine...lastLine {
             guard !hiddenLines.contains(line) else { continue }
             let indentation = leadingIndentationColumns(forLine: line, in: source)
@@ -4757,6 +5210,15 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         return columns
     }
 
+    private func foldSummaryLabel(for region: JavaFoldRegion) -> String {
+        guard let raw = region.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return "..."
+        }
+        if raw.count <= 36 { return raw }
+        return String(raw.prefix(35)) + "…"
+    }
+
     private func foldSummaryRect(for region: JavaFoldRegion) -> NSRect? {
         guard let layoutManager, textContainer != nil else { return nil }
         let source = string as NSString
@@ -4771,10 +5233,15 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         let contentRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer!)
         let lastGlyph = max(glyphRange.location, NSMaxRange(glyphRange) - 1)
         let lineRect = layoutManager.lineFragmentRect(forGlyphAt: lastGlyph, effectiveRange: nil)
+        let label = foldSummaryLabel(for: region) as NSString
+        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        let measuredWidth = ceil(label.size(withAttributes: [.font: font]).width)
+        let pillWidth = min(max(28, measuredWidth + 12), 184)
+        let originX = min(max(4, bounds.width - pillWidth - 6), textContainerOrigin.x + contentRect.maxX + 7)
         return NSRect(
-            x: min(bounds.width - 32, textContainerOrigin.x + contentRect.maxX + 7),
+            x: originX,
             y: textContainerOrigin.y + lineRect.minY,
-            width: 28,
+            width: pillWidth,
             height: lineRect.height
         )
     }
@@ -4789,27 +5256,38 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        let isDark = appliedDarkAppearance ?? true
         for region in foldRegions where collapsedFoldIDs.contains(region.id) {
             guard let rect = foldSummaryRect(for: region), rect.intersects(dirtyRect) else { continue }
-            let path = NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2)
+            let pillRect = rect.insetBy(dx: 0, dy: 1)
+            let path = NSBezierPath(roundedRect: pillRect, xRadius: 3.5, yRadius: 3.5)
             let isHovered = hoveredFoldID == region.id
-            NSColor(white: isHovered ? 0.34 : 0.25, alpha: isHovered ? 0.80 : 0.38).setFill()
+            let fillColor: NSColor = isDark
+                ? NSColor(white: isHovered ? 0.34 : 0.24, alpha: isHovered ? 0.85 : 0.50)
+                : NSColor(white: isHovered ? 0.82 : 0.88, alpha: isHovered ? 0.95 : 0.78)
+            let strokeColor: NSColor = isDark
+                ? NSColor(white: 0.45, alpha: isHovered ? 0.65 : 0.35)
+                : NSColor(white: 0.65, alpha: isHovered ? 0.70 : 0.45)
+            fillColor.setFill()
             path.fill()
-            let label = "..." as NSString
+            strokeColor.setStroke()
+            path.lineWidth = 0.75
+            path.stroke()
+            let label = foldSummaryLabel(for: region) as NSString
+            let textColor: NSColor = isDark
+                ? NSColor(white: isHovered ? 0.94 : 0.74, alpha: isHovered ? 1 : 0.82)
+                : NSColor(white: isHovered ? 0.14 : 0.30, alpha: isHovered ? 1 : 0.88)
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: NSColor(
-                    white: isHovered ? 0.90 : 0.68,
-                    alpha: isHovered ? 1 : 0.62
-                ),
+                .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
+                .foregroundColor: textColor,
                 .paragraphStyle: centeredParagraphStyle
             ]
             let labelHeight = label.size(withAttributes: attributes).height
             label.draw(
                 in: NSRect(
-                    x: rect.minX,
-                    y: rect.midY - labelHeight / 2,
-                    width: rect.width,
+                    x: pillRect.minX + 3,
+                    y: pillRect.midY - labelHeight / 2,
+                    width: max(1, pillRect.width - 6),
                     height: labelHeight
                 ),
                 withAttributes: attributes
@@ -5190,7 +5668,10 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             guard let (match, direction) = pairs[character] else { continue }
             var depth = 0
             var index = position
-            while true {
+            var steps = 0
+            let maxScanSteps = 65_536
+            while steps < maxScanSteps {
+                steps += 1
                 index += direction
                 guard index >= 0, index < source.length else { break }
                 let next = source.character(at: index)
@@ -5204,6 +5685,18 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             }
         }
         return []
+    }
+
+    func matchingBracketTarget(at caret: Int) -> Int? {
+        let source = string as NSString
+        let matches = matchingBracketRanges(in: source, caret: caret)
+        guard matches.count == 2 else { return nil }
+        let first = matches[0].location
+        let second = matches[1].location
+        if caret == first || caret == first + 1 {
+            return second
+        }
+        return first
     }
 
     private func identifier(at caret: Int, in source: NSString) -> (text: String, range: NSRange)? {
@@ -5476,9 +5969,63 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             self.renameSymbolFromMenu()
         })
         addLanguageItem(.formatting, "Format Document", "text.alignleft", onFormatRequested ?? {})
+        if !languageServerFeatures.contains(.formatting),
+           structuredDataFormatKind != nil,
+           isEditable,
+           let onFormatRequested {
+            items.append(.action("Format Document", systemImage: "text.alignleft", action: onFormatRequested))
+        }
         addLanguageItem(.codeActions, "Source Actions…", "wand.and.stars", {
             self.codeActionsFromMenu()
         })
+
+        if let formatKind = structuredDataFormatKind {
+            var structuredItems: [MacIDEAContextMenuItem] = []
+            let copyPathTitle: String = switch formatKind {
+            case "json": "Copy JSONPath"
+            case "yaml": "Copy YAML Path"
+            case "xml": "Copy XPath"
+            case "toml": "Copy TOML Key"
+            default: "Copy Path"
+            }
+            structuredItems.append(.action(copyPathTitle, systemImage: "doc.on.doc", action: {
+                let pos = self.languageServerPosition(at: self.selectedRange().location)
+                self.onCopyStructuredPath?(pos.line, pos.utf16Column)
+            }))
+            if isEditable, let onStructuredDataTransform {
+                structuredItems.append(.separator)
+                structuredItems.append(.action("Format Document", systemImage: "text.alignleft", action: {
+                    onStructuredDataTransform(.format)
+                }))
+                if formatKind == "json" || formatKind == "xml" {
+                    structuredItems.append(.action("Minify", systemImage: "arrow.right.and.line.vertical.and.arrow.left", action: {
+                        onStructuredDataTransform(.minify)
+                    }))
+                }
+                if formatKind == "json" || formatKind == "yaml" || formatKind == "toml" {
+                    structuredItems.append(.action("Sort Object Keys", systemImage: "arrow.up.arrow.down", action: {
+                        onStructuredDataTransform(.sortKeys)
+                    }))
+                    structuredItems.append(.separator)
+                    if formatKind != "json" {
+                        structuredItems.append(.action("Convert to JSON", systemImage: "curlybraces", action: {
+                            onStructuredDataTransform(.toJson)
+                        }))
+                    }
+                    if formatKind != "yaml" {
+                        structuredItems.append(.action("Convert to YAML", systemImage: "list.bullet.indent", action: {
+                            onStructuredDataTransform(.toYaml)
+                        }))
+                    }
+                    if formatKind != "toml" {
+                        structuredItems.append(.action("Convert to TOML", systemImage: "doc.plaintext", action: {
+                            onStructuredDataTransform(.toToml)
+                        }))
+                    }
+                }
+            }
+            items.append(.submenu("Structured Data", systemImage: "curlybraces.square", items: structuredItems))
+        }
 
         if onRunToCursor != nil {
             items.append(.action("Run to Cursor", systemImage: "arrow.right.to.line", isEnabled: isRunToCursorEnabled, action: {
@@ -6149,6 +6696,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             )
         )
         let layoutManager = NSLayoutManager()
+        layoutManager.allowsNonContiguousLayout = true
         layoutManager.addTextContainer(textContainer)
         let textStorage = NSTextStorage()
         textStorage.addLayoutManager(layoutManager)
@@ -6306,13 +6854,17 @@ final class LineNumberGutterView: NSView {
     private var blameByLine: [Int: GitBlameLine] = [:]
     private var isBlameVisible = false
     private var onSelectBlame: ((GitBlameLine) -> Void)?
-    private var blameButtons: [Int: NSButton] = [:]
-    private var visibleBlameButtonLines: Set<Int> = []
+    private var activeBlameButtons: [Int: ClosureButton] = [:]
+    private var blameButtonPool: [ClosureButton] = []
     private var foldRegions: [JavaFoldRegion] = []
     private var collapsedFoldIDs: Set<String> = []
+    private var cachedHiddenLines: Set<Int> = []
+    private var cachedVisibleFoldRegions: [JavaFoldRegion] = []
     private var onToggleFold: ((JavaFoldRegion) -> Void)?
     private var implementationMarkers: [JavaImplementationMarker] = []
+    private var implementationMarkersByLine: [Int: [JavaImplementationMarker]] = [:]
     private var runnableMarkers: [DocumentRunnable] = []
+    private var runnableMarkersByLine: [Int: [DocumentRunnable]] = [:]
     private var onRunRunnable: ((DocumentRunnable) -> Void)?
     private var onDebugRunnable: ((DocumentRunnable) -> Void)?
     private var onModifyRunnable: ((DocumentRunnable) -> Void)?
@@ -6434,27 +6986,10 @@ final class LineNumberGutterView: NSView {
         isVisible: Bool,
         onSelect: @escaping (GitBlameLine) -> Void
     ) {
-        blameByLine = Dictionary(uniqueKeysWithValues: blameLines.map { ($0.line, $0) })
+        blameByLine = Dictionary(blameLines.map { ($0.line, $0) }, uniquingKeysWith: { _, latest in latest })
         isBlameVisible = isVisible
         onSelectBlame = onSelect
-        blameButtons.values.forEach { $0.removeFromSuperview() }
-        blameButtons = [:]
-        visibleBlameButtonLines = []
-        if isVisible {
-            for blame in blameLines {
-                let button = ClosureButton(title: "") { onSelect(blame) }
-                button.isBordered = false
-                button.isHidden = true
-                button.setAccessibilityElement(true)
-                button.setAccessibilityRole(.button)
-                button.setAccessibilityLabel(
-                    "Line \(blame.line + 1): \(blame.date), \(blame.authorName)"
-                )
-                button.toolTip = "\(blame.authorName) · \(blame.date) · \(blame.commitHash.prefix(8))"
-                addSubview(button)
-                blameButtons[blame.line] = button
-            }
-        }
+        hideAllBlameButtons()
         layoutBlameButtons()
         needsDisplay = true
     }
@@ -6467,6 +7002,24 @@ final class LineNumberGutterView: NSView {
         foldRegions = regions
         collapsedFoldIDs = collapsedIDs
         onToggleFold = onToggle
+        let source = (textView?.string ?? "") as NSString
+        cachedHiddenLines = EditorFoldVisibility.hiddenLines(
+            in: source,
+            regions: regions,
+            collapsedIDs: collapsedIDs
+        )
+        let collapsedIntervals: [(startLine: Int, endLine: Int, id: String)] = regions
+            .filter { collapsedIDs.contains($0.id) }
+            .map { ($0.startLine, $0.endLine, $0.id) }
+        cachedVisibleFoldRegions = regions
+            .filter { region in
+                !collapsedIntervals.contains { parent in
+                    parent.id != region.id
+                        && region.startLine > parent.startLine
+                        && region.startLine <= parent.endLine
+                }
+            }
+            .sorted { $0.startLine < $1.startLine }
         foldIndicatorOpacities = foldIndicatorOpacities.filter { opacity in
             regions.contains { $0.id == opacity.key }
         }
@@ -6484,6 +7037,7 @@ final class LineNumberGutterView: NSView {
         onSelect: @escaping (JavaImplementationMarker) -> Void
     ) {
         implementationMarkers = markers
+        implementationMarkersByLine = Dictionary(grouping: markers, by: \.line)
         onSelectImplementation = onSelect
         needsDisplay = true
     }
@@ -6495,6 +7049,7 @@ final class LineNumberGutterView: NSView {
         onModify: @escaping (DocumentRunnable) -> Void
     ) {
         runnableMarkers = markers
+        runnableMarkersByLine = Dictionary(grouping: markers, by: \.line)
         onRunRunnable = onRun
         onDebugRunnable = onDebug
         onModifyRunnable = onModify
@@ -6555,6 +7110,26 @@ final class LineNumberGutterView: NSView {
         needsDisplay = true
     }
 
+    private func dequeueBlameButton(for blame: GitBlameLine) -> ClosureButton {
+        let button: ClosureButton
+        if let recycled = blameButtonPool.popLast() {
+            button = recycled
+        } else {
+            button = ClosureButton(title: "") {}
+            button.isBordered = false
+            button.setAccessibilityElement(true)
+            button.setAccessibilityRole(.button)
+            addSubview(button)
+        }
+        let selectHandler = onSelectBlame
+        button.handler = { selectHandler?(blame) }
+        button.setAccessibilityLabel(
+            "Line \(blame.line + 1): \(blame.date), \(blame.authorName)"
+        )
+        button.toolTip = "\(blame.authorName) · \(blame.date) · \(blame.commitHash.prefix(8))"
+        return button
+    }
+
     private func layoutBlameButtons() {
         guard isBlameVisible,
               let textView,
@@ -6577,49 +7152,48 @@ final class LineNumberGutterView: NSView {
             return
         }
         let firstVisibleLine = visibleLines.lowerBound
-        let hiddenLines = EditorFoldVisibility.hiddenLines(
-            in: source,
-            regions: foldRegions,
-            collapsedIDs: collapsedFoldIDs
-        )
-        var newlyVisibleLines: Set<Int> = []
+        let hiddenLines = cachedHiddenLines
+        var nextActiveButtons: [Int: ClosureButton] = [:]
         var accessibilityButtons: [NSButton] = []
         for line in visibleLines {
             guard !hiddenLines.contains(line),
-                  let button = blameButtons[line],
+                  let blame = blameByLine[line],
                   showsBlameMetadata(line: line, firstVisibleLine: firstVisibleLine) else { continue }
             let characterIndex = characterOffset(forLine: line, in: source)
-            guard characterIndex < source.length else {
-                button.isHidden = true
-                continue
-            }
+            guard characterIndex < source.length else { continue }
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: characterIndex)
+            guard glyphIndex < layoutManager.numberOfGlyphs else { continue }
             let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
             let y = lineRect.minY + textView.textContainerOrigin.y - visibleRect.minY
-            button.frame = NSRect(
+            let frame = NSRect(
                 x: 0,
                 y: y,
                 width: EditorLayoutMetrics.blameMetadataWidth,
                 height: max(16, lineRect.height)
             )
-            button.isHidden = !button.frame.intersects(bounds)
-            if !button.isHidden {
-                newlyVisibleLines.insert(line)
-                accessibilityButtons.append(button)
-            }
+            guard frame.intersects(bounds) else { continue }
+            let button = activeBlameButtons.removeValue(forKey: line) ?? dequeueBlameButton(for: blame)
+            let selectHandler = onSelectBlame
+            button.handler = { selectHandler?(blame) }
+            button.frame = frame
+            button.isHidden = false
+            nextActiveButtons[line] = button
+            accessibilityButtons.append(button)
         }
-        for line in visibleBlameButtonLines.subtracting(newlyVisibleLines) {
-            blameButtons[line]?.isHidden = true
+        for (_, unused) in activeBlameButtons {
+            unused.isHidden = true
+            blameButtonPool.append(unused)
         }
-        visibleBlameButtonLines = newlyVisibleLines
+        activeBlameButtons = nextActiveButtons
         setAccessibilityChildren(accessibilityButtons.sorted { $0.frame.minY < $1.frame.minY })
     }
 
     private func hideAllBlameButtons() {
-        for line in visibleBlameButtonLines {
-            blameButtons[line]?.isHidden = true
+        for (_, button) in activeBlameButtons {
+            button.isHidden = true
+            blameButtonPool.append(button)
         }
-        visibleBlameButtonLines = []
+        activeBlameButtons.removeAll(keepingCapacity: true)
         setAccessibilityChildren([])
     }
 
@@ -6723,11 +7297,7 @@ final class LineNumberGutterView: NSView {
                 .reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
         var lineNumber = firstLine + 1
         let maxGlyph = min(NSMaxRange(glyphRange), layoutManager.numberOfGlyphs)
-        let hiddenLines = EditorFoldVisibility.hiddenLines(
-            in: text,
-            regions: foldRegions,
-            collapsedIDs: collapsedFoldIDs
-        )
+        let hiddenLines = cachedHiddenLines
 
         while glyphIndex < maxGlyph {
             let characterIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
@@ -6786,11 +7356,10 @@ final class LineNumberGutterView: NSView {
                           canAddDebugBreakpoint?(lineNumber - 1) == true {
                     drawDebugBreakpointHover(y: y, height: lineRect.height)
                 } else {
-                    let runnableMarkers = runnableMarkers.filter { $0.line == lineNumber }
-                    if !runnableMarkers.isEmpty {
+                    if let lineRunnables = runnableMarkersByLine[lineNumber], !lineRunnables.isEmpty {
                         drawRunnableMarker(y: y, height: lineRect.height)
                     }
-                    let markers = implementationMarkers.filter { $0.line == lineNumber - 1 }
+                    let markers = implementationMarkersByLine[lineNumber - 1] ?? []
                     for marker in markers {
                         drawImplementationMarker(
                             marker,
@@ -6825,8 +7394,9 @@ final class LineNumberGutterView: NSView {
             lineNumber += 1
         }
 
+        let lastVisibleLine = max(firstLine, lineNumber - 1)
         drawFoldIndicators(
-            in: foldRegions,
+            visibleLineRange: firstLine...lastVisibleLine,
             source: text,
             visibleRect: visibleRect,
             layoutManager: layoutManager
@@ -6857,21 +7427,32 @@ final class LineNumberGutterView: NSView {
     }
 
     private func drawFoldIndicators(
-        in regions: [JavaFoldRegion],
+        visibleLineRange: ClosedRange<Int>,
         source: NSString,
         visibleRect: NSRect,
         layoutManager: NSLayoutManager
     ) {
+        let regions = cachedVisibleFoldRegions
         guard !regions.isEmpty else { return }
-        for region in regions {
-            let isHiddenByParent = regions.contains { parent in
-                parent.id != region.id &&
-                    collapsedFoldIDs.contains(parent.id) &&
-                    region.startLine > parent.startLine &&
-                    region.startLine <= parent.endLine
+        // Binary-search the first fold region whose startLine >= visibleLineRange.lowerBound
+        // so non-contiguous layout is never forced past the visible viewport.
+        var low = 0
+        var high = regions.count
+        while low < high {
+            let mid = (low + high) / 2
+            if regions[mid].startLine < visibleLineRange.lowerBound {
+                low = mid + 1
+            } else {
+                high = mid
             }
-            guard !isHiddenByParent else { continue }
-
+        }
+        var index = low
+        while index < regions.count {
+            let region = regions[index]
+            if region.startLine > visibleLineRange.upperBound {
+                break
+            }
+            index += 1
             let characterIndex = characterOffset(forLine: region.startLine, in: source)
             guard characterIndex < source.length else { continue }
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: characterIndex)
@@ -7601,13 +8182,13 @@ final class CodeVisionOverlayController {
         guard !hints.isEmpty,
               let textView, let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
-        layoutManager.ensureLayout(for: textContainer)
         let source = textView.string as NSString
 
         for hint in hints {
             let lineStart = characterOffset(forLine: hint.line, in: source)
             let lineRange = source.lineRange(for: NSRange(location: min(lineStart, source.length), length: 0))
             guard lineRange.length > 0 else { continue }
+            layoutManager.ensureLayout(forCharacterRange: lineRange)
             var contentEnd = NSMaxRange(lineRange)
             while contentEnd > lineRange.location {
                 let character = source.character(at: contentEnd - 1)
@@ -7781,11 +8362,11 @@ final class DebugInlineValueOverlayController {
               let textView,
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
-        layoutManager.ensureLayout(for: textContainer)
         let source = textView.string as NSString
         let lineStart = characterOffset(forLine: line, in: source)
         guard lineStart < source.length else { return }
         let lineRange = source.lineRange(for: NSRange(location: lineStart, length: 0))
+        layoutManager.ensureLayout(forCharacterRange: lineRange)
         var contentEnd = NSMaxRange(lineRange)
         while contentEnd > lineRange.location {
             let character = source.character(at: contentEnd - 1)
@@ -7859,7 +8440,7 @@ private final class DebugInlineValueLabel: NSTextField {
 
 @MainActor
 private final class ClosureButton: NSButton {
-    private let handler: () -> Void
+    var handler: () -> Void
 
     init(title: String, action: @escaping () -> Void) {
         handler = action

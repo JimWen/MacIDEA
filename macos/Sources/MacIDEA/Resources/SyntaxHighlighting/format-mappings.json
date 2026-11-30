@@ -16,13 +16,14 @@
     {
       "id": "json",
       "displayName": "JSON",
-      "fileExtensions": ["json"],
+      "fileExtensions": ["json", "jsonc", "json5", "jsonl", "arb", "geojson"],
       "adapter": "json"
     },
     {
       "id": "toml",
       "displayName": "TOML",
       "fileExtensions": ["toml"],
+      "fileNames": ["Cargo.lock"],
       "adapter": "toml"
     },
     {
@@ -35,7 +36,7 @@
     {
       "id": "xml",
       "displayName": "XML",
-      "fileExtensions": ["xml"],
+      "fileExtensions": ["xml", "svg", "plist", "xsd", "pom", "xhtml", "wsdl", "xsl", "xslt", "xaml", "csproj"],
       "adapter": "xml"
     },
     {

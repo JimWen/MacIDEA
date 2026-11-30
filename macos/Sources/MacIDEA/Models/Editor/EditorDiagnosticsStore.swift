@@ -12,6 +12,19 @@ final class EditorDiagnosticsStore: ObservableObject {
         diagnosticsByURL = diagnostics
     }
 
+    func replaceDiagnostics(for url: URL, diagnostics: [EditorDiagnostic]) {
+        let normalized = url.standardizedFileURL
+        var next = diagnosticsByURL
+        if diagnostics.isEmpty {
+            guard next[normalized] != nil else { return }
+            next.removeValue(forKey: normalized)
+        } else {
+            guard next[normalized] != diagnostics else { return }
+            next[normalized] = diagnostics
+        }
+        diagnosticsByURL = next
+    }
+
     func reset() {
         replace([:])
     }

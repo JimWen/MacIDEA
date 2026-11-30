@@ -75,6 +75,9 @@ enum JavaFoldKind: String, Hashable {
     case method
     case block
     case comment
+    case object
+    case array
+    case element
 }
 
 struct JavaFoldRegion: Identifiable, Hashable {
@@ -82,6 +85,21 @@ struct JavaFoldRegion: Identifiable, Hashable {
     let startLine: Int
     let endLine: Int
     let hiddenRange: NSRange
+    let summary: String?
+
+    init(
+        kind: JavaFoldKind,
+        startLine: Int,
+        endLine: Int,
+        hiddenRange: NSRange,
+        summary: String? = nil
+    ) {
+        self.kind = kind
+        self.startLine = startLine
+        self.endLine = endLine
+        self.hiddenRange = hiddenRange
+        self.summary = summary
+    }
 
     var id: String { "\(kind.rawValue):\(startLine):\(endLine)" }
 }

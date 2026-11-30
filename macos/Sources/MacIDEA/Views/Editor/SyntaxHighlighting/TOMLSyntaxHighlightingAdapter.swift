@@ -145,6 +145,24 @@ enum TOMLSyntaxHighlightingAdapter {
                     target: lineRange
                 )
                 multilineDelimiter = stringTokens.unclosedMultilineDelimiter
+            } else if bodyRange.length > 0 {
+                // Highlight continuation lines inside multiline arrays or inline tables.
+                let stringTokens = stringTokenRanges(in: source, range: bodyRange)
+                for stringRange in stringTokens.ranges {
+                    addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
+                }
+                applyUnquoted(numberExpression, color: palette.number, source: source, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(dateExpression, color: palette.number, source: source, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(booleanExpression, color: palette.keyword, source: source, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
+                applyInlineProperties(
+                    in: bodyRange,
+                    source: source,
+                    storage: storage,
+                    palette: palette,
+                    excluding: stringTokens.ranges,
+                    target: lineRange
+                )
+                multilineDelimiter = stringTokens.unclosedMultilineDelimiter
             }
 
             if let commentLocation {
@@ -325,6 +343,24 @@ enum TOMLSyntaxHighlightingAdapter {
               source.character(at: trimmed.location) == 91,
               source.character(at: NSMaxRange(trimmed) - 1) == 93 else {
             return nil
+        }
+        // Reject array literals like `["a", "b"]` or `[1, 2]` that contain commas or '=' outside quotes.
+        var cursor = trimmed.location + 1
+        let innerEnd = NSMaxRange(trimmed) - 1
+        var inSingle = false
+        var inDouble = false
+        while cursor < innerEnd {
+            let ch = source.character(at: cursor)
+            if ch == 92 && inDouble && cursor + 1 < innerEnd {
+                cursor += 2
+                continue
+            }
+            if ch == 34 && !inSingle { inDouble.toggle() }
+            else if ch == 39 && !inDouble { inSingle.toggle() }
+            else if !inSingle && !inDouble && (ch == 44 || ch == 61) {
+                return nil
+            }
+            cursor += 1
         }
         return trimmed
     }
