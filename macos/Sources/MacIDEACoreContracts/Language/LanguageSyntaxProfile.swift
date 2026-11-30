@@ -611,6 +611,7 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
     private let builtInByID: [String: LanguageSyntaxProfile]
     private let builtInEnrichmentsByID: [String: LanguageSyntaxEnrichment]
     private var pluginOverridesByID: [String: LanguageSyntaxProfile] = [:]
+    private var knownPluginProfilesByID: [String: LanguageSyntaxProfile] = [:]
     private var pluginEnrichmentsByID: [String: LanguageSyntaxEnrichment] = [:]
     private var disabledLanguageIDs: Set<String> = []
     private var _revision: UInt64 = 0
@@ -640,6 +641,7 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
         lock.withLock {
             disabledLanguageIDs.remove(profile.languageID)
             pluginOverridesByID[profile.languageID] = profile
+            knownPluginProfilesByID[profile.languageID] = profile
             if let enrichment {
                 pluginEnrichmentsByID[profile.languageID] = enrichment
             }
@@ -685,6 +687,61 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             disabledLanguageIDs.contains(languageID.lowercased())
         }
     }
+
+    /// Returns true when the owning language plugin for a given file name or
+    /// extension has been explicitly disabled, ensuring disabling a declarative
+    /// language pack suppresses highlighting even when a generic fallback exists.
+    public func isFileDisabled(fileName: String?, fileExtension: String) -> Bool {
+        let normalizedName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let normalizedExt = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return lock.withLock {
+            guard !disabledLanguageIDs.isEmpty else { return false }
+            for disabledID in disabledLanguageIDs {
+                if let profile = knownPluginProfilesByID[disabledID] ?? builtInByID[disabledID] {
+                    if !normalizedName.isEmpty && profile.fileNames.contains(normalizedName) {
+                        return true
+                    }
+                    if !normalizedExt.isEmpty && profile.fileExtensions.contains(normalizedExt) {
+                        return true
+                    }
+                }
+                if let fallbackExts = Self.fallbackExtensionsByLanguageID[disabledID],
+                   !normalizedExt.isEmpty,
+                   fallbackExts.contains(normalizedExt) {
+                    return true
+                }
+                if let fallbackNames = Self.fallbackFileNamesByLanguageID[disabledID],
+                   !normalizedName.isEmpty,
+                   fallbackNames.contains(normalizedName) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    private static let fallbackExtensionsByLanguageID: [String: Set<String>] = [
+        "html": ["html", "htm", "xhtml"],
+        "css": ["css", "scss", "sass", "less"],
+        "vue": ["vue"],
+        "svelte": ["svelte"],
+        "json": ["json", "jsonc", "json5"],
+        "toml": ["toml"],
+        "xml": ["xml", "xsd", "wsdl", "pom", "plist", "svg"],
+        "markdown": ["md", "markdown", "mdx"],
+        "sql": ["sql", "ddl", "dml"],
+        "dockerfile": ["dockerfile"],
+        "terraform": ["tf", "tfvars", "hcl"],
+        "graphql": ["graphql", "gql"],
+        "protobuf": ["proto"]
+    ]
+
+    private static let fallbackFileNamesByLanguageID: [String: Set<String>] = [
+        "dockerfile": ["dockerfile", "containerfile"],
+        "toml": ["cargo.toml", "pyproject.toml"]
+    ]
 
     public var allProfiles: [LanguageSyntaxProfile] {
         lock.withLock {

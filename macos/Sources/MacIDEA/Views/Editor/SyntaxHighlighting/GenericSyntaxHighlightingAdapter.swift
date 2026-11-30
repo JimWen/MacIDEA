@@ -16,6 +16,7 @@ enum GenericSyntaxHighlightingAdapter {
     private enum LexerState: Equatable {
         case normal
         case blockComment(depth: Int)
+        case customBlockComment
         case backtickString
         case tripleDoubleString
         case tripleSingleString
@@ -26,6 +27,7 @@ enum GenericSyntaxHighlightingAdapter {
             switch self {
             case .normal: return "n"
             case .blockComment(let depth): return "bc:\(depth)"
+            case .customBlockComment: return "cbc"
             case .backtickString: return "bt"
             case .tripleDoubleString: return "td"
             case .tripleSingleString: return "ts"
@@ -36,6 +38,7 @@ enum GenericSyntaxHighlightingAdapter {
 
         init?(encoded: String) {
             if encoded == "n" { self = .normal; return }
+            if encoded == "cbc" { self = .customBlockComment; return }
             if encoded == "bt" { self = .backtickString; return }
             if encoded == "td" { self = .tripleDoubleString; return }
             if encoded == "ts" { self = .tripleSingleString; return }
@@ -191,6 +194,25 @@ enum GenericSyntaxHighlightingAdapter {
                 paint(palette.comment, range: NSRange(location: start, length: cursor - start), to: storage)
                 continue
 
+            case .customBlockComment:
+                let start = cursor
+                let closeUnits: [unichar] = Array((profile.blockCommentEnd ?? "").utf16)
+                if closeUnits.isEmpty {
+                    cursor = limit
+                    state = .normal
+                } else {
+                    while cursor < limit {
+                        if matchesUnits(closeUnits, in: source, at: cursor, limit: limit) {
+                            cursor += closeUnits.count
+                            state = .normal
+                            break
+                        }
+                        cursor += 1
+                    }
+                }
+                paint(palette.comment, range: NSRange(location: start, length: cursor - start), to: storage)
+                continue
+
             case .backtickString:
                 let start = cursor
                 while cursor < limit {
@@ -266,6 +288,22 @@ enum GenericSyntaxHighlightingAdapter {
             }
 
             let ch = source.character(at: cursor)
+
+            // Custom block comment delimiters such as HTML/XML `<!-- ... -->`
+            if let customStart = profile.blockCommentStart,
+               let customEnd = profile.blockCommentEnd,
+               !customStart.isEmpty,
+               !customEnd.isEmpty,
+               customStart != "/*" {
+                let openUnits = Array(customStart.utf16)
+                if matchesUnits(openUnits, in: source, at: cursor, limit: limit) {
+                    let start = cursor
+                    cursor += openUnits.count
+                    state = .customBlockComment
+                    paint(palette.comment, range: NSRange(location: start, length: openUnits.count), to: storage)
+                    continue
+                }
+            }
 
             // Line comments (`//` or `#`), compiler directives (`//go:...`), and doc comments (`///` / `//!`)
             if profile.supportsSlashComments, ch == 47, cursor + 1 < limit {
@@ -943,5 +981,20 @@ enum GenericSyntaxHighlightingAdapter {
             end -= 1
         }
         return NSRange(location: lineRange.location, length: end - lineRange.location)
+    }
+
+    private static func matchesUnits(
+        _ units: [unichar],
+        in source: NSString,
+        at offset: Int,
+        limit: Int
+    ) -> Bool {
+        guard !units.isEmpty, offset + units.count <= limit else { return false }
+        for idx in 0..<units.count {
+            if source.character(at: offset + idx) != units[idx] {
+                return false
+            }
+        }
+        return true
     }
 }

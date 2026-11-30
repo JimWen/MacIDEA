@@ -43,10 +43,20 @@ PLUGIN_ROOT=$(scripts/build-official-plugins.sh \
     --configuration debug \
     --triple "$TRIPLE")
 plugins=("$PLUGIN_ROOT"/*(/N))
+native_count=0
+declarative_count=0
 for plugin in "${plugins[@]}"; do
-    swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier "$plugin"
+    [[ -f "$plugin/plugin.json" ]] || continue
+    entrypoint_kind=$(/usr/bin/plutil -extract entrypoint.kind raw "$plugin/plugin.json")
+    if [[ "$entrypoint_kind" == "declarative" ]]; then
+        swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier --declarative "$plugin"
+        declarative_count=$((declarative_count + 1))
+    else
+        swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier "$plugin"
+        native_count=$((native_count + 1))
+    fi
 done
-print "Verified ${#plugins[@]} current official native plugin package(s)"
+print "Verified $native_count official native plugin package(s) and $declarative_count declarative language pack(s)"
 if [[ -n "$LEGACY_GO_PACKAGE" ]]; then
     # Use a separate process: old and new bundles share Objective-C class names.
     swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier \

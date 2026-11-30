@@ -77,17 +77,24 @@ final class MacNativePluginLoader {
                   Self.isSafeRelativePath(bundlePath) else {
                 throw NativePluginLoaderError.invalidBundlePath(manifest.id)
             }
-            let bundleURL = installed.packageURL
-                .appendingPathComponent(bundlePath)
+            let canonicalPackageURL = installed.packageURL
+                .resolvingSymlinksInPath()
                 .standardizedFileURL
-            guard bundleURL.path.hasPrefix(installed.packageURL.standardizedFileURL.path + "/") else {
+            let bundleURL = canonicalPackageURL
+                .appendingPathComponent(bundlePath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            guard bundleURL.path.hasPrefix(canonicalPackageURL.path + "/") else {
                 throw NativePluginLoaderError.invalidBundlePath(manifest.id)
             }
             let principalClass: AnyClass = try codeLoader.principalClass(at: bundleURL)
             guard let entrypointType = principalClass as? MacIDEAPluginEntrypoint.Type else {
                 throw NativePluginLoaderError.invalidPrincipalClass(manifest.id)
             }
-            let factories = try entrypointType.init().moduleFactories(context: hostContext).sorted {
+            let scopedContext = PluginHostContext(
+                resolver: ScopedPluginHostServiceResolver(pluginID: manifest.id, base: hostContext)
+            )
+            let factories = try entrypointType.init().moduleFactories(context: scopedContext).sorted {
                 $0.manifest.id < $1.manifest.id
             }
             let declarations = manifest.modules.sorted { $0.manifest.id < $1.manifest.id }

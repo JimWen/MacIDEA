@@ -133,6 +133,24 @@ final class MacServiceContainer {
         pluginHostServices.register(languageExecutionHost, for: .languageExecution)
         let languageProjectToolHost = MacLanguageProjectToolHost(registry: processRegistry)
         pluginHostServices.register(languageProjectToolHost, for: .languageProjectTools)
+        let pluginPackageResources = MacPluginPackageResourceService(fileStorage: fileStorage)
+        pluginHostServices.register(pluginPackageResources, for: .packageResourcesV1)
+        let pluginSidecarService = MacPluginSidecarService(
+            processRunner: processRunner,
+            resources: pluginPackageResources
+        )
+        pluginHostServices.register(pluginSidecarService, for: .sidecarV1)
+        let pluginStorageService = MacPluginStorageService(fileStorage: fileStorage)
+        pluginHostServices.register(pluginStorageService, for: .storageV1)
+        let pluginSecretsService = MacPluginSecretsService(
+            secureStore: MacKeychainSecureStore(
+                service: "app.macidea.desktop.plugins",
+                legacyStore: secureStore
+            )
+        )
+        pluginHostServices.register(pluginSecretsService, for: .secretsV1)
+        let pluginUIFeedback = MacPluginUIFeedbackService(platformUI: platformUI)
+        pluginHostServices.register(pluginUIFeedback, for: .uiFeedbackV1)
         let databaseSidecarURL = MacDatabaseSidecarLocator(fileStorage: fileStorage).executableURL()
         let moduleStore = providedModuleStore ?? MacModuleConfigurationStore(store: store)
         let moduleRuntime = ModuleRuntime(
@@ -147,7 +165,8 @@ final class MacServiceContainer {
             nativeLoader: MacNativePluginLoader(
                 hostContext: PluginHostContext(resolver: pluginHostServices)
             ),
-            runtimeRecovery: pluginRuntimeRecovery
+            runtimeRecovery: pluginRuntimeRecovery,
+            packageResourceService: pluginPackageResources
         ).load(policy: MacPluginLoadPolicy(
             configurationStore: moduleStore,
             recoveryStore: moduleStore,
@@ -227,7 +246,9 @@ final class MacServiceContainer {
         // manifests below contribute factories; keeping static ownership here
         // prevents the host from silently restoring its legacy process path.
         let installedPluginManifests = pluginStartup.installedManifests
+        let installedLanguageIDs = Set(pluginStartup.installedLanguageSupports.map(\.id))
         let installedLanguageSupports = BundledLanguagePluginCatalog.languageSupports
+            .filter { !installedLanguageIDs.contains($0.id) }
             + pluginStartup.installedLanguageSupports
         let languageProviderCatalogSource = PluginLanguageProviderCatalogSource(
             base: rustLanguageProviderCatalogSource,

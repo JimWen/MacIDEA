@@ -163,6 +163,12 @@ enum SyntaxHighlighter {
             .foregroundColor: palette.text
         ], range: target)
 
+        if LanguageSyntaxProfileRegistry.shared.isFileDisabled(fileName: fileName, fileExtension: fileExtension)
+            || (format.map { LanguageSyntaxProfileRegistry.shared.isLanguageDisabled($0.id) } ?? false) {
+            storage.endEditing()
+            return
+        }
+
         switch adapter {
         case .config:
             ConfigSyntaxHighlightingAdapter.apply(to: storage, palette: palette, range: target)

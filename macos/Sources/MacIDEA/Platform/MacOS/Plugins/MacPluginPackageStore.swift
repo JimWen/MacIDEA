@@ -478,7 +478,8 @@ final class MacPluginPackageStore {
         at packageURL: URL,
         manifest: PluginManifest
     ) throws -> [LoadedSyntaxDefinition] {
-        let packageRoot = packageURL.standardizedFileURL.path + "/"
+        let canonicalPackageRoot = packageURL.resolvingSymlinksInPath().standardizedFileURL
+        let packageRoot = canonicalPackageRoot.path + "/"
         let decoder = JSONDecoder()
         var definitions: [LoadedSyntaxDefinition] = []
         for support in manifest.languageSupports ?? [] {
@@ -488,7 +489,10 @@ final class MacPluginPackageStore {
                   !relativePath.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
                 throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, relativePath)
             }
-            let fileURL = packageURL.appendingPathComponent(relativePath).standardizedFileURL
+            let fileURL = canonicalPackageRoot
+                .appendingPathComponent(relativePath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
             guard fileURL.path.hasPrefix(packageRoot) else {
                 throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, relativePath)
             }
@@ -543,17 +547,62 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
               !relativePath.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
             throw PluginPackageStoreError.invalidBundlePath(manifest.id)
         }
-        let pluginBundleURL = packageURL.appendingPathComponent(relativePath).standardizedFileURL
-        guard pluginBundleURL.path.hasPrefix(packageURL.standardizedFileURL.path + "/") else {
+        let canonicalPackageRoot = packageURL.resolvingSymlinksInPath().standardizedFileURL
+        let pluginBundleURL = canonicalPackageRoot
+            .appendingPathComponent(relativePath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        guard pluginBundleURL.path.hasPrefix(canonicalPackageRoot.path + "/") else {
             throw PluginPackageStoreError.invalidBundlePath(manifest.id)
         }
-        let pluginCode = try staticCode(at: pluginBundleURL)
+        try Self.verifyCodeObject(at: pluginBundleURL)
+        try verifyDeclaredSidecars(in: canonicalPackageRoot, manifest: manifest)
+    }
+
+    static func verifySidecarExecutable(at executableURL: URL) throws {
+        try verifyCodeObject(at: executableURL.resolvingSymlinksInPath().standardizedFileURL)
+    }
+
+    private func verifyDeclaredSidecars(in canonicalPackageRoot: URL, manifest: PluginManifest) throws {
+        let sidecarsManifestURL = canonicalPackageRoot
+            .appendingPathComponent("sidecars.json")
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        guard FileManager.default.fileExists(atPath: sidecarsManifestURL.path) else { return }
+        guard sidecarsManifestURL.path.hasPrefix(canonicalPackageRoot.path + "/") else {
+            throw PluginPackageStoreError.invalidBundlePath(manifest.id)
+        }
+        struct SidecarList: Decodable {
+            struct Entry: Decodable { let executable: String }
+            let sidecars: [Entry]
+        }
+        let data = try Data(contentsOf: sidecarsManifestURL)
+        let decoded = try JSONDecoder().decode(SidecarList.self, from: data)
+        for entry in decoded.sidecars {
+            let name = entry.executable
+            guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." else {
+                throw PluginPackageStoreError.invalidBundlePath(manifest.id)
+            }
+            let executableURL = canonicalPackageRoot
+                .appendingPathComponent("bin/\(name)")
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            guard executableURL.path.hasPrefix(canonicalPackageRoot.path + "/bin/"),
+                  FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+                throw PluginPackageStoreError.invalidBundlePath(manifest.id)
+            }
+            try Self.verifyCodeObject(at: executableURL)
+        }
+    }
+
+    private static func verifyCodeObject(at targetURL: URL) throws {
+        let pluginCode = try staticCode(at: targetURL)
         let hostCode = try staticCode(at: Bundle.main.bundleURL)
         let validationFlags = SecCSFlags(
             rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSStrictValidate)
         )
         guard SecStaticCodeCheckValidity(pluginCode, validationFlags, nil) == errSecSuccess else {
-            throw PluginPackageStoreError.invalidCodeSignature(pluginBundleURL)
+            throw PluginPackageStoreError.invalidCodeSignature(targetURL)
         }
         let pluginTeam = try teamIdentifier(for: pluginCode)
         let hostTeam = try teamIdentifier(for: hostCode)
@@ -563,15 +612,15 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
             }
             return
         }
-        let hostBundlePath = Bundle.main.bundleURL.standardizedFileURL.path + "/"
+        let hostBundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         guard pluginTeam == nil,
               hostTeam == nil,
-              pluginBundleURL.path.hasPrefix(hostBundlePath) else {
+              targetURL.path.hasPrefix(hostBundlePath) else {
             throw PluginPackageStoreError.signingTeamMismatch
         }
     }
 
-    private func staticCode(at url: URL) throws -> SecStaticCode {
+    private static func staticCode(at url: URL) throws -> SecStaticCode {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
               let code else {
@@ -580,7 +629,7 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
         return code
     }
 
-    private func teamIdentifier(for code: SecStaticCode) throws -> String? {
+    private static func teamIdentifier(for code: SecStaticCode) throws -> String? {
         var information: CFDictionary?
         guard SecCodeCopySigningInformation(code, [], &information) == errSecSuccess,
               let values = information as? [CFString: Any] else {

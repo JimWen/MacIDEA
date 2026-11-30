@@ -110,21 +110,18 @@ struct PluginManagementView: View {
                     ForEach(listContent.standalonePlugins) { plugin in
                         pluginRow(plugin)
                     }
-                    if !listContent.installedLanguagePlugins.isEmpty {
-                        HStack {
-                            Text(LocalizedStringKey("Official Language Bundles"))
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(MacIDEATheme.secondaryText)
-                            Spacer()
-                            Text("\(listContent.installedLanguagePlugins.count)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(MacIDEATheme.tertiaryText)
+                    if !listContent.officialLanguageBundles.isEmpty {
+                        sectionHeader(
+                            title: "Official Language Bundles",
+                            count: listContent.officialLanguageBundles.count
+                        )
+                        ForEach(listContent.officialLanguageBundles) { plugin in
+                            pluginRow(plugin)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(MacIDEATheme.raised.opacity(0.55))
-
-                        ForEach(listContent.installedLanguagePlugins) { plugin in
+                    }
+                    ForEach(listContent.declarativeLanguageSections) { section in
+                        sectionHeader(title: section.title, count: section.plugins.count)
+                        ForEach(section.plugins) { plugin in
                             pluginRow(plugin)
                         }
                     }
@@ -141,6 +138,21 @@ struct PluginManagementView: View {
         }
         .frame(width: 320)
         .macideaWorkbenchSurface(MacIDEATheme.sidebar)
+    }
+
+    private func sectionHeader(title: String, count: Int) -> some View {
+        HStack {
+            Text(LocalizedStringKey(title))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+            Spacer()
+            Text("\(count)")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(MacIDEATheme.tertiaryText)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(MacIDEATheme.raised.opacity(0.55))
     }
 
     private var languageExtensionsDisclosure: some View {
@@ -499,9 +511,17 @@ struct PluginManagementView: View {
     }
 }
 
+struct PluginManagementCategorySection: Identifiable {
+    let id: String
+    let title: String
+    let plugins: [PluginManagementSnapshot]
+}
+
 struct PluginManagementListContent {
     let standalonePlugins: [PluginManagementSnapshot]
     let installedLanguagePlugins: [PluginManagementSnapshot]
+    let officialLanguageBundles: [PluginManagementSnapshot]
+    let declarativeLanguageSections: [PluginManagementCategorySection]
     let languageExtensions: [PluginManagementSnapshot]
 
     init(plugins: [PluginManagementSnapshot]) {
@@ -513,6 +533,40 @@ struct PluginManagementListContent {
                 && (plugin.manifest.entrypoint.kind == .nativeBundle
                     || plugin.manifest.entrypoint.kind == .declarative)
         }
+        officialLanguageBundles = installedLanguagePlugins.filter {
+            $0.manifest.entrypoint.kind == .nativeBundle
+        }
+        let declarative = installedLanguagePlugins.filter {
+            $0.manifest.entrypoint.kind == .declarative
+        }
+        let orderedCategories: [(id: String, title: String)] = [
+            ("web-language", "Web & Frontend"),
+            ("config-language", "Config & Markup"),
+            ("devops-language", "Data & DevOps"),
+            ("language-pack", "Language Packs")
+        ]
+        var sections: [PluginManagementCategorySection] = []
+        var consumedIDs: Set<PluginID> = []
+        for category in orderedCategories {
+            let matching = declarative.filter { $0.manifest.metadata?.category == category.id }
+            if !matching.isEmpty {
+                sections.append(PluginManagementCategorySection(
+                    id: category.id,
+                    title: category.title,
+                    plugins: matching
+                ))
+                consumedIDs.formUnion(matching.map(\.id))
+            }
+        }
+        let otherDeclarative = declarative.filter { !consumedIDs.contains($0.id) }
+        if !otherDeclarative.isEmpty {
+            sections.append(PluginManagementCategorySection(
+                id: "other-declarative",
+                title: "Declarative Languages",
+                plugins: otherDeclarative
+            ))
+        }
+        declarativeLanguageSections = sections
         languageExtensions = plugins.filter { plugin in
             plugin.manifest.languageSupports?.isEmpty == false
                 && plugin.manifest.entrypoint.kind == .builtIn

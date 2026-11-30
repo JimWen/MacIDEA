@@ -54,17 +54,20 @@ final class MacPluginStartupLoader {
     private let nativeLoader: MacNativePluginLoader
     private let hostVersion: PluginVersion
     private let runtimeRecovery: MacPluginRuntimeRecoveryCoordinator?
+    private let packageResourceService: MacPluginPackageResourceService?
 
     init(
         packageStore: MacPluginPackageStore,
         nativeLoader: MacNativePluginLoader? = nil,
         hostVersion: PluginVersion = BuiltInPluginCatalog.hostVersion,
-        runtimeRecovery: MacPluginRuntimeRecoveryCoordinator? = nil
+        runtimeRecovery: MacPluginRuntimeRecoveryCoordinator? = nil,
+        packageResourceService: MacPluginPackageResourceService? = nil
     ) {
         self.packageStore = packageStore
         self.nativeLoader = nativeLoader ?? MacNativePluginLoader()
         self.hostVersion = hostVersion
         self.runtimeRecovery = runtimeRecovery
+        self.packageResourceService = packageResourceService
     }
 
     func load(policy: MacPluginLoadPolicy) -> MacPluginStartupResult {
@@ -127,6 +130,9 @@ final class MacPluginStartupLoader {
         var activeNativeManifests: [PluginManifest] = []
         var syntaxProfilesByPlugin: [PluginID: [LanguageSyntaxProfile]] = [:]
         var syntaxEnrichmentsByPlugin: [PluginID: [String: LanguageSyntaxEnrichment]] = [:]
+        for installed in scan.packages {
+            packageResourceService?.register(packageURL: installed.packageURL, for: installed.manifest.id)
+        }
         for installed in candidatePackages {
             if installed.manifest.entrypoint.kind == .declarative {
                 do {

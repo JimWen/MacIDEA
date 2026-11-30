@@ -1,0 +1,508 @@
+{
+  "schemaVersion": 1,
+  "packVersion": "0.3.1",
+  "hostCompatibility": {
+    "minimum": "0.3.1",
+    "maximumExclusive": "0.4.0"
+  },
+  "vendor": {
+    "id": "dev.macidea",
+    "displayName": "MacIDEA",
+    "signatureRequirement": "sameTeamAsHost"
+  },
+  "languages": [
+    {
+      "pluginID": "dev.macidea.plugin.html-support",
+      "displayName": "HTML Support",
+      "category": "web-language",
+      "iconSystemName": "globe",
+      "summary": "Declarative HTML syntax highlighting, tag/attribute keywords, and offline completion.",
+      "support": {
+        "id": "html",
+        "displayName": "HTML",
+        "fileExtensions": ["html", "htm", "xhtml"],
+        "fileNames": [],
+        "projectFileNames": ["index.html"]
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": false,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": null,
+        "blockCommentStart": "<!--",
+        "blockCommentEnd": "-->",
+        "keywords": [
+          "DOCTYPE", "html", "head", "body", "div", "span", "section", "article", "header", "footer",
+          "nav", "main", "aside", "form", "input", "button", "label", "select", "option", "textarea",
+          "table", "thead", "tbody", "tr", "th", "td", "ul", "ol", "li", "a", "img", "script", "style",
+          "link", "meta", "title", "template", "slot", "canvas", "svg", "video", "audio", "iframe"
+        ],
+        "builtinTypes": ["class", "id", "href", "src", "type", "name", "value", "rel", "alt", "role", "aria-label", "data-testid"],
+        "completionKeywords": [
+          "html", "head", "body", "div", "span", "section", "header", "footer", "nav", "main",
+          "form", "input", "button", "script", "style", "link", "meta", "template"
+        ]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.css-support",
+      "displayName": "CSS Support",
+      "category": "web-language",
+      "iconSystemName": "paintbrush.pointed.fill",
+      "summary": "Declarative CSS/SCSS/LESS syntax highlighting, properties, and offline completion.",
+      "support": {
+        "id": "css",
+        "displayName": "CSS",
+        "fileExtensions": ["css", "scss", "sass", "less"],
+        "fileNames": [],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": true,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": true,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "//",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": [
+          "important", "inherit", "initial", "unset", "revert", "none", "auto", "block", "inline",
+          "flex", "grid", "relative", "absolute", "fixed", "sticky", "solid", "dashed", "hidden",
+          "scroll", "visible", "center", "start", "end", "space-between", "and", "or", "not", "from", "to"
+        ],
+        "builtinTypes": [
+          "display", "position", "width", "height", "margin", "padding", "color", "background",
+          "background-color", "border", "border-radius", "font-size", "font-weight", "font-family",
+          "line-height", "gap", "flex-direction", "align-items", "justify-content", "grid-template-columns",
+          "z-index", "opacity", "overflow", "box-shadow", "transition", "transform", "cursor"
+        ],
+        "builtinFunctions": ["var", "calc", "min", "max", "clamp", "rgb", "rgba", "hsl", "hsla", "linear-gradient", "url", "repeat", "minmax"],
+        "completionKeywords": [
+          "display", "position", "flex", "grid", "margin", "padding", "color", "background",
+          "border", "border-radius", "font-size", "font-weight", "gap", "var", "calc"
+        ]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.vue-support",
+      "displayName": "Vue Support",
+      "category": "web-language",
+      "iconSystemName": "square.stack.3d.up.fill",
+      "summary": "Declarative Vue SFC syntax highlighting and composition API completion.",
+      "support": {
+        "id": "vue",
+        "displayName": "Vue",
+        "fileExtensions": ["vue"],
+        "fileNames": [],
+        "projectFileNames": ["nuxt.config.ts", "vue.config.js"]
+      },
+      "syntax": {
+        "supportsSlashComments": true,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": true,
+        "backtickAllowsEscape": true,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": true,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "//",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": [
+          "template", "script", "style", "setup", "scoped", "import", "export", "default",
+          "const", "let", "var", "function", "return", "async", "await", "if", "else", "for",
+          "v-if", "v-else", "v-for", "v-model", "v-bind", "v-on", "v-show", "v-slot", "true", "false", "null"
+        ],
+        "builtinFunctions": [
+          "ref", "reactive", "computed", "watch", "watchEffect", "onMounted", "onUnmounted",
+          "defineProps", "defineEmits", "defineExpose", "defineModel", "provide", "inject", "nextTick"
+        ],
+        "completionKeywords": [
+          "template", "script", "style", "ref", "reactive", "computed", "watch", "onMounted",
+          "defineProps", "defineEmits", "v-if", "v-for", "v-model"
+        ]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.svelte-support",
+      "displayName": "Svelte Support",
+      "category": "web-language",
+      "iconSystemName": "flame.fill",
+      "summary": "Declarative Svelte component syntax highlighting and runes completion.",
+      "support": {
+        "id": "svelte",
+        "displayName": "Svelte",
+        "fileExtensions": ["svelte"],
+        "fileNames": [],
+        "projectFileNames": ["svelte.config.js"]
+      },
+      "syntax": {
+        "supportsSlashComments": true,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": true,
+        "backtickAllowsEscape": true,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "//",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": [
+          "script", "style", "import", "export", "let", "const", "function", "return",
+          "async", "await", "if", "else", "each", "await", "then", "catch", "key", "snippet", "render",
+          "true", "false", "null", "undefined"
+        ],
+        "builtinFunctions": ["$state", "$derived", "$effect", "$props", "$bindable", "onMount", "onDestroy", "tick"],
+        "completionKeywords": ["script", "style", "$state", "$derived", "$effect", "$props", "onMount", "each"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.json-support",
+      "displayName": "JSON Support",
+      "category": "config-language",
+      "iconSystemName": "curlybraces.square.fill",
+      "summary": "Declarative JSON / JSONC / JSON5 syntax highlighting and toggleable format support.",
+      "support": {
+        "id": "json",
+        "displayName": "JSON",
+        "fileExtensions": ["json", "jsonc", "json5"],
+        "fileNames": [],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": true,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "//",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": ["true", "false", "null"],
+        "booleanLiterals": ["true", "false"],
+        "nullLiterals": ["null"],
+        "completionKeywords": ["true", "false", "null"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.toml-support",
+      "displayName": "TOML Support",
+      "category": "config-language",
+      "iconSystemName": "doc.badge.gearshape.fill",
+      "summary": "Declarative TOML configuration highlighting for Cargo.toml, pyproject.toml, and config files.",
+      "support": {
+        "id": "toml",
+        "displayName": "TOML",
+        "fileExtensions": ["toml"],
+        "fileNames": ["Cargo.toml", "pyproject.toml"],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": false,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": true,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": true,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": false,
+        "lineCommentPrefix": "#",
+        "blockCommentStart": null,
+        "blockCommentEnd": null,
+        "keywords": ["true", "false", "inf", "nan"],
+        "booleanLiterals": ["true", "false"],
+        "completionKeywords": ["true", "false"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.xml-support",
+      "displayName": "XML Support",
+      "category": "config-language",
+      "iconSystemName": "chevron.left.forwardslash.chevron.right",
+      "summary": "Declarative XML / XSD / PLIST / SVG highlighting and tag structure support.",
+      "support": {
+        "id": "xml",
+        "displayName": "XML",
+        "fileExtensions": ["xml", "xsd", "wsdl", "pom", "plist", "svg"],
+        "fileNames": [],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": false,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": null,
+        "blockCommentStart": "<!--",
+        "blockCommentEnd": "-->",
+        "keywords": ["xml", "version", "encoding", "xmlns", "xsi", "DOCTYPE", "CDATA", "true", "false"],
+        "completionKeywords": ["xml", "version", "encoding", "xmlns", "CDATA"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.markdown-support",
+      "displayName": "Markdown Support",
+      "category": "config-language",
+      "iconSystemName": "doc.richtext.fill",
+      "summary": "Declarative Markdown / MDX syntax highlighting and preview language registration.",
+      "support": {
+        "id": "markdown",
+        "displayName": "Markdown",
+        "fileExtensions": ["md", "markdown", "mdx"],
+        "fileNames": ["README.md", "CHANGELOG.md"],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": false,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": true,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": false,
+        "lineCommentPrefix": null,
+        "blockCommentStart": "<!--",
+        "blockCommentEnd": "-->",
+        "keywords": ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION", "mermaid", "json", "yaml", "go", "rust", "python", "bash", "sql"],
+        "completionKeywords": ["mermaid", "json", "yaml", "go", "rust", "python", "sql"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.sql-support",
+      "displayName": "SQL Support",
+      "category": "devops-language",
+      "iconSystemName": "cylinder.fill",
+      "summary": "Declarative SQL syntax highlighting, DDL/DML keywords, and offline completion.",
+      "support": {
+        "id": "sql",
+        "displayName": "SQL",
+        "fileExtensions": ["sql"],
+        "fileNames": [],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": true,
+        "supportsBacktickMultilineStrings": true,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "--",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": [
+          "SELECT", "FROM", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "ON",
+          "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC", "LIMIT", "OFFSET", "DISTINCT", "AS",
+          "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "ALTER", "DROP", "TABLE",
+          "INDEX", "VIEW", "DATABASE", "SCHEMA", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "NOT",
+          "NULL", "AND", "OR", "IN", "EXISTS", "BETWEEN", "LIKE", "ILIKE", "CASE", "WHEN", "THEN",
+          "ELSE", "END", "UNION", "ALL", "WITH", "RECURSIVE", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN",
+          "select", "from", "where", "join", "group", "order", "limit", "insert", "update", "delete",
+          "create", "table", "and", "or", "not", "null", "true", "false"
+        ],
+        "builtinTypes": ["INT", "INTEGER", "BIGINT", "SMALLINT", "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "VARCHAR", "CHAR", "TEXT", "BOOLEAN", "DATE", "TIMESTAMP", "JSON", "JSONB", "UUID", "BLOB"],
+        "builtinFunctions": ["COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "NULLIF", "NOW", "LOWER", "UPPER", "SUBSTRING", "CONCAT", "CAST", "ROW_NUMBER", "RANK"],
+        "completionKeywords": ["SELECT", "FROM", "WHERE", "LEFT JOIN", "GROUP BY", "ORDER BY", "LIMIT", "INSERT INTO", "UPDATE", "DELETE FROM", "CREATE TABLE", "WITH"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.dockerfile-support",
+      "displayName": "Dockerfile Support",
+      "category": "devops-language",
+      "iconSystemName": "shippingbox.fill",
+      "summary": "Declarative Dockerfile instruction highlighting and container build completion.",
+      "support": {
+        "id": "dockerfile",
+        "displayName": "Dockerfile",
+        "fileExtensions": ["dockerfile"],
+        "fileNames": ["Dockerfile"],
+        "projectFileNames": ["Dockerfile", "docker-compose.yml", "compose.yaml"]
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": false,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": true,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "#",
+        "blockCommentStart": null,
+        "blockCommentEnd": null,
+        "keywords": [
+          "FROM", "AS", "RUN", "CMD", "LABEL", "MAINTAINER", "EXPOSE", "ENV", "ADD", "COPY",
+          "ENTRYPOINT", "VOLUME", "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL"
+        ],
+        "completionKeywords": ["FROM", "WORKDIR", "COPY", "RUN", "ENV", "ARG", "EXPOSE", "USER", "ENTRYPOINT", "CMD", "HEALTHCHECK"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.terraform-support",
+      "displayName": "Terraform Support",
+      "category": "devops-language",
+      "iconSystemName": "square.3.layers.3d",
+      "summary": "Declarative Terraform / HCL syntax highlighting and infrastructure block completion.",
+      "support": {
+        "id": "terraform",
+        "displayName": "Terraform",
+        "fileExtensions": ["tf", "tfvars", "hcl"],
+        "fileNames": [],
+        "projectFileNames": ["main.tf", "terraform.tf"]
+      },
+      "syntax": {
+        "supportsSlashComments": true,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": true,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "#",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": [
+          "resource", "data", "variable", "output", "locals", "module", "provider", "terraform",
+          "required_providers", "backend", "dynamic", "content", "lifecycle", "for_each", "count",
+          "depends_on", "for", "in", "if", "true", "false", "null"
+        ],
+        "builtinTypes": ["string", "number", "bool", "list", "set", "map", "object", "tuple", "any"],
+        "builtinFunctions": ["merge", "lookup", "concat", "flatten", "format", "join", "split", "toset", "tolist", "tomap", "try", "coalesce", "jsonencode", "yamlencode", "file", "templatefile"],
+        "completionKeywords": ["resource", "data", "variable", "output", "locals", "module", "provider", "terraform", "for_each", "lifecycle"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.graphql-support",
+      "displayName": "GraphQL Support",
+      "category": "devops-language",
+      "iconSystemName": "point.3.connected.trianglepath.dotted",
+      "summary": "Declarative GraphQL schema and query syntax highlighting.",
+      "support": {
+        "id": "graphql",
+        "displayName": "GraphQL",
+        "fileExtensions": ["graphql", "gql"],
+        "fileNames": [],
+        "projectFileNames": []
+      },
+      "syntax": {
+        "supportsSlashComments": false,
+        "supportsBlockComments": false,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": true,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": true,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": true,
+        "singleQuoteAllowsEscape": false,
+        "lineCommentPrefix": "#",
+        "blockCommentStart": null,
+        "blockCommentEnd": null,
+        "keywords": [
+          "query", "mutation", "subscription", "fragment", "on", "type", "interface", "union",
+          "enum", "input", "scalar", "schema", "extend", "implements", "directive", "repeatable",
+          "true", "false", "null"
+        ],
+        "builtinTypes": ["ID", "String", "Int", "Float", "Boolean"],
+        "completionKeywords": ["query", "mutation", "subscription", "fragment", "type", "interface", "input", "enum", "scalar"]
+      }
+    },
+    {
+      "pluginID": "dev.macidea.plugin.protobuf-support",
+      "displayName": "Protocol Buffers Support",
+      "category": "devops-language",
+      "iconSystemName": "shippingbox.and.arrow.backward.fill",
+      "summary": "Declarative Protocol Buffers (.proto) syntax highlighting for gRPC services and messages.",
+      "support": {
+        "id": "protobuf",
+        "displayName": "Protocol Buffers",
+        "fileExtensions": ["proto"],
+        "fileNames": [],
+        "projectFileNames": ["buf.yaml", "buf.gen.yaml"]
+      },
+      "syntax": {
+        "supportsSlashComments": true,
+        "supportsBlockComments": true,
+        "supportsNestedBlockComments": false,
+        "supportsHashComments": false,
+        "supportsDashComments": false,
+        "supportsBacktickMultilineStrings": false,
+        "backtickAllowsEscape": false,
+        "supportsTripleQuotedStrings": false,
+        "supportsRustSyntax": false,
+        "supportsAtAnnotations": false,
+        "singleQuoteAllowsEscape": true,
+        "lineCommentPrefix": "//",
+        "blockCommentStart": "/*",
+        "blockCommentEnd": "*/",
+        "keywords": [
+          "syntax", "edition", "package", "import", "public", "weak", "option", "message", "enum",
+          "service", "rpc", "returns", "stream", "oneof", "map", "repeated", "optional", "required",
+          "reserved", "extensions", "extend", "to", "max", "true", "false"
+        ],
+        "builtinTypes": [
+          "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64",
+          "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes"
+        ],
+        "typeDeclarationKeywords": ["message", "enum", "service"],
+        "functionDeclarationKeywords": ["rpc"],
+        "completionKeywords": ["syntax", "package", "import", "option", "message", "enum", "service", "rpc", "returns", "repeated", "optional", "oneof", "map"]
+      }
+    }
+  ]
+}

@@ -55,10 +55,16 @@ if ! SWIFT_COMPILER=$(command -v swiftc); then
 fi
 
 mkdir -p "$OUTPUT_DIR"
-for stale_package in "$OUTPUT_DIR"/*(/N); do
-    [[ -f "$stale_package/plugin.json" ]] || continue
-    rm -rf "$stale_package"
-done
+if [[ -n "$PLUGIN_ID" ]]; then
+    if [[ -f "$OUTPUT_DIR/$PLUGIN_ID/plugin.json" ]]; then
+        rm -rf "$OUTPUT_DIR/$PLUGIN_ID"
+    fi
+else
+    for stale_package in "$OUTPUT_DIR"/*(/N); do
+        [[ -f "$stale_package/plugin.json" ]] || continue
+        rm -rf "$stale_package"
+    done
+fi
 matched=0
 for plugin_source in "$ROOT_DIR"/Plugins/mac/Official/*(/N); do
     manifest="$plugin_source/plugin.json"
@@ -112,8 +118,51 @@ for plugin_source in "$ROOT_DIR"/Plugins/mac/Official/*(/N); do
         "${source_files[@]}" \
         -o "$executable_dir/$executable_name"
 
+    if [[ -f "$plugin_source/sidecars.json" ]]; then
+        cp "$plugin_source/sidecars.json" "$package_dir/sidecars.json"
+        rust_target=$([[ "$TRIPLE" == "arm64-apple-macosx" ]] && print "aarch64-apple-darwin" || print "x86_64-apple-darwin")
+        sidecar_bins=($(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(s["executable"] for s in d.get("sidecars",[])))' "$plugin_source/sidecars.json"))
+        for sidecar_bin in "${sidecar_bins[@]}"; do
+            [[ -n "$sidecar_bin" ]] || continue
+            sidecar_src=""
+            for candidate in \
+                "$ROOT_DIR/rust/target/$rust_target/$CONFIGURATION/$sidecar_bin" \
+                "$ROOT_DIR/rust/target/macos/$rust_target/$CONFIGURATION/$sidecar_bin" \
+                "$ROOT_DIR/rust/target/$CONFIGURATION/$sidecar_bin"; do
+                if [[ -x "$candidate" ]]; then
+                    sidecar_src="$candidate"
+                    break
+                fi
+            done
+            if [[ -n "$sidecar_src" ]]; then
+                mkdir -p "$package_dir/bin"
+                cp "$sidecar_src" "$package_dir/bin/$sidecar_bin"
+                chmod +x "$package_dir/bin/$sidecar_bin"
+                /usr/bin/codesign --force --sign "$SIGNING_IDENTITY" "$package_dir/bin/$sidecar_bin"
+            elif [[ "$CONFIGURATION" == "release" && "${MACIDEA_SKIP_HTTP_SIDECAR:-0}" != "1" ]]; then
+                print -u2 -- "Missing release sidecar executable $sidecar_bin for plugin $package_id ($rust_target)"
+                exit 1
+            fi
+        done
+    fi
+
     /usr/bin/codesign --force --sign "$SIGNING_IDENTITY" "$bundle_dir"
 done
+
+LANGUAGE_PACK_GENERATOR="$ROOT_DIR/Plugins/mac/Official/LanguagePacks/generate-packages.py"
+if [[ -f "$LANGUAGE_PACK_GENERATOR" ]]; then
+    if [[ -n "$PLUGIN_ID" ]]; then
+        if (( matched == 0 )); then
+            /usr/bin/python3 "$LANGUAGE_PACK_GENERATOR" --output "$OUTPUT_DIR" --plugin-id "$PLUGIN_ID"
+            if [[ -f "$OUTPUT_DIR/$PLUGIN_ID/plugin.json" ]]; then
+                matched=$((matched + 1))
+            fi
+        fi
+    else
+        /usr/bin/python3 "$LANGUAGE_PACK_GENERATOR" --output "$OUTPUT_DIR"
+        matched=$((matched + 1))
+    fi
+fi
 
 if (( matched == 0 )); then
     if [[ -n "$PLUGIN_ID" ]]; then
