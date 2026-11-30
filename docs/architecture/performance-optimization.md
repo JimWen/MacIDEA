@@ -1,8 +1,8 @@
 # MacIDEA 性能优化、老代码审查闭环与演进方案
 
-> **最后同步**：2026-11-30（分支 `main`，整合 Waves 1–6 全量性能/安全升级与 Codex CLI `codex-auto-review` 18/18 闭环）
+> **最后同步**：2026-12-01（分支 `main`，整合 Waves 1–7 全量性能/安全升级与 Codex CLI `codex-auto-review` 闭环）
 > **核心目标**：保持 **轻量、高性能、原生 macOS 界面（AppKit / `NSTextView` + Rust Core）**，零热路径 O(N²)、零 `@MainActor` 阻塞 I/O、零空闲轮询唤醒、零静默数据丢失。
-> **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–6 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
+> **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
 
 ---
 
@@ -17,7 +17,7 @@
 | **Rust 核心热路径组件化** | 搜索 / 模糊匹配 / Markdown / 结构化解析 / 空闲线程 | 接入 `roaring` + `rustc-hash` + `rayon` + `nucleo-matcher` + `memchr`、`comrak` + `syntect`/`two-face`、`jsonc-parser` / `saphyr-parser` / `roxmltree` / `toml_edit`、`sqlparser` AST；LSP 维护改 `Condvar`、`macidea-git-host` 改 `libc::poll` 消除 10ms 忙轮询 | Waves 1–3（`main`） |
 | **Go / Rust / Python 语法与语义高亮** | 单趟词法 + `gopls` 语义层 | 单趟词法（Go/Rust/Python + JSON/YAML/XML/TOML）+ `gopls` `ui.semanticTokens: true` + `LanguageSyntaxProfileRegistry.revision` O(1) 增量失效 | `main` |
 | **AI Agent 流式渲染** | 长回复流式重绘开销 | 原生 SwiftUI 分块 Markdown 渲染（零 `WKWebView`、`Equatable` 块缓存、`isClosed` 缓存门控）+ 40ms 首尾合并流式 delta（结构事件/审批/完成同步冲刷） | Waves 3 & AI Agent |
-| **2026-11-30 全量验收基线（Waves 1–6）** | 5-crate Rust + 全量 Swift + 18 插件 + Codex CLI 18/18 闭环 | Rust 计时测试 **592/592**（`macidea-core` 556 / `macidea-db-sidecar` 20 / `macidea-db-mcp` 5 / `macidea-git-host` 6 / `macidea-http-sidecar` 5），macOS Swift 全量套件 **1,765/1,766**（211 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），全部 **11 项**静态/边界/合约/本地化门禁与 **18/18** 官方插件（4 原生 + 14 声明式）全通过 | `main`（2026-11-30） |
+| **2026-12-01 全量验收基线（Waves 1–7）** | 5-crate Rust + 全量 Swift + 18 插件 + Codex CLI 全闭环 | Rust 计时测试 **600/600**（`macidea-core` 557 / `macidea-db-sidecar` 27 / `macidea-db-mcp` 5 / `macidea-git-host` 6 / `macidea-http-sidecar` 5），macOS Swift 全量套件 **1,772/1,773**（211 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），全部 **12 项**静态/边界/合约/本地化/插件门禁与 **18/18** 官方插件（4 原生 + 14 声明式）全通过 | `main`（2026-12-01） |
 
 ---
 
@@ -45,19 +45,23 @@
 
 ## 3. 已闭环与后续演进优化清单
 
-### 3.1 2026-11-30 已闭环（Waves 1–6 & Codex CLI 18/18 复审）
+### 3.1 2026-11-30 / 2026-12-01 已闭环（Waves 1–7 & Codex CLI 多轮全闭环）
 
 - **数据安全与边界红线**：`sqlparser` AST SQL 校验、SQLite/PostgreSQL/MySQL 数据库层只读事务强保证、SQLite/MySQL 恢复路径异常必还原外键检查（失败关闭毒化连接防止回池）、`macidea-db-mcp` 写 `stdin` 前启动超时并按进程组回收、FFI 全入口 `catch_unwind`、`MacURLSessionTransport` 取消安全状态机、`SearchFeatureModel` 替换前 `sourceText` 新鲜度强校验与重复路径安全合并、`MacRawProcessSession` 并发锁与异步终止期间注册表保活、`posix_spawn` 信号掩码重置。
 - **大文件与编辑器热路径（Phase 0–2）**：`allowsNonContiguousLayout = true`、移除全部全量 `ensureLayout`、`updateNSView` O(1) `bufferRevision`、`applyLineIndexEdit` O(1) 增量 `softWrapMetrics`、`EditorDocumentTier` 三级模式（含动态变大/缩小重分类与磁盘换 inode 重开句柄）、16 标签 / 128 MiB 预算 Warm Pool、Rust `memmap2`+`ropey`+`memchr` 句柄 C ABI（支持 20 MiB–2 GiB 文件与 Unicode 忽略大小写流式查找）及 AppKit 异步分页 `VirtualizedCodeView`。
 - **成熟 Rust 组件化与空闲降耗**：`roaring` + `rustc-hash` Trigram 索引、`rayon` 并行遍历、`nucleo-matcher` 模糊匹配、`comrak` + `syntect`/`two-face` Markdown 高亮与 Markmap 替换销毁、`jsonc-parser`/`saphyr-parser`/`roxmltree`/`toml_edit` 离线结构化数据引擎（含 JSONL 逐行解析）、LSP 维护线程 `Condvar` 化、`macidea-git-host` `libc::poll` 化。
+- **Wave 7 Git / Diff / 输出流 / 壁纸与 DB Sidecar 热路径优化**：
+  - **Git 智能刷新与批量暂存**：`GitFeatureModel` 分离普通工作区变更与元数据/引用变更（普通保存跳过全量 5,000 条 Git Log 重载，commit/checkout/fetch/push/branch/tag 显式刷新），多文件 stage/unstage 按仓库分组为单次 `--pathspec-from-file=-` 批量调用。
+  - **Diff 行配对去 O(R·C·L²)**：Rust `git/mod.rs` 与 Swift `DiffPairing` / `LocalHistoryDiffPairing` 统一预计算全行精确计数有序 Bigram（保留完整长行敏感度，零 512 字符截断）+ 双指针 O(U1+U2) 合并 + 缓存相似度矩阵。
+  - **ANSI 增量流式 `OutputTextView` 与壁纸缓存**：ANSI 输出行尾回归默认 SGR 样式时走 O(delta) 增量追加（含行尾样式继承守卫与 `sourceHadANSI` 保持），单批渲染对 `fileExists` 记忆化；`WorkbenchBackgroundImageCache` 跨窗口共享 `ImageIO` 2560px 缩放位图 + 硬件 SHA-256 防碰撞键。
+  - **`macidea-db-sidecar` 提速与 `--serve` 常驻模式**：纯 `DirectPool` SQL 方法免开冗余 `AnyPool`；SSH 隧道启动前预绑定端口防劫持 + TCP 就绪探测 + 探测后子进程存活复检；新增 `--serve` 常驻 NDJSON 模式（LRU 8 池上限、单请求超时/立即取消、有界 64 待处理队列、`execute`/`importSql`/`restoreSql`/`schemaChange`/`transaction` 会话隔离与驱逐、SQLite `(dev, ino)` 文件替换自动失效）。
 
 ### 3.2 后续可选深度优化队列（Todo）
 
 | 优先级 | 方向 | 目标与说明 |
 | --- | --- | --- |
-| **P2** | **Git 元数据精细监听与批量暂存** | 仅在 `.git` 元数据变更时重载 Git Log，避免普通保存触发历史重建；多选暂存改走 `--pathspec-from-file` 批量提交 |
-| **P2** | **DB Sidecar 常驻守护进程与连接复用** | 将按请求短生命周期 sidecar 演进为常驻 NDJSON 连接池守护进程，压低连续查询延迟至 `< 10ms` |
-| **P2** | **Diff 引擎统一（`imara-diff`）与虚拟化视图** | 使用 Rust `imara-diff` 统一 3 处行配对逻辑，Diff 视图切换为虚拟化列表 |
+| **P2** | **Swift DB 客户端接入 `--serve` 常驻会话** | 将 macOS `DatabaseService` 接入已落地的 `macidea-db-sidecar --serve` 常驻 NDJSON 通道，压低连续查询延迟至 `< 10ms` |
+| **P2** | **Diff 引擎统一（`imara-diff`）与虚拟化视图** | 可选使用 Rust `imara-diff` 统一底层行级 Diff，并将超大 Diff 视图切换为虚拟化列表 |
 | **P3** | **字节缓冲 FFI 与大仓符号进一步降开销** | 为高频大文本桥接提供长度前缀字节缓冲 C ABI，进一步减少 JSON 序列化拷贝 |
 
 ---

@@ -258,13 +258,13 @@ gates pass:
    - `./scripts/verify-core.sh`, `./scripts/verify-git-graph.sh`,
      `./scripts/verify-official-plugins.sh`
    - `git diff --check`
-2. **Full timed test suites (verified baseline as of 2026-11-30, branch `main`)**:
+2. **Full timed test suites (verified baseline as of 2026-12-01, branch `main`)**:
    - **Rust workspace timed suites** (`run-rust-tests-with-timing.mjs` across all
-     5 workspace crates): **592/592** (`macidea-core` 556, `macidea-db-sidecar`
-     20, `macidea-db-mcp` 5, `macidea-git-host` 6, `macidea-http-sidecar` 5).
+     5 workspace crates): **600/600** (`macidea-core` 557, `macidea-db-sidecar`
+     27, `macidea-db-mcp` 5, `macidea-git-host` 6, `macidea-http-sidecar` 5).
    - **macOS full Swift timed suite** (`test-stability-macos.sh` with
      `SDKROOT=MacOSX26.5.sdk`, `MACIDEA_SWIFT_BUILD_SYSTEM=native`,
-     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,765/1,766** across **211**
+     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,772/1,773** across **211**
      suites (sole failure: pre-existing macOS 27.0 beta `hdiutil` >10s fixture
      timeout in `StableRollbackTests`).
    - **Official plugins** (`./scripts/verify-official-plugins.sh`): **18/18**

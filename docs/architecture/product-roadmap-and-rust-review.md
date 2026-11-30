@@ -1,24 +1,24 @@
 # MacIDEA 功能演进规划、成熟 Rust 组件化与性能/稳定性执行记录
 
-> **文档状态**：Waves 1–6 已全部落地并完成全量门禁与 Codex CLI 复审闭环（2026-11-30，`main`）
+> **文档状态**：Waves 1–7 已全部落地并完成全量门禁与 Codex CLI 复审闭环（2026-12-01，`main`）
 > **核心定位**：轻量、高性能、原生 macOS（AppKit / `NSTextView` + Rust Core）开源 IDE，融合 GoLand/JetBrains 工程体验与原生 AI Agent 协作，**拒绝 Electron/Monaco 臃肿栈与无关生态包袱**。
 > **显式暂缓边界**：按用户决策，**Cursor/Zed AI 扩展能力（`⌘K` 内联流式编辑、`@symbol/@git` 上下文芯片、Ghost Text/NES、MCP Client）本轮显式暂缓实现**。
 
 ---
 
-## 1. 总览与整体改造进度（Waves 1–6 验收闭环）
+## 1. 总览与整体改造进度（Waves 1–7 验收闭环）
 
-本次改造覆盖 Rust Core、DB Sidecar/MCP、HTTP Client 插件、Swift/AppKit 编辑器与工作台、插件宿主、Markdown/结构化文件、大文件虚拟化引擎、GoLand 快捷键/弹窗以及插件化国际化架构，经 **Codex CLI（`codex-auto-review`）独立审查闭环 18/18 项（7 P1 + 11 P2）**，最终实测验收基线：**Rust 5-crate 计时测试 592/592（100%）、macOS Swift 计时测试 1,765/1,766（211 suites，唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时）、11/11 静态/边界/合约/本地化门禁全绿、官方插件 18/18（4 原生 Bundle + 14 声明式包）全通过**。
+本次改造覆盖 Rust Core、DB Sidecar/MCP、HTTP Client 插件、Swift/AppKit 编辑器与工作台、插件宿主、Markdown/结构化文件、大文件虚拟化引擎、GoLand 快捷键/弹窗、插件化国际化架构，以及 Wave 7 Git/Diff/输出流/DB Sidecar 热路径深度优化；经多轮 **Codex CLI（`codex-auto-review`）独立审查闭环（Waves 1–6：18/18 项；Wave 7：3 轮共 9/9 项，1 P1 + 8 P2）**，最终实测验收基线：**Rust 5-crate 计时测试 600/600（100%）、macOS Swift 计时测试 1,772/1,773（211 suites，唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时）、12/12 静态/边界/合约/本地化/插件门禁全绿、官方插件 18/18（4 原生 Bundle + 14 声明式包）全通过**。
 
-| 优先级 | 批次 / 主题 | 核心目标与落地范围 | 状态（2026-11-30） |
+| 优先级 | 批次 / 主题 | 核心目标与落地范围 | 状态（2026-12-01） |
 | --- | --- | --- | --- |
 | **P0** | **Wave 1 · 安全与崩溃红线修复** | FFI `catch_unwind` 全覆盖、`sqlparser` AST 只读/危险 SQL 校验 + SQLite/MySQL 连接池外键恢复防毒化、`macidea-db-mcp` 写 stdin 前置超时与进程组回收、`MacURLSessionTransport` 取消安全、`SearchFeatureModel` 新鲜度校验与路径去重、`MacRawProcessSession` 并发锁与异步终止期间注册表保活、`posix_spawn` 信号掩码重置 | **Done & Verified** |
 | **P0/P1** | **Wave 1 · 大文件与编辑器 Phase 0 止血** | 开启 `allowsNonContiguousLayout`、移除全量 `ensureLayout` 改局部排字、`updateNSView` O(1) `bufferRevision` 跳过全量对比、`applyLineIndexEdit` O(1) 增量 `softWrapMetrics`、`drawFoldIndicators` 可见区二分 + `hiddenLines` 缓存、Blame 按钮复用、`JavaInitialImportFold` `.java` 守卫、`MacDocumentObservation` 元数据前置比对 | **Done & Verified** |
-| **P1** | **Wave 2 · 成熟 Rust 核心库升级与热路径重构** | 接入 **`sqlparser`、`memchr`、`rustc-hash`、`roaring`、`rayon`、`nucleo-matcher`、`syntect`+`two-face`、`jsonc-parser`、`saphyr-parser`、`roxmltree`、`toml_edit`、`memmap2`、`ropey`**；新增纯 Rust 离线结构化引擎 `editor/structured_data.rs`；LSP 维护线程改 `Condvar` 事件驱动；`macidea-git-host` 改 `libc::poll` 替代 10ms 轮询 | **Done & Verified**（保留 `imara-diff`/常驻 DB 守护进程/字节缓冲 FFI 作后续迭代） |
+| **P1** | **Wave 2 · 成熟 Rust 核心库升级与热路径重构** | 接入 **`sqlparser`、`memchr`、`rustc-hash`、`roaring`、`rayon`、`nucleo-matcher`、`syntect`+`two-face`、`jsonc-parser`、`saphyr-parser`、`roxmltree`、`toml_edit`、`memmap2`、`ropey`**；新增纯 Rust 离线结构化引擎 `editor/structured_data.rs`；LSP 维护线程改 `Condvar` 事件驱动；`macidea-git-host` 改 `libc::poll` 替代 10ms 轮询 | **Done & Verified** |
 | **P1/P2** | **Wave 3 · Markdown 美化 + JSON/YAML/XML/TOML 增强** | Markdown 接入 `comrak`（CJK 强调 + 任务列表 + `sourcepos`）+ `syntect`/`two-face` 语义高亮、增量块级 DOM diff + Mermaid SVG 缓存 + Markmap 替换实例销毁、可拖拽分栏与精确同步、AI Agent 原生 Markdown 缓存优化；JSON/JSONC/JSONL/YAML/XML/TOML 单遍词法、对象/数组/块折叠与语义摘要、GoLand 折叠/选区/配对跳转快捷键、`⌘⌥L` 离线格式化、XML 自动闭合 `</tag>`、右键结构化子菜单（路径复制/美化/压缩/排序/格式转换输出目标扩展名新文件） | **Done & Verified** |
 | **P2** | **Wave 4 · GoLand `1.png` 快捷弹窗 + 大文件 Phase 1–2 引擎** | 空编辑器 6 项 GoLand 入口与快捷键全面对齐（`⌘O` / `⇧⌘O` / `⌘E` / ``⌃` `` / `⇧ ⇧` / 拖拽打开 + `⌘F12` File Structure）；`EditorDocumentTier` 三级模式（标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB 虚拟化）+ 动态变大/变小重分类 + 磁盘换 inode 重开句柄；内存预算 Warm Pool（16 标签 / 128 MiB）；Rust `memmap2`+`ropey`+`memchr` 句柄 C ABI（含 Unicode 忽略大小写流式查找）+ AppKit 异步分页 `VirtualizedCodeView`（零绘制线程 FFI） | **Done & Verified** |
 | **P2** | **Wave 5 · 默认英文 + 插件化语言包（i18n）** | 宿主仅打包 `en.lproj`（`CFBundleLocalizations = ["en"]`，彻底根除中文 macOS 混合语言泄漏）；简体中文迁出为官方零代码声明式语言包 `dev.macidea.plugin.langpack-zh-hans`（2,396 条，侧表解码不破坏冻结 v1 `PluginManifest` ABI）；统一 `MacIDEALocalizationRuntime` / `L10n` / `MacIDEALocalizationBundle` 零重启热切换；支持任意第三方语言包 locale 持久化；新增 `scripts/verify-localization-usage.sh` 门禁 | **Done & Verified** |
-| **P2** | **品牌图标升级（方案 B）** | 采用用户选定的**方案 B**（macOS 深海军蓝圆角编辑器窗口 + 红黄绿三点 + 品牌立体青蓝渐变 `M` + 光标与 AI 四角星芒），生成完整多分辨率 `macos/Resources/AppIcon.icns` 与 `AppIcon.png` | **Done & Verified** |
+| **P2** | **Wave 7 · Git/Diff/输出流/DB Sidecar 热路径优化与原版图标保留** | 保留原版 v0.1.0 应用图标（`AppIcon.icns` / `AppIcon.png`）；Git 智能刷新（工作区普通保存跳过 5,000 条 Git Log 重载，提交/切分支/fetch/push 精确刷新）+ 多文件单次 `--pathspec-from-file` 批量 stage/unstage；Rust/Swift 三处 Diff 行配对改全行精确计数 Bigram 预计算 + 缓存矩阵消除 O(R·C·L²)；`OutputTextView` ANSI 增量流式追加（含行尾样式继承守卫）+ 批次 `fileExists` 记忆化；跨窗口硬件 SHA-256 缩放壁纸缓存；`macidea-db-sidecar` 直接 SQL 单连接池 + SSH 端口预绑定校验与 TCP 就绪探测 + `--serve` 常驻 NDJSON 连接池模式（单请求超时/立即取消/有界 64 队列/会话隔离/SQLite `(dev, ino)` 失效） | **Done & Verified** |
 | **P2/P3** | **Cursor / Zed AI 扩展能力（`⌘K`、`@` 芯片、Ghost Text、MCP Client）** | 编辑器内联 AI 流式 Diff 编辑、上下文芯片、幽灵补全、MCP Client | **Deferred（按用户要求本轮暂缓）** |
 
 > 注：**Part 1**（DBX 致谢、Project 右键与文件级 Git/Blame、顶栏菜单、底部/右侧可拖拽停靠工具窗口）与 **Part 2**（插件宿主通用化、13 个独立声明式语言包拆分、Postman 级 Rust `HTTPSupport.bundle` + `macidea-http-sidecar` 插件）均已先期落地并通过全部验证。
@@ -224,4 +224,4 @@
 ## 8. 后续演进队列（保留项）
 
 1. **Cursor / Zed AI 扩展（按用户指示暂缓）**：`⌘K` 内联流式 Diff 编辑、`@symbol/@git/@terminal/@problems` 上下文芯片、Ghost Text / NES 与 MCP Client，待用户明确重启后再推进。
-2. **第二梯队 Web 语言栈与 Rust 深水区**：TypeScript/JS 原生插件包、可选 `imara-diff` 替换剩余 Diff 配对、常驻 DB Sidecar 连接池守护进程、长度前缀字节 FFI 传输优化与历史遗留 Java 适配代码清理。
+2. **第二梯队 Web 语言栈与 Rust 深水区**：TypeScript/JS 原生插件包、Swift 客户端接入 `macidea-db-sidecar --serve` 常驻通道、可选 `imara-diff` 替换剩余 Diff 引擎、长度前缀字节 FFI 传输优化与历史遗留 Java 适配代码清理。
