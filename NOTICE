@@ -31,6 +31,9 @@ Major architectural and product changes introduced in MacIDEA include:
 Third-Party Components
 ================================================================================
 
+- DBX (https://github.com/t8y2/dbx) — Apache License, Version 2.0
+  Database tooling reference, DBX connection export import compatibility, and
+  database brand icon assets under macos/Resources/DatabaseIcons/.
 - SwiftTerm (https://github.com/migueldeicaza/SwiftTerm) — MIT License
   Vendored with documented local typography/interaction patches under
   third_party/SwiftTerm/.

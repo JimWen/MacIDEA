@@ -5,6 +5,7 @@
 - [Repository Layout & Shared Boundaries](architecture/repository-layout.md) — Directory ownership, Swift/Rust C-ABI boundary, and module structure.
 - [Engineering Principles](architecture/engineering-principles.md) — Rust Core & native macOS performance rules, security hygiene, and verification gates.
 - [Performance Optimization & Roadmap](architecture/performance-optimization.md) — Measured baselines, completed hot-path optimizations, and prioritized optimization batches.
+- [Product Roadmap & Rust Core Review](architecture/product-roadmap-and-rust-review.md) — Prioritized P0–P3 evolution plan, mature Rust crate upgrade review, Markdown & structured format enhancements, large-file engine design, and pluggable i18n language packs.
 - [macOS Service Boundaries](architecture/mac-service-boundaries.md) — Layer separation between `Core/`, `Services/`, `Platform/MacOS/`, and SwiftUI/AppKit views.
 - [Module Runtime](architecture/module-runtime.md) — On-demand feature module lifecycle (`activate` / `sleep` / `shutdown`).
 - [Plugin Architecture](architecture/plugin-architecture.md) — Official native `.bundle` language plugins (`GoSupport`, `RustSupport`, `PythonSupport`) and zero-code declarative JSON syntax extensions.

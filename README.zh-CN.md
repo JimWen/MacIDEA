@@ -172,6 +172,7 @@ open dist/MacIDEA-arm64.app
 MacIDEA 是一款独立演进的开源项目，最初基于 **[Lithe-IDEA](https://github.com/1lck/Lithe-IDEA)**（Apache License 2.0）衍生开发。诚挚感谢原作者 [@1lck](https://github.com/1lck) 以及所有上游社区贡献者在 Swift + Rust macOS IDE 底座上奠定的扎实基础。
 
 同时感谢以下优秀开源项目：
+- [DBX](https://github.com/t8y2/dbx)（Apache License 2.0，数据库模块参考、连接导出格式兼容及数据库品牌图标来源）
 - [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm)（MIT License）
 - [Sparkle](https://github.com/sparkle-project/Sparkle)（MIT License）
 - [JetBrains IntelliJ Platform Icons](https://github.com/JetBrains/intellij-community)（Apache License 2.0）

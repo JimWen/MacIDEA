@@ -172,6 +172,7 @@ MacIDEA currently welcomes bug reports and feature requests through **[GitHub Is
 MacIDEA is an independent open-source project originally forked from **[Lithe-IDEA](https://github.com/1lck/Lithe-IDEA)** (Apache License 2.0). We sincerely thank [@1lck](https://github.com/1lck) and all upstream Lithe-IDEA contributors for the initial Swift + Rust macOS IDE foundation.
 
 MacIDEA also relies on and thanks these open-source projects:
+- [DBX](https://github.com/t8y2/dbx) (Apache License 2.0 — database tooling reference, connection import compatibility, and database brand icons)
 - [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) (MIT License)
 - [Sparkle](https://github.com/sparkle-project/Sparkle) (MIT License)
 - [JetBrains IntelliJ Platform Icons](https://github.com/JetBrains/intellij-community) (Apache License 2.0)
