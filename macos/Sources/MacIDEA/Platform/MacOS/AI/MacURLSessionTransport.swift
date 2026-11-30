@@ -98,12 +98,14 @@ private final class MacPlainHTTPTransport: @unchecked Sendable {
 private final class MacPlainHTTPConnection: @unchecked Sendable {
     private let request: AIHTTPRequest
     private let connection: NWConnection
+    private let queue = DispatchQueue(label: "dev.macidea.plain-http-connection")
     private let requestData: Data
     private let lock = NSLock()
     private var responseData = Data()
     private var continuation: CheckedContinuation<AIHTTPResponse, Error>?
     private var timeoutWorkItem: DispatchWorkItem?
     private var hasFinished = false
+    private var finishedResult: Result<AIHTTPResponse, Error>?
 
     init(request: AIHTTPRequest) {
         self.request = request
@@ -129,7 +131,17 @@ private final class MacPlainHTTPConnection: @unchecked Sendable {
 
     private func start(_ continuation: CheckedContinuation<AIHTTPResponse, Error>) {
         lock.lock()
+        if hasFinished {
+            let result = finishedResult ?? .failure(CancellationError())
+            lock.unlock()
+            continuation.resume(with: result)
+            return
+        }
         self.continuation = continuation
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            self?.finish(.failure(AIHTTPTransportError.timedOut))
+        }
+        self.timeoutWorkItem = timeoutWorkItem
         lock.unlock()
 
         connection.stateUpdateHandler = { [weak self] state in
@@ -146,17 +158,11 @@ private final class MacPlainHTTPConnection: @unchecked Sendable {
             }
         }
 
-        let timeoutWorkItem = DispatchWorkItem { [weak self] in
-            self?.finish(.failure(AIHTTPTransportError.timedOut))
-        }
-        lock.lock()
-        self.timeoutWorkItem = timeoutWorkItem
-        lock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+        queue.asyncAfter(
             deadline: .now() + request.timeout,
             execute: timeoutWorkItem
         )
-        connection.start(queue: DispatchQueue.global(qos: .userInitiated))
+        connection.start(queue: queue)
     }
 
     private func sendRequest() {
@@ -250,9 +256,11 @@ private final class MacPlainHTTPConnection: @unchecked Sendable {
             return
         }
         hasFinished = true
+        finishedResult = result
         let continuation = self.continuation
         let timeoutWorkItem = self.timeoutWorkItem
         self.continuation = nil
+        self.timeoutWorkItem = nil
         lock.unlock()
 
         timeoutWorkItem?.cancel()

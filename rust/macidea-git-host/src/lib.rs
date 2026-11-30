@@ -138,7 +138,7 @@ pub fn run(
             result.failure = Some(Failure::Cleanup);
             break;
         }
-        std::thread::sleep(POLL_INTERVAL);
+        platform::wait_for_io(&stdout, stdout_eof, &stderr, stderr_eof, POLL_INTERVAL);
     }
     // This also cleans up helpers that inherited pipes after their parent exited.
     if !child.cleanup() {
@@ -311,6 +311,35 @@ mod platform {
     }
     pub fn read<R: Read + Pipe>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
         reader.read(buffer)
+    }
+    pub fn wait_for_io(
+        stdout: &impl Pipe,
+        stdout_eof: bool,
+        stderr: &impl Pipe,
+        stderr_eof: bool,
+        timeout: Duration,
+    ) {
+        let mut fds = [
+            libc::pollfd {
+                fd: if stdout_eof { -1 } else { stdout.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if stderr_eof { -1 } else { stderr.as_raw_fd() },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        if fds[0].fd < 0 && fds[1].fd < 0 {
+            std::thread::sleep(timeout);
+            return;
+        }
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(10).max(1);
+        // SAFETY: `fds` is a valid stack array of length 2 and descriptors stay open during `poll`.
+        unsafe {
+            let _ = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+        }
     }
     pub struct Group(i32);
     impl Group {

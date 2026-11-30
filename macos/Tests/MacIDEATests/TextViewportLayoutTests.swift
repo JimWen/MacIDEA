@@ -150,4 +150,27 @@ struct TextViewportLayoutTests {
         #expect(!disabledDecision.isEffective)
         #expect(disabledDecision.isAvailable)
     }
+
+    @Test
+    func softWrapDisablesForOversizedBytesOrLongSingleLines() {
+        let longLine = String(repeating: "a", count: MacIDEATextViewportLayout.softWrapMaximumLineLength + 1)
+        let metrics = MacIDEATextViewportLayout.metrics(of: longLine)
+        #expect(metrics.lineCount == 1)
+        #expect(metrics.maxLineLength == MacIDEATextViewportLayout.softWrapMaximumLineLength + 1)
+        #expect(!MacIDEATextViewportLayout.isSoftWrapSupported(
+            lineCount: metrics.lineCount,
+            utf8ByteCount: metrics.utf8ByteCount,
+            maxLineLength: metrics.maxLineLength
+        ))
+
+        let oversizedBytes = MacIDEATextViewportLayout.resolveSoftWrap(
+            enabled: true,
+            bufferedLineCount: 100,
+            incomingLineCount: 100,
+            utf8ByteCount: MacIDEATextViewportLayout.softWrapMaximumUTF8Bytes + 1,
+            maxLineLength: 80
+        )
+        #expect(!oversizedBytes.isAvailable)
+        #expect(!oversizedBytes.isEffective)
+    }
 }

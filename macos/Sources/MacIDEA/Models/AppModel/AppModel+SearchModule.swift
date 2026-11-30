@@ -90,6 +90,8 @@ extension AppModel {
 
     func toggleSearchEverywhere() {
         guard workspaceURL != nil, !isSearchEverywhereVisible else { return }
+        dismissAllQuickPopups()
+        quickPopups.searchEverywhereInitialScope = .all
         platformUI.beginFocusHandoff(to: .searchEverywhere)
         isSearchEverywhereVisible = true
     }
@@ -286,7 +288,10 @@ extension AppModel {
     }
 
     private func openDocumentTextOverrides(rootURL: URL, scope: ProjectTextScope = .project) -> [String: String] {
-        Dictionary(uniqueKeysWithValues: openDocuments.compactMap { document in
+        // Two open tabs may alias the same workspace-relative path (for example via symlinks).
+        // Resolve deterministically rather than trapping on duplicate keys.
+        let activeID = activeDocumentID
+        let pairs: [(String, (isActive: Bool, text: String))] = openDocuments.compactMap { document in
             guard let path = workspaceRelativePath(for: document.url, root: rootURL) else { return nil }
             switch scope {
             case .project: break
@@ -295,7 +300,10 @@ extension AppModel {
             case .files(let paths):
                 guard paths.contains(path) else { return nil }
             }
-            return (path, document.text)
-        })
+            return (path, (document.id == activeID, document.text))
+        }
+        return Dictionary(pairs, uniquingKeysWith: { existing, candidate in
+            candidate.isActive ? candidate : existing
+        }).mapValues(\.text)
     }
 }

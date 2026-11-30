@@ -71,6 +71,44 @@ struct SearchModuleTests {
     }
 
     @Test
+    func applyProjectReplacementRejectsStaleSourceTextBeforeTransaction() async {
+        let root = URL(fileURLWithPath: "/search-fixture")
+        let rules = SearchVisibilityRules(hiddenDirectoryNames: [], hiddenFilePatterns: [])
+        let previewFile = ProjectReplacementFile(
+            url: root.appendingPathComponent("file.go"),
+            relativePath: "file.go",
+            matches: [ProjectReplacementMatch(line: 1, before: "foo", after: "bar", occurrenceCount: 1)],
+            replacementText: "bar",
+            sourceText: "foo",
+            edits: [ProjectReplacementEdit(id: "e1", line: 1, utf16Start: 0, utf16Length: 3, newText: "bar")]
+        )
+        let feature = SearchFeatureModel(operations: PreviewOutcomeOperations(outcome: .success(
+            ProjectTextPreview(files: [previewFile], status: .complete, issues: [])
+        )))
+        defer { feature.reset() }
+        #expect(await feature.previewProjectReplacement(
+            at: root, query: "foo", replacement: "bar", scope: .project,
+            textOverrides: ["file.go": "foo"], visibilityRules: rules, isCurrent: { true }
+        ))
+        // Simulate buffer edited after preview was computed: transaction must not run with stale sourceText.
+        var transactionCalled = false
+        let outcome = await feature.applyProjectReplacement(
+            at: root,
+            selectedPaths: ["file.go"],
+            textOverrides: ["file.go": "foo edited concurrently"],
+            recordHistory: { _, _ in },
+            saveTextOverride: { _, _ in false },
+            applyTransaction: { _ in
+                transactionCalled = true
+                return ProjectReplacementApplyResult(changedFiles: 1, failedFiles: [])
+            }
+        )
+        #expect(!transactionCalled)
+        #expect(outcome.changedFiles == 0)
+        #expect(outcome.failedFiles == ["file.go"])
+    }
+
+    @Test
     func occurrenceExclusionRebuildsFromOriginalUnicodeAndZeroWidthRanges() throws {
         let file = ProjectReplacementFile(url: URL(fileURLWithPath: "/search-fixture/unicode.txt"),
             relativePath: "unicode.txt", matches: [], replacementText: "x😀 e\u{0301}!\r\n",

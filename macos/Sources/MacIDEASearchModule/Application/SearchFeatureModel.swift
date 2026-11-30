@@ -306,10 +306,24 @@ public final class SearchFeatureModel: ObservableObject {
 
         if let applyTransaction {
             var edits: [SearchReplacementEdit] = []
+            var staleFiles: [String] = []
             for target in targets {
                 let currentText = textOverrides[target.relativePath] ?? operations.readFile(at: workspaceURL, relativePath: target.relativePath)
-                guard let currentText, case .success(let replacedText) = target.selectedReplacement(excluding: exclusions), replacedText != currentText else { continue }
+                guard let currentText,
+                      let previewSource = target.sourceText,
+                      currentText.utf8.elementsEqual(previewSource.utf8),
+                      case .success(let replacedText) = target.selectedReplacement(excluding: exclusions) else {
+                    staleFiles.append(target.relativePath)
+                    continue
+                }
+                guard replacedText != currentText else { continue }
                 edits.append(SearchReplacementEdit(path: target.relativePath, sourceText: currentText, replacementText: replacedText))
+            }
+            if !staleFiles.isEmpty {
+                return ProjectReplacementApplyResult(changedFiles: 0, failedFiles: staleFiles)
+            }
+            guard !edits.isEmpty else {
+                return ProjectReplacementApplyResult(changedFiles: 0, failedFiles: [])
             }
             return await applyTransaction(edits)
         }
@@ -323,7 +337,10 @@ public final class SearchFeatureModel: ObservableObject {
                 at: workspaceURL,
                 relativePath: target.relativePath
             )
-            guard let currentText, case .success(let replacedText) = target.selectedReplacement(excluding: exclusions) else {
+            guard let currentText,
+                  let previewSource = target.sourceText,
+                  currentText.utf8.elementsEqual(previewSource.utf8),
+                  case .success(let replacedText) = target.selectedReplacement(excluding: exclusions) else {
                 failedFiles.append(target.relativePath)
                 continue
             }

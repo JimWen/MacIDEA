@@ -1,6 +1,31 @@
 import AppKit
 import CoreServices
+import Darwin
 import Foundation
+
+private struct DocumentStatFingerprint: Equatable {
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let ctimeSec: Int
+    let ctimeNsec: Int
+
+    static func capture(for url: URL) -> DocumentStatFingerprint? {
+        var info = Darwin.stat()
+        guard url.path.withCString({ Darwin.fstatat(AT_FDCWD, $0, &info, 0) }) == 0 else { return nil }
+        return DocumentStatFingerprint(
+            dev: info.st_dev,
+            ino: info.st_ino,
+            size: info.st_size,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec,
+            ctimeSec: info.st_ctimespec.tv_sec,
+            ctimeNsec: info.st_ctimespec.tv_nsec
+        )
+    }
+}
 
 /// Routes native file events without reading document contents or starting a stream.
 struct MacDocumentEventRouter {
@@ -55,18 +80,22 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
     private var stream: FSEventStreamRef?
     private var focusObserver: NSObjectProtocol?
     private var cancelled = false
+    private var knownFingerprints: [String: DocumentStatFingerprint?] = [:]
 
     init(urls: [URL], onChange: @escaping @Sendable ([URL]) -> Void) {
         self.urls = urls
         eventRouter = MacDocumentEventRouter(urls: urls)
         self.onChange = onChange
-        restart()
+        for url in urls {
+            knownFingerprints[url.standardizedFileURL.path] = DocumentStatFingerprint.capture(for: url)
+        }
+        restart(emitOnlyStatChanged: true)
         focusObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.restart()
+            self?.restart(emitOnlyStatChanged: true)
         }
     }
 
-    private func restart() {
+    private func restart(emitOnlyStatChanged: Bool) {
         lock.lock()
         defer { lock.unlock() }
         guard !cancelled else { return }
@@ -99,7 +128,29 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
             FSEventStreamSetDispatchQueue(stream, .main)
             if !FSEventStreamStart(stream) { NSLog("Document watch unavailable; saves remain guarded") }
         } else { NSLog("Could not create document watch; saves remain guarded") }
-        onChange(urls)
+        let urlsToNotify: [URL]
+        if emitOnlyStatChanged {
+            var changed: [URL] = []
+            for url in urls {
+                let key = url.standardizedFileURL.path
+                let current = DocumentStatFingerprint.capture(for: url)
+                if let previous = knownFingerprints[key] {
+                    if previous != current {
+                        knownFingerprints[key] = current
+                        changed.append(url)
+                    }
+                } else {
+                    knownFingerprints[key] = current
+                    changed.append(url)
+                }
+            }
+            urlsToNotify = changed
+        } else {
+            urlsToNotify = urls
+        }
+        if !urlsToNotify.isEmpty {
+            onChange(urlsToNotify)
+        }
     }
 
     private func changed(paths: [String], eventFlags: [FSEventStreamEventFlags]) {
@@ -107,6 +158,9 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
         defer { lock.unlock() }
         guard !cancelled else { return }
         let affected = eventRouter.affectedDocuments(paths: paths, eventFlags: eventFlags)
+        for url in affected {
+            knownFingerprints[url.standardizedFileURL.path] = DocumentStatFingerprint.capture(for: url)
+        }
         if !affected.isEmpty { onChange(affected) }
     }
 

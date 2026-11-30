@@ -1,20 +1,75 @@
 import AppKit
 
 enum MacIDEATextViewportLayout {
-    /// Above this logical line count, soft wrap stays unavailable: rewrapping
-    /// the whole buffer on every pane resize would stall the main thread, so
-    /// oversized documents keep the unwrapped geometry regardless of the
-    /// user's soft-wrap preference.
+    /// Above these thresholds, soft wrap stays unavailable: rewrapping a huge
+    /// buffer or a multi-megabyte single minified line on every pane resize
+    /// would stall the main thread, so oversized documents keep unwrapped geometry.
     static let softWrapMaximumLineCount = 50_000
+    static let softWrapMaximumUTF8Bytes = 4 * 1024 * 1024
+    static let softWrapMaximumLineLength = 4_096
 
-    static func isSoftWrapSupported(lineCount: Int) -> Bool {
+    struct TextWrapMetrics: Sendable {
+        let lineCount: Int
+        let utf8ByteCount: Int
+        let maxLineLength: Int
+    }
+
+    static func isSoftWrapSupported(
+        lineCount: Int,
+        utf8ByteCount: Int = 0,
+        maxLineLength: Int = 0
+    ) -> Bool {
         lineCount <= softWrapMaximumLineCount
+            && utf8ByteCount <= softWrapMaximumUTF8Bytes
+            && maxLineLength <= softWrapMaximumLineLength
     }
 
     /// 按编辑器 `TextLineIndex` 的同一套行终止符语义统计文本行数，
     /// 用于在缓冲区尚未替换时判定"本次即将显示的内容"。
     static func lineCount(of text: String) -> Int {
-        TextLineIndex(source: text as NSString).lineCount
+        metrics(of: text).lineCount
+    }
+
+    /// Single-pass UTF-8 scan computing logical line count (matching `TextLineIndex`
+    /// line-terminator semantics), byte size, and longest line length without
+    /// NSString bridging or per-character Obj-C dispatch.
+    static func metrics(of text: String) -> TextWrapMetrics {
+        let utf8 = text.utf8
+        let byteCount = utf8.count
+        guard byteCount > 0 else {
+            return TextWrapMetrics(lineCount: 1, utf8ByteCount: 0, maxLineLength: 0)
+        }
+        var lines = 0
+        var currentLineBytes = 0
+        var maxLineBytes = 0
+        var index = utf8.startIndex
+        while index < utf8.endIndex {
+            let byte = utf8[index]
+            utf8.formIndex(after: &index)
+            if byte == 0x0A {
+                if currentLineBytes > maxLineBytes { maxLineBytes = currentLineBytes }
+                currentLineBytes = 0
+                lines += 1
+            } else if byte == 0x0D {
+                if index < utf8.endIndex && utf8[index] == 0x0A {
+                    utf8.formIndex(after: &index)
+                }
+                if currentLineBytes > maxLineBytes { maxLineBytes = currentLineBytes }
+                currentLineBytes = 0
+                lines += 1
+            } else {
+                currentLineBytes += 1
+            }
+        }
+        if currentLineBytes > 0 {
+            if currentLineBytes > maxLineBytes { maxLineBytes = currentLineBytes }
+            lines += 1
+        }
+        return TextWrapMetrics(
+            lineCount: max(1, lines),
+            utf8ByteCount: byteCount,
+            maxLineLength: maxLineBytes
+        )
     }
 
     /// 一次更新中软换行的最终判定。`incomingLineCount` 是待替换内容
@@ -24,10 +79,16 @@ enum MacIDEATextViewportLayout {
     static func resolveSoftWrap(
         enabled: Bool,
         bufferedLineCount: Int,
-        incomingLineCount: Int?
+        incomingLineCount: Int?,
+        utf8ByteCount: Int = 0,
+        maxLineLength: Int = 0
     ) -> (isAvailable: Bool, isEffective: Bool) {
         let lineCount = incomingLineCount ?? bufferedLineCount
-        let isAvailable = isSoftWrapSupported(lineCount: lineCount)
+        let isAvailable = isSoftWrapSupported(
+            lineCount: lineCount,
+            utf8ByteCount: utf8ByteCount,
+            maxLineLength: maxLineLength
+        )
         return (isAvailable, enabled && isAvailable)
     }
 

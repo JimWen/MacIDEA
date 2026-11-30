@@ -1,6 +1,10 @@
 import Foundation
 
 actor LocalHistoryService {
+    /// Skip crossing Rust FFI with oversized snapshots; aligns with Rust core's
+    /// 2 MiB Local History per-file cap while avoiding multi-megabyte JSON copies.
+    static let maximumSnapshotBytes = 2 * 1024 * 1024
+
     private let workspaceURL: URL
     private var visibilityRules: LocalHistoryVisibilityRules
     private let storageURL: URL
@@ -49,6 +53,7 @@ actor LocalHistoryService {
 
     @discardableResult
     func record(text: String, for fileURL: URL, reason: LocalHistoryReason) throws -> LocalHistoryEntry? {
+        guard text.utf8.count <= Self.maximumSnapshotBytes else { return nil }
         guard let relativePath = relativePath(for: fileURL) else { return nil }
         return try record(relativePath: relativePath, reason: reason, content: text, pruneExpired: true)
     }

@@ -159,7 +159,7 @@ struct DiffSplitPaneView<RowOverlay: View>: View {
         side: DiffSide,
         width: CGFloat
     ) -> some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(items) { item in
                 sideItem(item, side: side, width: width)
             }

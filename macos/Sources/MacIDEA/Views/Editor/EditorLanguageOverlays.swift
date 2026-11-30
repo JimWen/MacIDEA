@@ -32,7 +32,6 @@ final class InlayHintOverlayController {
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer else { return }
 
-        layoutManager.ensureLayout(for: textContainer)
         let source = textView.string as NSString
         guard source.length > 0 else { return }
 
@@ -70,6 +69,7 @@ final class InlayHintOverlayController {
             let lineStart = characterOffset(forLine: line, in: source)
             guard lineStart < source.length else { continue }
             let lineRange = source.lineRange(for: NSRange(location: lineStart, length: 0))
+            layoutManager.ensureLayout(forCharacterRange: lineRange)
             var contentEnd = NSMaxRange(lineRange)
             while contentEnd > lineRange.location {
                 let character = source.character(at: contentEnd - 1)

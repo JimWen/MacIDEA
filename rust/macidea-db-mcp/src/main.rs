@@ -1,10 +1,19 @@
 use serde_json::{json, Map, Value};
+use sqlparser::{
+    ast::{SetExpr, Statement as SqlAstStatement, With},
+    dialect::{
+        Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    },
+    parser::Parser as SqlParser,
+};
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 fn main() {
@@ -384,7 +393,153 @@ fn check_policy(
     Ok(())
 }
 
+fn parse_sql_ast(sql: &str) -> Option<Vec<SqlAstStatement>> {
+    let dialects: Vec<Box<dyn Dialect>> = vec![
+        Box::new(GenericDialect {}),
+        Box::new(PostgreSqlDialect {}),
+        Box::new(MySqlDialect {}),
+        Box::new(SQLiteDialect {}),
+        Box::new(MsSqlDialect {}),
+    ];
+    for dialect in dialects {
+        if let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) {
+            return Some(statements);
+        }
+    }
+    None
+}
+
+fn cte_has_mutation(with: Option<&With>) -> bool {
+    let Some(with) = with else {
+        return false;
+    };
+    with.cte_tables.iter().any(|cte| {
+        matches!(
+            cte.query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ) || cte_has_mutation(cte.query.with.as_ref())
+    })
+}
+
+fn cte_has_dangerous_mutation(with: Option<&With>) -> bool {
+    let Some(with) = with else {
+        return false;
+    };
+    with.cte_tables.iter().any(|cte| {
+        let body_dangerous = match cte.query.body.as_ref() {
+            SetExpr::Update(inner) | SetExpr::Delete(inner) => is_statement_dangerous(inner),
+            _ => false,
+        };
+        body_dangerous || cte_has_dangerous_mutation(cte.query.with.as_ref())
+    })
+}
+
+fn statement_kind(statement: &SqlAstStatement) -> &'static str {
+    match statement {
+        SqlAstStatement::Query(query) => {
+            if cte_has_mutation(query.with.as_ref())
+                || matches!(
+                    query.body.as_ref(),
+                    SetExpr::Insert(_)
+                        | SetExpr::Update(_)
+                        | SetExpr::Delete(_)
+                        | SetExpr::Merge(_)
+                )
+            {
+                "mutation"
+            } else {
+                "query"
+            }
+        }
+        SqlAstStatement::Explain { .. }
+        | SqlAstStatement::ExplainTable { .. }
+        | SqlAstStatement::ShowTables { .. }
+        | SqlAstStatement::ShowColumns { .. }
+        | SqlAstStatement::ShowDatabases { .. }
+        | SqlAstStatement::ShowSchemas { .. }
+        | SqlAstStatement::ShowCreate { .. }
+        | SqlAstStatement::ShowVariable { .. }
+        | SqlAstStatement::ShowVariables { .. }
+        | SqlAstStatement::ShowStatus { .. }
+        | SqlAstStatement::ShowViews { .. }
+        | SqlAstStatement::ShowObjects { .. } => "query",
+        SqlAstStatement::Pragma { value, .. } => {
+            if value.is_none() {
+                "query"
+            } else {
+                "mutation"
+            }
+        }
+        SqlAstStatement::Insert(_)
+        | SqlAstStatement::Update(_)
+        | SqlAstStatement::Delete(_)
+        | SqlAstStatement::Merge(_) => "mutation",
+        SqlAstStatement::CreateTable(_)
+        | SqlAstStatement::CreateView(_)
+        | SqlAstStatement::CreateIndex(_)
+        | SqlAstStatement::CreateSchema { .. }
+        | SqlAstStatement::CreateDatabase { .. }
+        | SqlAstStatement::CreateFunction(_)
+        | SqlAstStatement::CreateTrigger(_)
+        | SqlAstStatement::AlterTable(_)
+        | SqlAstStatement::AlterIndex { .. }
+        | SqlAstStatement::AlterView { .. }
+        | SqlAstStatement::Drop { .. }
+        | SqlAstStatement::DropFunction { .. }
+        | SqlAstStatement::DropProcedure { .. }
+        | SqlAstStatement::DropTrigger { .. }
+        | SqlAstStatement::Truncate { .. } => "definition",
+        _ => "unknown",
+    }
+}
+
+fn is_statement_dangerous(statement: &SqlAstStatement) -> bool {
+    match statement {
+        SqlAstStatement::Drop { .. }
+        | SqlAstStatement::DropFunction { .. }
+        | SqlAstStatement::DropProcedure { .. }
+        | SqlAstStatement::DropTrigger { .. }
+        | SqlAstStatement::Truncate { .. } => true,
+        SqlAstStatement::Update(update) => update.selection.is_none(),
+        SqlAstStatement::Delete(delete) => delete.selection.is_none(),
+        SqlAstStatement::Query(query) => {
+            if cte_has_dangerous_mutation(query.with.as_ref()) {
+                return true;
+            }
+            match query.body.as_ref() {
+                SetExpr::Update(inner) | SetExpr::Delete(inner) => is_statement_dangerous(inner),
+                _ => false,
+            }
+        }
+        SqlAstStatement::Explain { statement, .. } => is_statement_dangerous(statement),
+        _ => false,
+    }
+}
+
 fn classify_sql(sql: &str) -> Value {
+    if let Some(statements) = parse_sql_ast(sql) {
+        if !statements.is_empty() {
+            let kinds: Vec<&str> = statements.iter().map(statement_kind).collect();
+            let kind = if kinds.contains(&"definition") {
+                "definition"
+            } else if kinds.contains(&"mutation") {
+                "mutation"
+            } else if kinds.iter().all(|k| *k == "query") {
+                "query"
+            } else {
+                "unknown"
+            };
+            let dangerous = statements.iter().any(is_statement_dangerous);
+            let statement_count = statements.len();
+            return json!({
+                "kind": kind,
+                "requiresConfirmation": dangerous || kind == "unknown",
+                "dangerous": dangerous,
+                "statementCount": statement_count
+            });
+        }
+    }
+    let statement_count = count_sql_statements(sql);
     let trimmed = sql.trim_start();
     let upper = trimmed.to_ascii_uppercase();
     let kind = if upper.starts_with("SELECT")
@@ -415,7 +570,25 @@ fn classify_sql(sql: &str) -> Value {
         || upper.starts_with("TRUNCATE ")
         || (upper.starts_with("UPDATE ") && !has_where)
         || (upper.starts_with("DELETE ") && !has_where);
-    json!({"kind":kind,"requiresConfirmation":dangerous || kind == "unknown","dangerous":dangerous,"statementCount":count_sql_statements(sql)})
+    json!({"kind":kind,"requiresConfirmation":dangerous || kind == "unknown","dangerous":dangerous,"statementCount":statement_count})
+}
+
+fn dollar_quote_tag_len(chars: &[char], start: usize) -> Option<usize> {
+    if start >= chars.len() || chars[start] != '$' {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '$' {
+            return Some(i + 1 - start);
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == '_') {
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn count_sql_statements(sql: &str) -> usize {
@@ -423,7 +596,7 @@ fn count_sql_statements(sql: &str) -> usize {
     let mut has_content = false;
     let mut quote = None;
     let mut line_comment = false;
-    let mut block_comment = false;
+    let mut block_comment_depth: usize = 0;
     let characters: Vec<char> = sql.chars().collect();
     let mut index = 0;
 
@@ -437,9 +610,12 @@ fn count_sql_statements(sql: &str) -> usize {
             index += 1;
             continue;
         }
-        if block_comment {
-            if character == '*' && next == Some('/') {
-                block_comment = false;
+        if block_comment_depth > 0 {
+            if character == '/' && next == Some('*') {
+                block_comment_depth += 1;
+                index += 2;
+            } else if character == '*' && next == Some('/') {
+                block_comment_depth -= 1;
                 index += 2;
             } else {
                 index += 1;
@@ -464,9 +640,24 @@ fn count_sql_statements(sql: &str) -> usize {
             continue;
         }
         if character == '/' && next == Some('*') {
-            block_comment = true;
+            block_comment_depth = 1;
             index += 2;
             continue;
+        }
+        if character == '$' {
+            if let Some(tag_len) = dollar_quote_tag_len(&characters, index) {
+                let tag = &characters[index..index + tag_len];
+                has_content = true;
+                index += tag_len;
+                while index + tag_len <= characters.len() {
+                    if &characters[index..index + tag_len] == tag {
+                        index += tag_len;
+                        break;
+                    }
+                    index += 1;
+                }
+                continue;
+            }
         }
         if matches!(character, '\'' | '"' | '`') {
             quote = Some(character);
@@ -514,6 +705,122 @@ fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing required argument: {key}"))
 }
 
+const DEFAULT_SIDECAR_TIMEOUT_MS: u64 = 60_000;
+const MAX_SIDECAR_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SIDECAR_STDERR_BYTES: usize = 1024 * 1024;
+
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let read = reader.read(&mut chunk).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining > 0 {
+            buf.extend_from_slice(&chunk[..read.min(remaining)]);
+        }
+        if read > remaining {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // Send SIGKILL to the entire child process group so nested helpers
+            // (such as ssh tunnels or shell grandchildren) release pipes immediately.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_sidecar_command(
+    executable: &PathBuf,
+    request_payload: &[u8],
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool), String> {
+    let mut command = Command::new(executable);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("Could not open sidecar stdin")?;
+    let stdout = child.stdout.take().ok_or("Could not open sidecar stdout")?;
+    let stderr = child.stderr.take().ok_or("Could not open sidecar stderr")?;
+
+    let stdout_handle = thread::spawn(move || read_bounded(stdout, MAX_SIDECAR_STDOUT_BYTES));
+    let stderr_handle = thread::spawn(move || read_bounded(stderr, MAX_SIDECAR_STDERR_BYTES));
+
+    // Start the bounded deadline BEFORE writing request_payload so a stalled sidecar
+    // that never drains stdin cannot block indefinitely on a full OS pipe buffer.
+    let deadline = Instant::now() + timeout;
+    let payload_owned = request_payload.to_vec();
+    let writer_handle = thread::spawn(move || {
+        let result = stdin.write_all(&payload_owned);
+        drop(stdin);
+        result
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_tree(&mut child);
+                    let _ = writer_handle.join();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "Database sidecar timed out after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                kill_process_tree(&mut child);
+                let _ = writer_handle.join();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(error.to_string());
+            }
+        }
+    };
+
+    let write_outcome = writer_handle
+        .join()
+        .map_err(|_| "Sidecar stdin writer panicked".to_string())?;
+    let (stdout_bytes, stdout_truncated) = stdout_handle
+        .join()
+        .map_err(|_| "Sidecar stdout reader panicked".to_string())??;
+    let (stderr_bytes, _) = stderr_handle
+        .join()
+        .map_err(|_| "Sidecar stderr reader panicked".to_string())??;
+    if let Err(error) = write_outcome {
+        if status.success() && stdout_bytes.is_empty() {
+            return Err(error.to_string());
+        }
+    }
+    Ok((status, stdout_bytes, stderr_bytes, stdout_truncated))
+}
+
 fn sidecar_call(method: &str, params: Value) -> Result<Value, String> {
     let sidecar = env::var_os("MACIDEA_DB_SIDECAR_EXECUTABLE")
         .map(PathBuf::from)
@@ -524,25 +831,29 @@ fn sidecar_call(method: &str, params: Value) -> Result<Value, String> {
             })
         })
         .ok_or("Database sidecar executable was not found")?;
+    let timeout_ms = env::var("MACIDEA_DB_MCP_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_SIDECAR_TIMEOUT_MS);
     let request = json!({"id":uuid::Uuid::new_v4().to_string(),"method":method,"params":params});
-    let mut child = Command::new(sidecar)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    child
-        .stdin
-        .take()
-        .ok_or("Could not open sidecar stdin")?
-        .write_all(request.to_string().as_bytes())
-        .map_err(|error| error.to_string())?;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    let response: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("Invalid sidecar response: {error}"))?;
-    if !output.status.success() {
+    let (status, stdout, stderr, stdout_truncated) = run_sidecar_command(
+        &sidecar,
+        request.to_string().as_bytes(),
+        Duration::from_millis(timeout_ms),
+    )?;
+    if stdout_truncated {
+        return Err("Database sidecar response exceeded maximum output limit (32 MiB)".into());
+    }
+    let response: Value = serde_json::from_slice(&stdout).map_err(|error| {
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        if stderr_text.trim().is_empty() {
+            format!("Invalid sidecar response: {error}")
+        } else {
+            format!("Invalid sidecar response: {error} ({})", stderr_text.trim())
+        }
+    })?;
+    if !status.success() {
         return Err(response
             .get("error")
             .and_then(|error| error.get("message"))
@@ -618,6 +929,55 @@ mod tests {
 
         let multiple = classify_sql("SELECT 1; /* ; */ SELECT 2;");
         assert_eq!(multiple["statementCount"], 2);
+
+        let comment_drop = classify_sql("/* innocent */\nDROP TABLE users;");
+        assert_eq!(comment_drop["kind"], "definition");
+        assert_eq!(comment_drop["dangerous"], true);
+        assert_eq!(comment_drop["requiresConfirmation"], true);
+
+        let smuggled = classify_sql("SELECT 1; DELETE FROM users;");
+        assert_eq!(smuggled["statementCount"], 2);
+        assert_eq!(smuggled["dangerous"], true);
+        assert_eq!(smuggled["kind"], "mutation");
+
+        let dollar_quoted = classify_sql("SELECT $$a;b;DROP TABLE x$$ AS literal;");
+        assert_eq!(dollar_quoted["statementCount"], 1);
+        assert_eq!(dollar_quoted["dangerous"], false);
+        assert_eq!(dollar_quoted["kind"], "query");
+
+        let cte_delete = classify_sql("WITH x AS (SELECT 1) DELETE FROM items;");
+        assert_eq!(cte_delete["dangerous"], true);
+        assert_eq!(cte_delete["requiresConfirmation"], true);
+    }
+
+    #[test]
+    fn sidecar_command_enforces_bounded_timeout_and_reaps_child() {
+        let sleeper = PathBuf::from("/bin/sleep");
+        if !sleeper.exists() {
+            return;
+        }
+        // Use a tiny shell script that ignores stdin and sleeps so we verify timeout kill + wait.
+        let dir =
+            std::env::temp_dir().join(format!("macidea-mcp-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hang.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let start = Instant::now();
+        // Send a payload larger than the OS pipe buffer (256 KiB) to ensure the
+        // deadline fires even when the child never reads stdin.
+        let large_payload = vec![b'x'; 256 * 1024];
+        let err = run_sidecar_command(&script, &large_payload, Duration::from_millis(150))
+            .expect_err("hanging sidecar must time out even on full stdin pipe");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

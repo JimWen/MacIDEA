@@ -268,8 +268,19 @@ final class MacManagedProcess: @unchecked Sendable {
         try check(posix_spawn_file_actions_init(&fileActions))
         defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        let flags = Int16(
+            POSIX_SPAWN_SETPGROUP
+                | POSIX_SPAWN_CLOEXEC_DEFAULT
+                | POSIX_SPAWN_SETSIGMASK
+                | POSIX_SPAWN_SETSIGDEF
+        )
         try check(posix_spawnattr_setflags(&attributes, flags))
+        var emptySignalMask = sigset_t()
+        sigemptyset(&emptySignalMask)
+        try check(posix_spawnattr_setsigmask(&attributes, &emptySignalMask))
+        var defaultSignals = sigset_t()
+        sigfillset(&defaultSignals)
+        try check(posix_spawnattr_setsigdefault(&attributes, &defaultSignals))
         // A pgroup value of zero creates a new group whose ID is the child PID.
         try check(posix_spawnattr_setpgroup(&attributes, 0))
         let resolvedStandardInput: Int32

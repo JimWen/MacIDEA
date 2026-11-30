@@ -8,6 +8,13 @@ use reqwest::{Client as HttpClient, Method as HttpMethod, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use sqlparser::{
+    ast::{SetExpr, Statement as SqlAstStatement, With},
+    dialect::{
+        Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
+    },
+    parser::Parser as SqlParser,
+};
 use sqlx::{
     any::AnyPoolOptions,
     mysql::{MySqlPoolOptions, MySqlRow},
@@ -2228,20 +2235,55 @@ fn scalar_string(value: &Value) -> Result<String, (String, String)> {
 
 async fn query_direct(pool: &DirectPool, sql: &str, values: &[Value], limit: u32) -> DbResult {
     require_sql(sql)?;
+    let kind = match pool {
+        DirectPool::MySql(_) => "mysql",
+        DirectPool::Postgres(_) => "postgresql",
+        DirectPool::Sqlite(_) => "sqlite",
+    };
+    ensure_read_only_query(sql, kind)?;
     let maximum = limit.clamp(1, 100_000) as usize;
     let mut rows = Vec::with_capacity(maximum.min(200));
     let (truncated, columns) = match pool {
         DirectPool::MySql(pool) => {
-            let mut stream = bind_mysql(sqlx::query(sql), values)?.fetch(pool);
-            collect_query_rows(&mut stream, maximum, &mut rows, mysql_row_json).await?
+            let mut conn = pool.acquire().await.map_err(db_error)?;
+            sqlx::query("START TRANSACTION READ ONLY")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+            let outcome = {
+                let mut stream = bind_mysql(sqlx::query(sql), values)?.fetch(&mut *conn);
+                collect_query_rows(&mut stream, maximum, &mut rows, mysql_row_json).await
+            };
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            outcome?
         }
         DirectPool::Postgres(pool) => {
-            let mut stream = bind_postgres(sqlx::query(sql), values)?.fetch(pool);
-            collect_query_rows(&mut stream, maximum, &mut rows, postgres_row_json).await?
+            let mut conn = pool.acquire().await.map_err(db_error)?;
+            sqlx::query("BEGIN TRANSACTION READ ONLY")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+            let outcome = {
+                let mut stream = bind_postgres(sqlx::query(sql), values)?.fetch(&mut *conn);
+                collect_query_rows(&mut stream, maximum, &mut rows, postgres_row_json).await
+            };
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            outcome?
         }
         DirectPool::Sqlite(pool) => {
-            let mut stream = bind_sqlite(sqlx::query(sql), values)?.fetch(pool);
-            collect_query_rows(&mut stream, maximum, &mut rows, sqlite_row_json).await?
+            let mut conn = pool.acquire().await.map_err(db_error)?;
+            sqlx::query("PRAGMA query_only = ON")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+            let outcome = {
+                let mut stream = bind_sqlite(sqlx::query(sql), values)?.fetch(&mut *conn);
+                collect_query_rows(&mut stream, maximum, &mut rows, sqlite_row_json).await
+            };
+            let _ = sqlx::query("PRAGMA query_only = OFF")
+                .execute(&mut *conn)
+                .await;
+            outcome?
         }
     };
     Ok(json!({"columns": columns, "truncated": truncated, "rows": rows}))
@@ -2912,7 +2954,203 @@ fn ensure_transaction_allowed(
     Ok(())
 }
 
+fn parse_sql_statements(sql: &str, kind: &str) -> Option<Vec<SqlAstStatement>> {
+    let dialects: Vec<Box<dyn Dialect>> = match kind {
+        "postgresql" => vec![Box::new(PostgreSqlDialect {}), Box::new(GenericDialect {})],
+        "mysql" => vec![Box::new(MySqlDialect {}), Box::new(GenericDialect {})],
+        "sqlite" => vec![Box::new(SQLiteDialect {}), Box::new(GenericDialect {})],
+        "sqlserver" => vec![Box::new(MsSqlDialect {}), Box::new(GenericDialect {})],
+        _ => vec![
+            Box::new(GenericDialect {}),
+            Box::new(PostgreSqlDialect {}),
+            Box::new(MySqlDialect {}),
+            Box::new(SQLiteDialect {}),
+            Box::new(MsSqlDialect {}),
+        ],
+    };
+    for dialect in dialects {
+        if let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) {
+            return Some(statements);
+        }
+    }
+    None
+}
+
+fn with_contains_mutation(with: Option<&With>) -> bool {
+    let Some(with) = with else {
+        return false;
+    };
+    with.cte_tables.iter().any(|cte| {
+        matches!(
+            cte.query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ) || with_contains_mutation(cte.query.with.as_ref())
+    })
+}
+
+fn with_contains_unqualified_mutation(with: Option<&With>) -> bool {
+    let Some(with) = with else {
+        return false;
+    };
+    with.cte_tables.iter().any(|cte| {
+        let dangerous_body = match cte.query.body.as_ref() {
+            SetExpr::Update(statement) => is_ast_statement_dangerous(statement),
+            SetExpr::Delete(statement) => is_ast_statement_dangerous(statement),
+            _ => false,
+        };
+        dangerous_body || with_contains_unqualified_mutation(cte.query.with.as_ref())
+    })
+}
+
+fn is_ast_statement_read_only(statement: &SqlAstStatement) -> bool {
+    match statement {
+        SqlAstStatement::Query(query) => {
+            if with_contains_mutation(query.with.as_ref()) {
+                return false;
+            }
+            match query.body.as_ref() {
+                SetExpr::Insert(_)
+                | SetExpr::Update(_)
+                | SetExpr::Delete(_)
+                | SetExpr::Merge(_) => false,
+                SetExpr::Select(select) => select.into.is_none(),
+                _ => true,
+            }
+        }
+        SqlAstStatement::Explain {
+            statement, analyze, ..
+        } => !*analyze || is_ast_statement_read_only(statement),
+        SqlAstStatement::ExplainTable { .. }
+        | SqlAstStatement::ShowTables { .. }
+        | SqlAstStatement::ShowColumns { .. }
+        | SqlAstStatement::ShowDatabases { .. }
+        | SqlAstStatement::ShowSchemas { .. }
+        | SqlAstStatement::ShowCreate { .. }
+        | SqlAstStatement::ShowFunctions { .. }
+        | SqlAstStatement::ShowVariable { .. }
+        | SqlAstStatement::ShowVariables { .. }
+        | SqlAstStatement::ShowStatus { .. }
+        | SqlAstStatement::ShowCollation { .. }
+        | SqlAstStatement::ShowViews { .. }
+        | SqlAstStatement::ShowObjects { .. } => true,
+        SqlAstStatement::Pragma { value, .. } => value.is_none(),
+        _ => false,
+    }
+}
+
+fn ensure_read_only_query(sql: &str, kind: &str) -> Result<(), (String, String)> {
+    if let Some(statements) = parse_sql_statements(sql, kind) {
+        if statements.is_empty() {
+            return Err(("invalid_sql".into(), "SQL statement is required".into()));
+        }
+        if statements.iter().all(is_ast_statement_read_only) {
+            return Ok(());
+        }
+        return Err((
+            "read_only_violation".into(),
+            "Query endpoint only permits read-only statements; use execute for writes".into(),
+        ));
+    }
+    // Dialect-specific read-only introspection (e.g. EXPLAIN QUERY PLAN, PRAGMA) may not parse
+    // under sqlparser; reject anything containing mutating keywords outside comments/strings.
+    let stripped = strip_sql_comments_and_strings(sql);
+    let mut non_empty_count = 0usize;
+    for stmt in stripped.split(';') {
+        let upper = stmt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_uppercase();
+        if upper.is_empty() {
+            continue;
+        }
+        non_empty_count += 1;
+        let starts_read_only = upper.starts_with("SELECT ")
+            || upper == "SELECT"
+            || upper.starts_with("WITH ")
+            || upper.starts_with("SHOW ")
+            || upper.starts_with("DESCRIBE ")
+            || upper.starts_with("DESC ")
+            || upper.starts_with("EXPLAIN ")
+            || (upper.starts_with("PRAGMA ") && !upper.contains('='))
+            || upper.starts_with("VALUES ");
+        let has_mutation_token = upper
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                        | "REPLACE"
+                        | "DROP"
+                        | "ALTER"
+                        | "CREATE"
+                        | "TRUNCATE"
+                        | "GRANT"
+                        | "REVOKE"
+                        | "ATTACH"
+                        | "DETACH"
+                        | "VACUUM"
+                        | "REINDEX"
+                        | "COPY"
+                        | "CALL"
+                )
+            });
+        if !starts_read_only || has_mutation_token {
+            return Err((
+                "read_only_violation".into(),
+                "Query endpoint only permits read-only statements; use execute for writes".into(),
+            ));
+        }
+    }
+    if non_empty_count == 0 {
+        return Err(("invalid_sql".into(), "SQL statement is required".into()));
+    }
+    Ok(())
+}
+
+fn is_ast_statement_dangerous(statement: &SqlAstStatement) -> bool {
+    match statement {
+        SqlAstStatement::Drop { .. }
+        | SqlAstStatement::DropFunction { .. }
+        | SqlAstStatement::DropProcedure { .. }
+        | SqlAstStatement::DropDomain(_)
+        | SqlAstStatement::DropTrigger { .. }
+        | SqlAstStatement::DropOperator { .. }
+        | SqlAstStatement::DropOperatorClass { .. }
+        | SqlAstStatement::DropOperatorFamily { .. }
+        | SqlAstStatement::DropExtension { .. }
+        | SqlAstStatement::Truncate { .. } => true,
+        SqlAstStatement::Update(update) => update.selection.is_none(),
+        SqlAstStatement::Delete(delete) => delete.selection.is_none(),
+        SqlAstStatement::Query(query) => {
+            if with_contains_unqualified_mutation(query.with.as_ref()) {
+                return true;
+            }
+            match query.body.as_ref() {
+                SetExpr::Update(inner) | SetExpr::Delete(inner) => {
+                    is_ast_statement_dangerous(inner)
+                }
+                _ => false,
+            }
+        }
+        SqlAstStatement::Explain { statement, .. } => is_ast_statement_dangerous(statement),
+        _ => false,
+    }
+}
+
 fn is_dangerous_sql(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.eq_ignore_ascii_case("RESTORE") {
+        return true;
+    }
+    if let Some(statements) = parse_sql_statements(sql, "") {
+        if !statements.is_empty() {
+            return statements.iter().any(is_ast_statement_dangerous);
+        }
+    }
     let stripped = strip_sql_comments_and_strings(sql);
     for statement in stripped.split(';') {
         let normalized = statement
@@ -2938,6 +3176,24 @@ fn is_dangerous_sql(sql: &str) -> bool {
     false
 }
 
+fn dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || bytes[start] != b'$' {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' {
+            return Some(i + 1 - start);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn strip_sql_comments_and_strings(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -2952,17 +3208,44 @@ fn strip_sql_comments_and_strings(sql: &str) -> String {
         }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 2).min(bytes.len());
             out.push(' ');
             continue;
+        }
+        if bytes[i] == b'$' {
+            if let Some(tag_len) = dollar_quote_tag(bytes, i) {
+                let tag = &bytes[i..i + tag_len];
+                out.push(' ');
+                i += tag_len;
+                while i + tag_len <= bytes.len() {
+                    if &bytes[i..i + tag_len] == tag {
+                        i += tag_len;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
         }
         if bytes[i] == b'\'' {
             out.push(' ');
             i += 1;
             while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
                 if bytes[i] == b'\'' {
                     i += 1;
                     if i < bytes.len() && bytes[i] == b'\'' {
@@ -3319,16 +3602,158 @@ async fn restore_sql_file(pool: &AnyPool, kind: &str, schema: &str, path: &str) 
     restore_sql_bytes(pool, kind, schema, &bytes).await
 }
 
+fn strip_outer_transaction_wrappers(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    for line in script.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper == "BEGIN;"
+            || upper == "BEGIN"
+            || upper == "BEGIN TRANSACTION;"
+            || upper == "BEGIN TRANSACTION"
+            || upper == "COMMIT;"
+            || upper == "COMMIT"
+            || upper == "END;"
+            || upper == "END TRANSACTION;"
+            || upper.starts_with("PRAGMA FOREIGN_KEYS=")
+            || upper.starts_with("PRAGMA FOREIGN_KEYS =")
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 async fn restore_sql_bytes(pool: &AnyPool, kind: &str, schema: &str, bytes: &[u8]) -> DbResult {
     let script = validated_sql_script(bytes)?;
-    if script.trim().is_empty() {
+    if script.trim().is_empty() || strip_sql_comments_and_strings(script).trim().is_empty() {
         return Err((
             "invalid_import".into(),
             "SQL restore file cannot be empty".into(),
         ));
     }
-    drop_database_objects(pool, kind, schema).await?;
-    execute_sql_script(pool, script).await
+    let schema = if schema.is_empty() && kind == "postgresql" {
+        "public"
+    } else {
+        schema
+    };
+    let objects = database_objects(pool, kind, schema).await?;
+    let mut drop_statements = Vec::new();
+    for (name, object_type) in objects.iter().rev() {
+        if let Some(statement) = object_drop_sql(kind, schema, name, object_type)? {
+            drop_statements.push(statement);
+        }
+    }
+
+    if matches!(kind, "sqlite" | "postgresql") {
+        let inner_script = strip_outer_transaction_wrappers(script);
+        let mut conn = pool.acquire().await.map_err(db_error)?;
+        if kind == "sqlite" {
+            sqlx::query("PRAGMA foreign_keys=OFF")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+        }
+        if let Err(begin_err) = sqlx::query("BEGIN").execute(&mut *conn).await {
+            if kind == "sqlite"
+                && sqlx::query("PRAGMA foreign_keys=ON")
+                    .execute(&mut *conn)
+                    .await
+                    .is_err()
+            {
+                let _ = conn.close().await;
+            }
+            return Err(db_error(begin_err));
+        }
+        let restore_outcome: DbResult = async {
+            for statement in &drop_statements {
+                sqlx::query(statement)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_error)?;
+            }
+            if inner_script.trim().is_empty() {
+                return Ok(json!({"rowsAffected": 0}));
+            }
+            let result = sqlx::raw_sql(&inner_script)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+            Ok(json!({"rowsAffected": result.rows_affected()}))
+        }
+        .await;
+        let final_result: DbResult = match restore_outcome {
+            Ok(value) => {
+                if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    Err(db_error(err))
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        };
+        if kind == "sqlite" {
+            if let Err(fk_err) = sqlx::query("PRAGMA foreign_keys=ON")
+                .execute(&mut *conn)
+                .await
+            {
+                let _ = conn.close().await;
+                if final_result.is_ok() {
+                    return Err(db_error(fk_err));
+                }
+            }
+        }
+        final_result
+    } else {
+        // MySQL DDL implicitly commits; validate syntax before dropping objects and always restore FK checks.
+        if parse_sql_statements(script, kind).is_none() {
+            return Err((
+                "invalid_import".into(),
+                "SQL restore script failed syntax validation before dropping existing objects"
+                    .into(),
+            ));
+        }
+        let mut conn = pool.acquire().await.map_err(db_error)?;
+        if kind == "mysql" {
+            sqlx::query("SET FOREIGN_KEY_CHECKS=0")
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+        }
+        let outcome: DbResult = async {
+            for statement in &drop_statements {
+                sqlx::query(statement)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(db_error)?;
+            }
+            let result = sqlx::raw_sql(script)
+                .execute(&mut *conn)
+                .await
+                .map_err(db_error)?;
+            Ok(json!({"rowsAffected": result.rows_affected()}))
+        }
+        .await;
+        if kind == "mysql" {
+            if let Err(fk_err) = sqlx::query("SET FOREIGN_KEY_CHECKS=1")
+                .execute(&mut *conn)
+                .await
+            {
+                // Drop the poisoned connection instead of returning it to the pool with FK checks disabled.
+                let _ = conn.close().await;
+                if outcome.is_ok() {
+                    return Err(db_error(fk_err));
+                }
+            }
+        }
+        outcome
+    }
 }
 
 async fn import_sql_bytes(pool: &AnyPool, bytes: &[u8]) -> DbResult {
@@ -3571,43 +3996,6 @@ async fn database_objects(
     rows.iter()
         .map(|row| Ok((row_string(row, 0)?, row_string(row, 1)?)))
         .collect()
-}
-
-async fn drop_database_objects(
-    pool: &AnyPool,
-    kind: &str,
-    schema: &str,
-) -> Result<(), (String, String)> {
-    let schema = if schema.is_empty() && kind == "postgresql" {
-        "public"
-    } else {
-        schema
-    };
-    match kind {
-        "mysql" => {
-            sqlx::query("SET FOREIGN_KEY_CHECKS=0")
-                .execute(pool)
-                .await
-                .map_err(db_error)?;
-        }
-        "sqlite" => {
-            sqlx::query("PRAGMA foreign_keys=OFF")
-                .execute(pool)
-                .await
-                .map_err(db_error)?;
-        }
-        _ => {}
-    }
-    let objects = database_objects(pool, kind, schema).await?;
-    for (name, object_type) in objects.iter().rev() {
-        if let Some(statement) = object_drop_sql(kind, schema, name, object_type)? {
-            sqlx::query(&statement)
-                .execute(pool)
-                .await
-                .map_err(db_error)?;
-        }
-    }
-    Ok(())
 }
 
 fn object_drop_sql(
@@ -4476,6 +4864,80 @@ mod tests {
         assert!(is_dangerous_sql("SELECT 1; TRUNCATE TABLE users"));
         assert!(is_dangerous_sql("WITH x AS (SELECT 1) DELETE FROM users"));
         assert!(!is_dangerous_sql("SELECT 'DROP TABLE users' AS txt"));
+        assert!(!is_dangerous_sql("SELECT $$DROP TABLE users$$ AS txt"));
+        assert!(is_dangerous_sql("SELECT $$ok$$; DROP TABLE users"));
+        assert!(is_dangerous_sql(
+            "/* outer /* nested */ */ DELETE FROM users"
+        ));
+    }
+
+    #[tokio::test]
+    async fn query_direct_enforces_read_only_and_restore_rolls_back_on_error() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir = std::env::temp_dir().join(format!("macidea-db-p0-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("test.sqlite");
+            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+            let sqlite_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'keep');")
+                .execute(&sqlite_pool)
+                .await
+                .unwrap();
+
+            let direct = DirectPool::Sqlite(sqlite_pool);
+            // Read-only query succeeds
+            let ok_rows = query_direct(&direct, "SELECT id, name FROM items", &[], 10)
+                .await
+                .expect("read query should succeed");
+            assert_eq!(ok_rows["rows"].as_array().unwrap().len(), 1);
+
+            // Mutating statement via query endpoint is rejected
+            let err = query_direct(&direct, "DELETE FROM items", &[], 10)
+                .await
+                .expect_err("DELETE via query_direct must fail");
+            assert_eq!(err.0, "read_only_violation");
+
+            // Multi-statement smuggling via query endpoint is rejected
+            let err2 = query_direct(&direct, "SELECT 1; DROP TABLE items", &[], 10)
+                .await
+                .expect_err("multi-statement DROP via query_direct must fail");
+            assert_eq!(err2.0, "read_only_violation");
+
+            // Failed restore rolls back dropped tables cleanly
+            let any_pool = AnyPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let bad_restore = b"BEGIN TRANSACTION;\nCREATE TABLE new_t(id INT);\nTHIS IS INVALID SQL;\nCOMMIT;\n";
+            let restore_err = restore_sql_bytes(&any_pool, "sqlite", "", bad_restore).await;
+            assert!(restore_err.is_err(), "broken restore script must fail");
+
+            let survived = query_direct(&direct, "SELECT name FROM items", &[], 10)
+                .await
+                .expect("original table must survive rolled-back restore");
+            assert_eq!(survived["rows"][0]["name"], json!("keep"));
+
+            // Pooled SQLite connection must have foreign_keys re-enabled after failed restore.
+            let fk_row = sqlx::query("PRAGMA foreign_keys")
+                .fetch_one(&any_pool)
+                .await
+                .expect("query PRAGMA foreign_keys on reused pooled connection");
+            let fk_enabled: i64 = fk_row.try_get(0).unwrap_or(0);
+            assert_eq!(fk_enabled, 1, "SQLite foreign_keys must be restored to ON");
+
+            any_pool.close().await;
+            direct.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("sqlite read-only and transactional restore test timed out");
     }
 
     #[tokio::test]
