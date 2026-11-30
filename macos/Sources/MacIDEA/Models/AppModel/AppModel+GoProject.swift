@@ -90,6 +90,7 @@ extension AppModel {
         guard isGoVisible else { return }
         isCargoVisible = false
         isAIAgentVisible = false
+        isHTTPClientVisible = false
         let snapshot = goProjectFeatureIfActive?.snapshot
         if snapshot == nil || snapshot.map(GoTreePresentation.hasDiagnosticsOrIncomplete) == true {
             refreshGoProject()

@@ -187,8 +187,80 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
 }
 
 typealias ProjectItemEditKind = MacIDEACoreContracts.ProjectItemEditKind
+typealias ProjectFileTemplate = MacIDEACoreContracts.ProjectFileTemplate
+typealias ProjectItemClipboard = MacIDEACoreContracts.ProjectItemClipboard
 typealias ProjectItemEditRequest = MacIDEACoreContracts.ProjectItemEditRequest
 typealias ProjectItemDeletionRequest = MacIDEACoreContracts.ProjectItemDeletionRequest
+
+enum CopyReferenceKind: Equatable, Sendable {
+    case absolutePath
+    case relativePath
+    case fileName
+    case pathWithLine(Int)
+}
+
+enum EditorLineEditCommandKind: Equatable, Sendable {
+    case toggleLineComment
+    case duplicateLine
+    case deleteLine
+    case moveLineUp
+    case moveLineDown
+}
+
+struct EditorLineEditCommandRequest: Equatable, Sendable {
+    let id = UUID()
+    let documentID: UUID
+    let kind: EditorLineEditCommandKind
+}
+
+enum EditorFoldCommandKind: Equatable, Sendable {
+    case toggleCurrent
+    case expandCurrent
+    case collapseCurrent
+    case expandAll
+    case collapseAll
+}
+
+struct EditorFoldCommandRequest: Equatable, Sendable {
+    let id = UUID()
+    let documentID: UUID
+    let kind: EditorFoldCommandKind
+}
+
+enum EditorSplitCommandKind: Equatable, Sendable {
+    case splitRight
+    case closeSplit
+}
+
+struct EditorSplitCommandRequest: Equatable, Sendable {
+    let id = UUID()
+    let kind: EditorSplitCommandKind
+}
+
+struct GitLogPathFilterRequest: Equatable, Sendable {
+    let id = UUID()
+    let path: String
+}
+
+enum GitToolTabKind: Equatable, Sendable {
+    case log
+    case worktrees
+}
+
+struct GitToolTabRequest: Equatable, Sendable {
+    let id = UUID()
+    let tab: GitToolTabKind
+}
+
+enum CommitSidebarTabKind: Equatable, Sendable {
+    case commit
+    case shelf
+}
+
+struct CommitSidebarTabRequest: Equatable, Sendable {
+    let id = UUID()
+    let tab: CommitSidebarTabKind
+}
 
 enum FindNotificationKeys {
     static let query = "query"

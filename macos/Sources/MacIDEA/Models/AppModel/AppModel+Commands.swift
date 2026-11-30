@@ -68,14 +68,30 @@ extension AppModel {
         let canEscalatePrecisionLSP = isLightweightIntelligenceMode
             && workspace
             && document.map { languageProviderCatalog.provider(for: $0.url)?.capabilities.contains(.languageServer) == true } == true
+        let activeFileGitChange = document.flatMap {
+            gitTreeStatusProjection.change(relativePath: $0.url.standardizedFileURL.path)
+        }
+        let debugPaused = genericDebugFeatureIfActive?.state == .paused
         for command in ProjectMenuCommand.allCases {
             let enabled: Bool
             switch command {
             case .newProject, .openProject, .openFile, .cloneRepository, .settings,
                  .languageSettings, .appearanceSettings, .checkUpdates: enabled = true
-            case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure:
+            case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure,
+                 .database, .plugins, .hideAllToolWindows, .resetLayout,
+                 .toggleSoftWrap, .zoomIn, .zoomOut, .resetZoom, .toggleLanguageIntelligenceMode:
                 enabled = workspace
-            case .save, .replaceInFile: enabled = writable
+            case .aiAgent: enabled = workspace && isAIAgentAvailable
+            case .httpClient: enabled = workspace && isHTTPClientAvailable
+            case .goTools: enabled = workspace && isGoAvailable
+            case .cargoTools: enabled = workspace && isCargoAvailable
+            case .splitRight: enabled = openDocuments.count >= 2
+            case .closeSplit: enabled = openDocuments.count >= 2
+            case .reloadFromDisk: enabled = document != nil
+            case .save, .replaceInFile, .commentLine, .duplicateLine, .deleteLine, .moveLineUp, .moveLineDown:
+                enabled = writable
+            case .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll:
+                enabled = document != nil
             case .saveAll: enabled = openDocuments.contains { $0.isDirty && !$0.isReadOnly }
             case .closeEditor:
                 enabled = document != nil || activeMediaDocument != nil
@@ -86,11 +102,16 @@ extension AppModel {
                 enabled = git
             case .find, .searchEverywhere, .findInFiles, .replaceInFiles: enabled = search
             case .terminal: enabled = workspace && available(.terminal)
-            case .run, .tests, .editConfigurations, .rescan: enabled = execution
-            case .debug: enabled = execution && available(.debug)
+            case .run, .tests, .editConfigurations, .rescan, .runConfiguration, .stopRun: enabled = execution
+            case .debug, .debugConfiguration, .stopDebug, .viewBreakpoints: enabled = execution && available(.debug)
+            case .toggleBreakpoint: enabled = document != nil && execution && available(.debug)
+            case .debugResume, .debugStepOver, .debugStepInto, .debugStepOut: enabled = debugPaused
             case .problems: enabled = workspace && language
             case .back: enabled = canNavigateBack
             case .forward: enabled = canNavigateForward
+            case .selectInProjectView: enabled = document.map { canRevealInProjectTree($0.url) } ?? false
+            case .nextError, .previousError: enabled = document != nil
+            case .previousEditorTab, .nextEditorTab: enabled = editorTabItems.count > 1
             case .goToLine, .findInFile: enabled = document != nil
             case .definition: enabled = language && supportsLanguageServerFeature(.definition)
             case .implementation:
@@ -111,9 +132,11 @@ extension AppModel {
             case .restartLanguageServers: enabled = workspace && language
             case .fileHistory: enabled = document != nil && history
             case .projectHistory: enabled = workspace && history
-            case .push, .update, .newBranch: enabled = branch
+            case .push, .update, .newBranch, .gitCompareWithBranch: enabled = branch
             case .fetch: enabled = repository && !isPerformingBranchOperation
-            case .branches: enabled = repository
+            case .branches, .gitStashShelf, .gitWorktrees, .gitCreatePatch, .gitApplyPatch: enabled = repository
+            case .toggleBlame, .gitFileHistory: enabled = repository && document != nil
+            case .gitFileDiff, .gitFileRollback: enabled = repository && activeFileGitChange != nil
             case .mergeWindows, .detachWindow, .previousProject, .nextProject:
                 enabled = workspace // The native window projection narrows this.
             }
@@ -123,21 +146,25 @@ extension AppModel {
                 result.bindings[command] = binding
             }
         }
-        if isSidebarVisible {
-            switch selectedSidebar {
-            case .project: result.selected.insert(.project)
-            case .structure: result.selected.insert(.structure)
-            case .changes: result.selected.insert(.commit)
-            case .search: result.selected.insert(.find)
-            default: break
-            }
+        if isDockedToolOpen(.project, defaultZone: .leftTop) { result.selected.insert(.project) }
+        if isDockedToolOpen(.structure, defaultZone: .leftTop) { result.selected.insert(.structure) }
+        if isDockedToolOpen(.commit, defaultZone: .leftTop) { result.selected.insert(.commit) }
+        if isDockedToolOpen(.find, defaultZone: .leftTop) { result.selected.insert(.find) }
+        if isDockedToolOpen(.database, defaultZone: .leftTop) { result.selected.insert(.database) }
+        if isDockedToolOpen(.git, defaultZone: .bottomLeft) { result.selected.insert(.git) }
+        if isDockedToolOpen(.terminal, defaultZone: .bottomLeft) { result.selected.insert(.terminal) }
+        if isDockedToolOpen(.run, defaultZone: .bottomLeft) { result.selected.insert(.run) }
+        if isDockedToolOpen(.debug, defaultZone: .bottomLeft) { result.selected.insert(.debug) }
+        if isDockedToolOpen(.tests, defaultZone: .bottomLeft) { result.selected.insert(.tests) }
+        if isDockedToolOpen(.problems, defaultZone: .bottomLeft) { result.selected.insert(.problems) }
+        if isDockedToolOpen(.aiAgent, defaultZone: .rightTop) { result.selected.insert(.aiAgent) }
+        if isDockedToolOpen(.httpClient, defaultZone: .rightTop) { result.selected.insert(.httpClient) }
+        if isDockedToolOpen(.goTools, defaultZone: .rightTop) { result.selected.insert(.goTools) }
+        if isDockedToolOpen(.cargoTools, defaultZone: .rightTop) { result.selected.insert(.cargoTools) }
+        if settings.editorSoftWrapEnabled { result.selected.insert(.toggleSoftWrap) }
+        if let activeURL = document?.url.standardizedFileURL, blameVisibleURL == activeURL {
+            result.selected.insert(.toggleBlame)
         }
-        if isGitLogVisible { result.selected.insert(.git) }
-        if isTerminalVisible { result.selected.insert(.terminal) }
-        if isRunVisible { result.selected.insert(.run) }
-        if isDebugVisible { result.selected.insert(.debug) }
-        if isTestsVisible { result.selected.insert(.tests) }
-        if isProblemsVisible { result.selected.insert(.problems) }
         result.recentProjects = recentProjects
         return result
     }
@@ -162,9 +189,31 @@ extension AppModel {
         case .saveAll: scheduleMenuCommand(request, canBegin: canBegin) { model in _ = await model.saveAllDocuments() }
         case .closeEditor: _ = requestCloseActiveWorkbenchItem()
         case .synchronize: scheduleMenuCommand(request, canBegin: canBegin) { model in await model.refreshWorkspace() }
-        case .project, .structure, .commit, .find, .terminal, .run, .debug, .tests, .problems:
+        case .reloadFromDisk:
+            if let url = activeDocument?.url {
+                scheduleMenuCommand(request, canBegin: canBegin) { model in await model.reloadFileFromDisk(url) }
+            }
+        case .project, .structure, .commit, .find, .database, .terminal, .run, .debug, .tests, .problems,
+             .aiAgent, .httpClient, .goTools, .cargoTools, .plugins, .hideAllToolWindows, .toggleSoftWrap, .toggleBlame,
+             .selectInProjectView, .nextError, .previousError, .previousEditorTab, .nextEditorTab,
+             .toggleLanguageIntelligenceMode,
+             .runConfiguration, .debugConfiguration, .stopRun, .stopDebug,
+             .debugResume, .debugStepOver, .debugStepInto, .debugStepOut, .toggleBreakpoint, .viewBreakpoints:
             if let id = command.shortcutID { performShortcutCommand(id: id) }
-        case .git: scheduleMenuCommand(request, canBegin: canBegin) { model in await model.toggleGitLog() }
+        case .resetLayout: resetWorkbenchLayout()
+        case .splitRight: requestEditorSplit(.splitRight)
+        case .closeSplit: requestEditorSplit(.closeSplit)
+        case .zoomIn: increaseEditorFontSize()
+        case .zoomOut: decreaseEditorFontSize()
+        case .resetZoom: resetEditorFontSize()
+        case .git:
+            scheduleMenuCommand(request, canBegin: canBegin) { model in
+                if model.dockZone(for: .git, defaultZone: .bottomLeft) == .bottomLeft {
+                    await model.toggleGitLog()
+                } else {
+                    model.toggleDockedTool(.git, defaultZone: .bottomLeft) {}
+                }
+            }
         case .back: navigateBack()
         case .forward: navigateForward()
         case .searchEverywhere: toggleSearchEverywhere()
@@ -179,6 +228,15 @@ extension AppModel {
         case .completeSymbol: triggerCompleteSymbol()
         case .parameterInfo: triggerParameterInfo()
         case .quickDocumentation: triggerQuickDocumentation()
+        case .commentLine: requestEditorLineEdit(.toggleLineComment)
+        case .duplicateLine: requestEditorLineEdit(.duplicateLine)
+        case .deleteLine: requestEditorLineEdit(.deleteLine)
+        case .moveLineUp: requestEditorLineEdit(.moveLineUp)
+        case .moveLineDown: requestEditorLineEdit(.moveLineDown)
+        case .foldExpand: requestEditorFold(.expandCurrent)
+        case .foldCollapse: requestEditorFold(.collapseCurrent)
+        case .foldExpandAll: requestEditorFold(.expandAll)
+        case .foldCollapseAll: requestEditorFold(.collapseAll)
         case .findInFile: showFindBar()
         case .replaceInFile: showReplaceBar()
         case .findInFiles: openProjectSearch()
@@ -205,6 +263,27 @@ extension AppModel {
                 guard await model.activateGitModule() != nil, model.isMenuRequestCurrent(request) else { return }
                 if !model.isGitLogVisible { await model.toggleGitLog() }
             }
+        case .gitFileDiff:
+            if let url = activeDocument?.url,
+               let change = gitTreeStatusProjection.change(relativePath: url.standardizedFileURL.path) {
+                selectChange(change)
+            }
+        case .gitFileHistory:
+            if let url = activeDocument?.url {
+                scheduleMenuCommand(request, canBegin: canBegin) { model in await model.showGitHistory(for: url) }
+            }
+        case .gitFileRollback:
+            if let url = activeDocument?.url { requestRollbackProjectItem(url) }
+        case .gitStashShelf:
+            scheduleMenuCommand(request, canBegin: canBegin) { model in await model.showGitShelfTab() }
+        case .gitWorktrees:
+            scheduleMenuCommand(request, canBegin: canBegin) { model in await model.showGitWorktreesTab() }
+        case .gitCreatePatch:
+            scheduleMenuCommand(request, canBegin: canBegin) { model in await model.requestCreateGitPatch() }
+        case .gitApplyPatch:
+            scheduleMenuCommand(request, canBegin: canBegin) { model in await model.requestApplyGitPatch() }
+        case .gitCompareWithBranch:
+            scheduleMenuCommand(request, canBegin: canBegin) { model in await model.compareWithCurrentBranch() }
         case .closeProject, .mergeWindows, .detachWindow, .previousProject, .nextProject:
             break // The native router owns window operations and close confirmation.
         case .newProject, .openProject, .openFile, .cloneRepository, .settings,

@@ -90,6 +90,7 @@ extension AppModel {
         guard isCargoVisible else { return }
         isGoVisible = false
         isAIAgentVisible = false
+        isHTTPClientVisible = false
         if cargoProjectFeatureIfActive?.snapshot == nil { refreshCargoProject() }
     }
 

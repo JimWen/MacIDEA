@@ -11,14 +11,25 @@ struct ProjectCommandContext: Equatable, Hashable, Sendable {
 
 enum ProjectMenuCommand: String, CaseIterable, Sendable {
     case newProject, newFile, newDirectory, openProject, openFile, cloneRepository
-    case closeProject, save, saveAll, closeEditor, synchronize, settings, checkUpdates
-    case project, structure, commit, find, git, terminal, run, debug, tests, problems
+    case closeProject, save, saveAll, closeEditor, synchronize, reloadFromDisk, settings, checkUpdates
+    case project, structure, commit, find, database, git, terminal, run, debug, tests, problems
+    case aiAgent, httpClient, goTools, cargoTools, plugins
+    case hideAllToolWindows, resetLayout, splitRight, closeSplit
+    case toggleSoftWrap, toggleBlame, zoomIn, zoomOut, resetZoom
     case mergeWindows, detachWindow, previousProject, nextProject
     case back, forward, searchEverywhere, goToLine, definition, implementation, usages
+    case selectInProjectView, nextError, previousError, previousEditorTab, nextEditorTab
     case renameSymbol, formatDocument, sourceActions, refactorThis, completeSymbol, parameterInfo, quickDocumentation
+    case commentLine, duplicateLine, deleteLine, moveLineUp, moveLineDown
+    case foldExpand, foldCollapse, foldExpandAll, foldCollapseAll
+    case toggleLanguageIntelligenceMode
+    case runConfiguration, debugConfiguration, stopRun, stopDebug
+    case debugResume, debugStepOver, debugStepInto, debugStepOut, toggleBreakpoint, viewBreakpoints
     case findInFile, replaceInFile, findInFiles, replaceInFiles, findNext, findPrevious
     case editConfigurations, rescan, languageSettings, appearanceSettings, restartLanguageServers
     case fileHistory, projectHistory, showCommit, push, update, fetch, branches, newBranch, showLog
+    case gitFileDiff, gitFileHistory, gitFileRollback
+    case gitStashShelf, gitWorktrees, gitCreatePatch, gitApplyPatch, gitCompareWithBranch
 
     var shortcutID: String? {
         switch self {
@@ -30,12 +41,21 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .structure: "toggle-structure"
         case .commit: "toggle-commit"
         case .find: "toggle-find"
+        case .database: "toggle-database"
         case .git: "toggle-git-log"
         case .terminal: "toggle-terminal"
         case .run: "toggle-run"
         case .debug: "toggle-debug"
         case .tests: "toggle-tests"
         case .problems: "toggle-problems"
+        case .aiAgent: "toggle-ai-agent"
+        case .httpClient: "toggle-http-client"
+        case .goTools: "toggle-go"
+        case .cargoTools: "toggle-cargo"
+        case .plugins: "toggle-plugins"
+        case .hideAllToolWindows: "hide-all-tool-windows"
+        case .toggleSoftWrap: "toggle-soft-wrap"
+        case .toggleBlame: "toggle-blame"
         case .back: "navigate-back"
         case .forward: "navigate-forward"
         case .searchEverywhere: "search-everywhere"
@@ -43,6 +63,11 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .definition: "go-to-definition"
         case .implementation: "go-to-implementation"
         case .usages: "find-usages"
+        case .selectInProjectView: "select-in-project-view"
+        case .nextError: "next-error"
+        case .previousError: "previous-error"
+        case .previousEditorTab: "previous-editor-tab"
+        case .nextEditorTab: "next-editor-tab"
         case .renameSymbol: "rename-symbol"
         case .formatDocument: "format-document"
         case .sourceActions: "source-actions"
@@ -50,6 +75,17 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .completeSymbol: "complete-symbol"
         case .parameterInfo: "parameter-info"
         case .quickDocumentation: "quick-documentation"
+        case .toggleLanguageIntelligenceMode: "toggle-language-intelligence-mode"
+        case .runConfiguration: "run"
+        case .debugConfiguration: "debug"
+        case .stopRun: "stop-run"
+        case .stopDebug: "stop-debug"
+        case .debugResume: "debug-resume"
+        case .debugStepOver: "debug-step-over"
+        case .debugStepInto: "debug-step-into"
+        case .debugStepOut: "debug-step-out"
+        case .toggleBreakpoint: "toggle-breakpoint"
+        case .viewBreakpoints: "view-breakpoints"
         case .findInFile: "find-in-file"
         case .replaceInFile: "replace-in-file"
         case .findInFiles: "search-in-project"
@@ -93,12 +129,16 @@ struct ProjectCommandRequest: Equatable {
     func matches(_ state: ProjectCommandState) -> Bool {
         switch command {
         case .closeEditor: return state.activeEditorItem == editorItem
-        case .save, .findInFile, .replaceInFile, .goToLine, .definition,
+        case .save, .reloadFromDisk, .findInFile, .replaceInFile, .goToLine, .definition,
              .implementation, .usages, .renameSymbol, .formatDocument,
              .sourceActions, .refactorThis, .completeSymbol, .parameterInfo, .quickDocumentation,
+             .commentLine, .duplicateLine, .deleteLine, .moveLineUp, .moveLineDown,
+             .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll,
+             .toggleBlame, .gitFileDiff, .gitFileHistory, .gitFileRollback,
+             .selectInProjectView, .nextError, .previousError,
              .fileHistory, .findNext, .findPrevious:
             return state.activeDocumentID == documentID
-        case .push, .update, .newBranch:
+        case .push, .update, .newBranch, .gitCompareWithBranch:
             return state.currentReferenceID == referenceID
         default: return true
         }

@@ -84,7 +84,10 @@ extension AppModel {
     func terminalTitle(for session: TerminalSession) -> String { terminalFeature?.terminalTitle(for: session) ?? "Local" }
 
     @discardableResult
-    func createTerminalSession(shellPath: String? = nil) -> TerminalSession? {
+    func createTerminalSession(
+        shellPath: String? = nil,
+        workingDirectory: URL? = nil
+    ) -> TerminalSession? {
         guard let workspaceURL else { return nil }
         if let error = settings.terminalConfigurationLoadError {
             showNotification(error)
@@ -96,6 +99,10 @@ extension AppModel {
         if let shellPath {
             configuration.shell = .custom
             configuration.customProgram = shellPath
+        }
+        if let workingDirectory {
+            configuration.workingDirectory = .custom
+            configuration.customDirectory = workingDirectory.standardizedFileURL.path
         }
         let context = TerminalLaunchContext(
             projectURL: workspaceURL, firstProjectURL: workspaceURL,
@@ -111,6 +118,15 @@ extension AppModel {
             return nil
         }
         return createTerminalSession(feature: feature, configuration: configuration, context: context)
+    }
+
+    func openTerminal(at url: URL) {
+        let normalized = url.standardizedFileURL
+        let targetDirectory = services.fileOperations.isDirectory(at: normalized)
+            ? normalized
+            : normalized.deletingLastPathComponent()
+        platformUI.beginFocusHandoff(to: .terminal)
+        _ = createTerminalSession(workingDirectory: targetDirectory)
     }
 
     private func createTerminalSession(

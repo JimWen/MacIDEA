@@ -264,17 +264,35 @@ private final class ProjectTreeActions: @unchecked Sendable {
     nonisolated func runExecutable(_ url: URL) {
         Task { @MainActor in self.model.runExecutable(url) }
     }
-    nonisolated func requestCreateFile(_ url: URL) {
-        Task { @MainActor in self.model.requestCreateFile(in: url) }
+    nonisolated func requestCreateFile(_ url: URL, template: ProjectFileTemplate = .plain) {
+        Task { @MainActor in self.model.requestCreateFile(in: url, template: template) }
     }
     nonisolated func requestCreateDirectory(_ url: URL) {
         Task { @MainActor in self.model.requestCreateDirectory(in: url) }
     }
+    nonisolated func copyItem(_ url: URL) {
+        Task { @MainActor in self.model.copyProjectItem(url) }
+    }
+    nonisolated func cutItem(_ url: URL) {
+        Task { @MainActor in self.model.cutProjectItem(url) }
+    }
+    nonisolated func canPaste(into url: URL) -> Bool {
+        MainActor.assumeIsolated { self.model.canPasteProjectItem(into: url) }
+    }
+    nonisolated func paste(into url: URL) {
+        Task { await self.model.pasteProjectItem(into: url) }
+    }
     nonisolated func revealInFinder(_ url: URL) {
         Task { @MainActor in self.model.revealProjectItemInFinder(url) }
     }
+    nonisolated func openInTerminal(_ url: URL) {
+        Task { @MainActor in self.model.openTerminal(at: url) }
+    }
     nonisolated func copyPath(_ url: URL, relative: Bool) {
         Task { @MainActor in self.model.copyProjectItemPath(url, relative: relative) }
+    }
+    nonisolated func copyReference(_ url: URL, kind: CopyReferenceKind) {
+        Task { @MainActor in self.model.copyProjectItemReference(url, kind: kind) }
     }
     nonisolated func duplicate(_ url: URL) {
         Task { await self.model.duplicateProjectItem(at: url) }
@@ -287,8 +305,32 @@ private final class ProjectTreeActions: @unchecked Sendable {
             self.model.requestDeleteProjectItem(at: url, isDirectory: isDirectory)
         }
     }
+    nonisolated func reloadFromDisk(_ url: URL) {
+        Task { await self.model.reloadFileFromDisk(url) }
+    }
     nonisolated func refreshWorkspace() {
         Task { await self.model.refreshWorkspace() }
+    }
+    nonisolated func findInFolder(_ url: URL) {
+        Task { @MainActor in self.model.openProjectSearch(in: url) }
+    }
+    nonisolated func replaceInFolder(_ url: URL) {
+        Task { @MainActor in self.model.openProjectReplace(in: url) }
+    }
+    nonisolated func pendingCompareFileURL() -> URL? {
+        MainActor.assumeIsolated { self.model.pendingCompareFileURL }
+    }
+    nonisolated func selectForCompare(_ url: URL) {
+        Task { @MainActor in self.model.selectFileForCompare(url) }
+    }
+    nonisolated func compareWithSelected(_ url: URL) {
+        Task { await self.model.compareWithSelectedFile(url) }
+    }
+    nonisolated func compareWithClipboard(_ url: URL) {
+        Task { await self.model.compareFileWithClipboard(url) }
+    }
+    nonisolated func compareWithFile(_ url: URL) {
+        Task { await self.model.compareFileWithChosenFile(url) }
     }
     nonisolated func markDirectory(_ url: URL, as mark: WorkspaceDirectoryMark) {
         Task { await self.model.markProjectDirectory(url, as: mark) }
@@ -298,6 +340,30 @@ private final class ProjectTreeActions: @unchecked Sendable {
     }
     nonisolated func selectChange(_ change: GitChange) {
         Task { @MainActor in self.model.selectChange(change) }
+    }
+    nonisolated func showGitHistory(_ url: URL) {
+        Task { await self.model.showGitHistory(for: url) }
+    }
+    nonisolated func toggleBlame(_ url: URL) {
+        Task { @MainActor in self.model.toggleBlame(for: url) }
+    }
+    nonisolated func isBlameVisible(for url: URL) -> Bool {
+        MainActor.assumeIsolated { self.model.blameVisibleURL == url.standardizedFileURL }
+    }
+    nonisolated func stageItem(_ url: URL) {
+        Task { await self.model.stageProjectItem(url) }
+    }
+    nonisolated func unstageItem(_ url: URL) {
+        Task { await self.model.unstageProjectItem(url) }
+    }
+    nonisolated func requestRollback(_ url: URL) {
+        Task { @MainActor in self.model.requestRollbackProjectItem(url) }
+    }
+    nonisolated func commitItem(_ url: URL) {
+        Task { await self.model.commitProjectItem(url) }
+    }
+    nonisolated func addToGitignore(_ url: URL) {
+        Task { await self.model.addProjectItemToGitignore(url) }
     }
     nonisolated func showLocalHistory(_ url: URL) {
         Task { @MainActor in self.model.showLocalHistory(for: url) }
@@ -533,61 +599,89 @@ private struct FileNodeRow: View {
         }
     }
 
-    private var directoryContextMenuItems: [MacIDEAContextMenuItem] {
-        var items: [MacIDEAContextMenuItem] = []
+    private func newItemSubmenu(targetDirectory: URL) -> MacIDEAContextMenuItem {
+        .submenu("New", items: [
+            .action("File…", systemImage: "doc") {
+                actions.requestCreateFile(targetDirectory, template: .plain)
+            },
+            .action("Directory…", systemImage: "folder") {
+                actions.requestCreateDirectory(targetDirectory)
+            },
+            .separator,
+            .action("Go File…", systemImage: "chevron.left.forwardslash.chevron.right") {
+                actions.requestCreateFile(targetDirectory, template: .goFile)
+            },
+            .action("Rust File…", systemImage: "chevron.left.forwardslash.chevron.right") {
+                actions.requestCreateFile(targetDirectory, template: .rustFile)
+            },
+            .action("Python File…", systemImage: "chevron.left.forwardslash.chevron.right") {
+                actions.requestCreateFile(targetDirectory, template: .pythonFile)
+            },
+            .action("Markdown File…", systemImage: "doc.richtext") {
+                actions.requestCreateFile(targetDirectory, template: .markdownFile)
+            }
+        ])
+    }
 
-        items += [
-            .submenu("New", items: [
-                .action("New File…", systemImage: "doc") {
-                    actions.requestCreateFile(node.url)
-                },
-                .action("New Directory…", systemImage: "folder") {
-                    actions.requestCreateDirectory(node.url)
-                }
-            ]),
+    private func copyPathSubmenu(for url: URL) -> MacIDEAContextMenuItem {
+        .submenu("Copy Path / Reference", items: [
+            .action("Absolute Path", systemImage: "doc.on.doc") {
+                actions.copyReference(url, kind: .absolutePath)
+            },
+            .action("Path From Content Root") {
+                actions.copyReference(url, kind: .relativePath)
+            },
+            .action("File Name") {
+                actions.copyReference(url, kind: .fileName)
+            }
+        ])
+    }
+
+    private func openInSubmenu(for url: URL) -> MacIDEAContextMenuItem {
+        .submenu("Open In", items: [
+            .action("Finder", systemImage: "folder") {
+                actions.revealInFinder(url)
+            },
+            .action("Terminal", systemImage: "terminal") {
+                actions.openInTerminal(url)
+            }
+        ])
+    }
+
+    private var directoryContextMenuItems: [MacIDEAContextMenuItem] {
+        var items: [MacIDEAContextMenuItem] = [
+            newItemSubmenu(targetDirectory: node.url),
             .separator
         ]
 
-        if gitStatus.kind(for: node.url, isDirectory: true) != nil {
+        if depth > 0 {
             items += [
-                .action("Show Git Diff", systemImage: "arrow.triangle.branch") {
-                    actions.showGitDirectoryDiff(node.url)
+                .action("Cut", systemImage: "scissors") {
+                    actions.cutItem(node.url)
                 },
-                .separator
+                .action("Copy", systemImage: "doc.on.doc") {
+                    actions.copyItem(node.url)
+                }
             ]
         }
-
+        items.append(
+            .action("Paste", systemImage: "doc.on.clipboard", isEnabled: actions.canPaste(into: node.url)) {
+                actions.paste(into: node.url)
+            }
+        )
         items += [
-            .submenu("Mark Target As", items: directoryMarkMenuItems),
-            .separator
+            copyPathSubmenu(for: node.url),
+            .separator,
+            .action("Find in Folder…", systemImage: "magnifyingglass") {
+                actions.findInFolder(node.url)
+            },
+            .action("Replace in Folder…", systemImage: "arrow.left.arrow.right") {
+                actions.replaceInFolder(node.url)
+            }
         ]
 
-        if depth == 0 {
+        if depth > 0 {
             items += [
-                .action("Show Project in Finder", systemImage: "folder") {
-                    actions.revealInFinder(node.url)
-                },
-                .action("Show Project Local History…", systemImage: "clock.arrow.circlepath") {
-                    actions.showProjectLocalHistory()
-                },
-                .action("Copy Project Path", systemImage: "doc.on.doc") {
-                    actions.copyPath(node.url, relative: false)
-                },
-                .action("Copy Relative Path") {
-                    actions.copyPath(node.url, relative: true)
-                }
-            ]
-        } else {
-            items += [
-                .action("Show in Finder", systemImage: "folder") {
-                    actions.revealInFinder(node.url)
-                },
-                .action("Copy Path", systemImage: "doc.on.doc") {
-                    actions.copyPath(node.url, relative: false)
-                },
-                .action("Copy Relative Path") {
-                    actions.copyPath(node.url, relative: true)
-                },
                 .separator,
                 .action("Duplicate") {
                     actions.duplicate(node.url)
@@ -601,9 +695,58 @@ private struct FileNodeRow: View {
             ]
         }
 
+        if gitStatus.repositoryRoot != nil {
+            let hasDirectoryChange = gitStatus.kind(for: node.url, isDirectory: true) != nil
+            var gitItems: [MacIDEAContextMenuItem] = [
+                .action("Commit…", systemImage: "checkmark.circle") {
+                    actions.commitItem(node.url)
+                }
+            ]
+            if hasDirectoryChange {
+                gitItems.append(
+                    .action("Show Git Diff", systemImage: "arrow.triangle.branch") {
+                        actions.showGitDirectoryDiff(node.url)
+                    }
+                )
+            }
+            gitItems.append(
+                .action("Show History", systemImage: "clock") {
+                    actions.showGitHistory(node.url)
+                }
+            )
+            if hasDirectoryChange {
+                gitItems += [
+                    .separator,
+                    .action("Stage", systemImage: "plus.circle") {
+                        actions.stageItem(node.url)
+                    },
+                    .action("Unstage", systemImage: "minus.circle") {
+                        actions.unstageItem(node.url)
+                    }
+                ]
+            }
+            if depth > 0 {
+                gitItems += [
+                    .separator,
+                    .action("Add to .gitignore", systemImage: "eye.slash") {
+                        actions.addToGitignore(node.url)
+                    }
+                ]
+            }
+            items += [.separator, .submenu("Git", items: gitItems)]
+        }
+
         items += [
             .separator,
-            .action("Refresh", systemImage: "arrow.clockwise") {
+            .submenu("Local History", items: [
+                .action("Show Project Local History…", systemImage: "clock.arrow.circlepath") {
+                    actions.showProjectLocalHistory()
+                }
+            ]),
+            .submenu("Mark Directory As", items: directoryMarkMenuItems),
+            openInSubmenu(for: node.url),
+            .separator,
+            .action("Reload from Disk", systemImage: "arrow.clockwise") {
                 actions.refreshWorkspace()
             }
         ]
@@ -664,21 +807,24 @@ private struct FileNodeRow: View {
     }
 
     private var fileContextMenuItems: [MacIDEAContextMenuItem] {
+        let parentDirectory = node.url.deletingLastPathComponent()
+        let change = gitStatus.change(for: node.url)
         var items: [MacIDEAContextMenuItem] = [
             .action("Open") {
                 actions.openFile(node.url)
-            }
-        ]
-
-        if let change = gitStatus.change(for: node.url) {
-            items += [
-                .action("Show Git Diff", systemImage: "arrow.triangle.branch") {
-                    actions.selectChange(change)
-                }
-            ]
-        }
-
-        items += [
+            },
+            newItemSubmenu(targetDirectory: parentDirectory),
+            .separator,
+            .action("Cut", systemImage: "scissors") {
+                actions.cutItem(node.url)
+            },
+            .action("Copy", systemImage: "doc.on.doc") {
+                actions.copyItem(node.url)
+            },
+            .action("Paste", systemImage: "doc.on.clipboard", isEnabled: actions.canPaste(into: parentDirectory)) {
+                actions.paste(into: parentDirectory)
+            },
+            copyPathSubmenu(for: node.url),
             .separator,
             .action("Duplicate") {
                 actions.duplicate(node.url)
@@ -686,21 +832,99 @@ private struct FileNodeRow: View {
             .action("Rename…") {
                 actions.requestRename(node.url)
             },
-            .action("Local History…", systemImage: "clock.arrow.circlepath") {
-                actions.showLocalHistory(node.url)
-            },
             .action("Move to Trash", systemImage: "trash", role: .destructive) {
                 actions.requestDelete(node.url, false)
+            }
+        ]
+
+        var compareItems: [MacIDEAContextMenuItem] = [
+            .action("Compare With Clipboard", systemImage: "doc.on.clipboard") {
+                actions.compareWithClipboard(node.url)
             },
+            .action("Compare With…", systemImage: "arrow.left.arrow.right") {
+                actions.compareWithFile(node.url)
+            }
+        ]
+        if let selectedForCompare = actions.pendingCompareFileURL(),
+           selectedForCompare != node.url.standardizedFileURL {
+            compareItems.append(
+                .action("Compare with '\(selectedForCompare.lastPathComponent)'", systemImage: "square.split.2x1") {
+                    actions.compareWithSelected(node.url)
+                }
+            )
+        }
+        compareItems.append(
+            .action("Select for Compare", systemImage: "pin") {
+                actions.selectForCompare(node.url)
+            }
+        )
+        items += [.separator, .submenu("Compare", items: compareItems)]
+
+        if gitStatus.repositoryRoot != nil {
+            var gitItems: [MacIDEAContextMenuItem] = [
+                .action("Commit…", systemImage: "checkmark.circle") {
+                    actions.commitItem(node.url)
+                }
+            ]
+            if let change {
+                gitItems.append(
+                    .action("Show Git Diff", systemImage: "arrow.triangle.branch") {
+                        actions.selectChange(change)
+                    }
+                )
+            }
+            gitItems += [
+                .action("Show History", systemImage: "clock") {
+                    actions.showGitHistory(node.url)
+                },
+                .action(
+                    "Annotate with Git Blame",
+                    systemImage: "person.text.rectangle",
+                    shortcut: actions.isBlameVisible(for: node.url) ? "✓" : nil
+                ) {
+                    actions.toggleBlame(node.url)
+                }
+            ]
+            if let change {
+                gitItems.append(.separator)
+                if !change.isStaged {
+                    gitItems.append(
+                        .action("Stage", systemImage: "plus.circle") {
+                            actions.stageItem(node.url)
+                        }
+                    )
+                } else {
+                    gitItems.append(
+                        .action("Unstage", systemImage: "minus.circle") {
+                            actions.unstageItem(node.url)
+                        }
+                    )
+                }
+                gitItems.append(
+                    .action("Rollback…", systemImage: "arrow.uturn.backward", role: .destructive) {
+                        actions.requestRollback(node.url)
+                    }
+                )
+            }
+            gitItems += [
+                .separator,
+                .action("Add to .gitignore", systemImage: "eye.slash") {
+                    actions.addToGitignore(node.url)
+                }
+            ]
+            items += [.submenu("Git", items: gitItems)]
+        }
+
+        items += [
+            .submenu("Local History", items: [
+                .action("Show History…", systemImage: "clock.arrow.circlepath") {
+                    actions.showLocalHistory(node.url)
+                }
+            ]),
+            openInSubmenu(for: node.url),
             .separator,
-            .action("Show in Finder", systemImage: "folder") {
-                actions.revealInFinder(node.url)
-            },
-            .action("Copy Path", systemImage: "doc.on.doc") {
-                actions.copyPath(node.url, relative: false)
-            },
-            .action("Copy Relative Path") {
-                actions.copyPath(node.url, relative: true)
+            .action("Reload from Disk", systemImage: "arrow.clockwise") {
+                actions.reloadFromDisk(node.url)
             }
         ]
         return items
@@ -885,7 +1109,7 @@ private struct ProjectItemNameDialogContent: View {
     }
 
     private var title: String {
-        request.kind == .createDirectory ? "New Directory" : "New File"
+        request.kind == .createDirectory ? "New Directory" : request.template.dialogTitle
     }
 }
 
@@ -954,7 +1178,7 @@ private struct ProjectItemNameDialog: View {
 
     private var title: String {
         switch request.kind {
-        case .createFile: "New File"
+        case .createFile: request.template.dialogTitle
         case .createDirectory: "New Directory"
         case .rename: "Rename"
         }

@@ -129,12 +129,33 @@ struct GitLogView: View {
             guard tail.state == .completed || tail.state == .unconfirmed, tail.succeeded == false else { return }
             selectedGitToolTab = .console
         }
+        .onChange(of: model.requestedGitLogPathFilter) { request in
+            guard let request else { return }
+            selectedGitToolTab = .log
+            gitLogPathFilter = request.path
+            gitLogPathDraft = request.path
+        }
+        .onChange(of: model.requestedGitToolTab) { request in
+            guard let request else { return }
+            switch request.tab {
+            case .log: selectedGitToolTab = .log
+            case .worktrees: selectedGitToolTab = .worktrees
+            }
+        }
         .sheet(isPresented: $showsFetchOptions) {
             GitFetchDialog(feature: feature) { options in
                 Task { await feature.fetchGit(options: options) }
             }
         }
         .onAppear {
+            if let filterRequest = model.requestedGitLogPathFilter {
+                selectedGitToolTab = .log
+                gitLogPathFilter = filterRequest.path
+                gitLogPathDraft = filterRequest.path
+            }
+            if let tabRequest = model.requestedGitToolTab {
+                selectedGitToolTab = tabRequest.tab == .worktrees ? .worktrees : .log
+            }
             if let commit = model.selectedGitCommit {
                 scheduleGitCommitFileLoad(for: commit)
             }

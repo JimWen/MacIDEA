@@ -75,6 +75,8 @@ struct EditorAreaView: View {
                         ProgressView()
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                } else if let comparison = model.activeFileComparison {
+                    FileComparisonView(session: comparison)
                 } else if let comparison = model.branchComparison {
                     BranchComparisonView(comparison: comparison)
                 } else if let commitDiff = model.selectedGitCommitDiffContext {
@@ -134,6 +136,19 @@ struct EditorAreaView: View {
         .onChange(of: settings.editorTabLayoutMode) { _ in
             finishTabDrag()
         }
+        .onChange(of: model.editorSplitRequest) { request in
+            guard let request else { return }
+            switch request.kind {
+            case .splitRight:
+                if let activeID = model.activeDocumentID, model.openDocuments.count >= 2 {
+                    splitDocumentID = activeID
+                } else if let other = model.openDocuments.first(where: { $0.id != model.activeDocumentID }) {
+                    splitDocumentID = other.id
+                }
+            case .closeSplit:
+                splitDocumentID = nil
+            }
+        }
     }
 
     @ViewBuilder
@@ -163,6 +178,41 @@ struct EditorAreaView: View {
             .frame(height: 42)
             .background(Color.orange.opacity(0.10))
             Rectangle().fill(MacIDEATheme.warning.opacity(0.35)).frame(height: 1)
+        }
+    }
+
+    @ViewBuilder
+    private var httpFileActionBanner: some View {
+        if model.activeEditorTerminalSession == nil,
+           let document = model.activeDocument,
+           ["http", "rest"].contains(document.url.pathExtension.lowercased()),
+           model.isHTTPClientAvailable {
+            HStack(spacing: 10) {
+                Image(systemName: "network")
+                    .foregroundStyle(MacIDEATheme.accent)
+                Text(LocalizedStringKey("HTTP Request File"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(document.url.lastPathComponent)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    model.openHTTPFileInClient(url: document.url, content: document.text)
+                } label: {
+                    Label(LocalizedStringKey("Open in HTTP Client"), systemImage: "play.fill")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(MacIDEATheme.accent)
+                .controlSize(.small)
+                .macideaPointer()
+            }
+            .foregroundStyle(MacIDEATheme.primaryText)
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(MacIDEATheme.accent.opacity(0.08))
+            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
         }
     }
 
@@ -1113,6 +1163,7 @@ struct EditorAreaView: View {
                 }
             } else {
                 externalConflictBanner
+                httpFileActionBanner
                 activeEditor
             }
         }
@@ -1236,10 +1287,82 @@ struct EditorAreaView: View {
             .action("Close All Tabs", action: { model.requestCloseDocuments(model.openDocuments) }),
             .separator,
             .submenu("Copy Path / Reference", items: [
-                .action("Copy Path", action: { model.copyProjectItemPath(document.url, relative: false) }),
-                .action("Copy Relative Path", action: { model.copyProjectItemPath(document.url, relative: true) })
+                .action("Absolute Path", systemImage: "doc.on.doc", action: {
+                    model.copyProjectItemReference(document.url, kind: .absolutePath)
+                }),
+                .action("Path From Content Root", action: {
+                    model.copyProjectItemReference(document.url, kind: .relativePath)
+                }),
+                .action("File Name", action: {
+                    model.copyProjectItemReference(document.url, kind: .fileName)
+                }),
+                .action("Path with Line Number", action: {
+                    let line = model.editorCaret?.url.standardizedFileURL == document.url.standardizedFileURL
+                        ? (model.editorCaret?.line ?? 1)
+                        : 1
+                    model.copyProjectItemReference(document.url, kind: .pathWithLine(line))
+                })
             ])
         ]
+
+        var compareItems: [MacIDEAContextMenuItem] = [
+            .action("Compare With Clipboard", systemImage: "doc.on.clipboard", action: {
+                Task { await model.compareFileWithClipboard(document.url) }
+            }),
+            .action("Compare With…", systemImage: "arrow.left.arrow.right", action: {
+                Task { await model.compareFileWithChosenFile(document.url) }
+            })
+        ]
+        if let pending = model.pendingCompareFileURL,
+           pending != document.url.standardizedFileURL {
+            compareItems.append(
+                .action("Compare with '\(pending.lastPathComponent)'", systemImage: "square.split.2x1", action: {
+                    Task { await model.compareWithSelectedFile(document.url) }
+                })
+            )
+        }
+        compareItems.append(
+            .action("Select for Compare", systemImage: "pin", action: {
+                model.selectFileForCompare(document.url)
+            })
+        )
+        items.append(.submenu("Compare", items: compareItems))
+
+        if model.gitRepositoryRoot != nil {
+            let change = model.gitTreeStatusProjection.change(relativePath: document.url.standardizedFileURL.path)
+            var gitItems: [MacIDEAContextMenuItem] = [
+                .action("Commit…", systemImage: "checkmark.circle", action: {
+                    Task { await model.commitProjectItem(document.url) }
+                })
+            ]
+            if let change {
+                gitItems.append(
+                    .action("Show Git Diff", systemImage: "arrow.triangle.branch", action: {
+                        model.selectChange(change)
+                    })
+                )
+            }
+            gitItems += [
+                .action("Show History", systemImage: "clock", action: {
+                    Task { await model.showGitHistory(for: document.url) }
+                }),
+                .action(
+                    "Annotate with Git Blame",
+                    systemImage: "person.text.rectangle",
+                    shortcut: model.blameVisibleURL == document.url.standardizedFileURL ? "✓" : nil,
+                    action: { model.toggleBlame(for: document.url) }
+                )
+            ]
+            if change != nil {
+                gitItems.append(.separator)
+                gitItems.append(
+                    .action("Rollback…", systemImage: "arrow.uturn.backward", role: .destructive, action: {
+                        model.requestRollbackProjectItem(document.url)
+                    })
+                )
+            }
+            items.append(.submenu("Git", items: gitItems))
+        }
 
         if model.canRevealInProjectTree(document.url) {
             items.append(
@@ -1250,8 +1373,14 @@ struct EditorAreaView: View {
             )
         }
         items += [
-            .action("Show in Finder", action: { model.revealProjectItemInFinder(document.url) }),
-            .action("Local History…", action: { model.showLocalHistory(for: document.url) }),
+            .submenu("Open In", items: [
+                .action("Finder", systemImage: "folder", action: { model.revealProjectItemInFinder(document.url) }),
+                .action("Terminal", systemImage: "terminal", action: { model.openTerminal(at: document.url) })
+            ]),
+            .action("Local History…", systemImage: "clock.arrow.circlepath", action: { model.showLocalHistory(for: document.url) }),
+            .action("Reload from Disk", systemImage: "arrow.clockwise", action: {
+                Task { await model.reloadFileFromDisk(document.url) }
+            }),
             .separator,
             .action("Rename…", action: { model.requestRenameProjectItem(at: document.url) })
         ]

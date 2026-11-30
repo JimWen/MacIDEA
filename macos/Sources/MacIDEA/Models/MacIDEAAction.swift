@@ -77,17 +77,45 @@ enum MacIDEAActionRegistry {
             action("find-next", model: model) { model.navigateFind(offset: 1) },
             action("find-previous", model: model) { model.navigateFind(offset: -1) },
             action("go-to-implementation", model: model) { model.goToImplementation() },
-            action("toggle-project", model: model) { model.toggleSidebar(.project) },
-            action("toggle-structure", model: model) { model.toggleSidebar(.structure) },
-            action("toggle-commit", model: model) { model.toggleSidebar(.changes) },
-            action("toggle-find", model: model) { model.toggleSidebar(.search) },
-            action("toggle-terminal", model: model) { model.toggleTerminal() },
-            action("toggle-problems", model: model) { model.toggleProblems() },
-            action("toggle-git-log", model: model) { Task { await model.toggleGitLog() } },
-            action("toggle-run", model: model) { model.toggleRun() },
-            action("toggle-tests", model: model) { model.toggleTests() },
-            action("toggle-cargo", model: model) { model.toggleCargoProject() },
-            action("toggle-ai-agent", model: model) { model.toggleAIAgent() },
+            action("toggle-project", model: model) {
+                model.toggleDockedTool(.project, defaultZone: .leftTop) { model.toggleSidebar(.project) }
+            },
+            action("toggle-structure", model: model) {
+                model.toggleDockedTool(.structure, defaultZone: .leftTop) { model.toggleSidebar(.structure) }
+            },
+            action("toggle-commit", model: model) {
+                model.toggleDockedTool(.commit, defaultZone: .leftTop) { model.toggleSidebar(.changes) }
+            },
+            action("toggle-find", model: model) {
+                model.toggleDockedTool(.find, defaultZone: .leftTop) { model.toggleSidebar(.search) }
+            },
+            action("toggle-database", model: model) {
+                model.toggleDockedTool(.database, defaultZone: .leftTop) { model.toggleSidebar(.database) }
+            },
+            action("toggle-terminal", model: model) {
+                model.toggleDockedTool(.terminal, defaultZone: .bottomLeft) { model.toggleTerminal() }
+            },
+            action("toggle-problems", model: model) {
+                model.toggleDockedTool(.problems, defaultZone: .bottomLeft) { model.toggleProblems() }
+            },
+            action("toggle-git-log", model: model) {
+                model.toggleDockedTool(.git, defaultZone: .bottomLeft) { Task { await model.toggleGitLog() } }
+            },
+            action("toggle-run", model: model) {
+                model.toggleDockedTool(.run, defaultZone: .bottomLeft) { model.toggleRun() }
+            },
+            action("toggle-tests", model: model) {
+                model.toggleDockedTool(.tests, defaultZone: .bottomLeft) { model.toggleTests() }
+            },
+            action("toggle-cargo", model: model) {
+                model.toggleDockedTool(.cargoTools, defaultZone: .rightTop) { model.toggleCargoProject() }
+            },
+            action("toggle-ai-agent", model: model) {
+                model.toggleDockedTool(.aiAgent, defaultZone: .rightTop) { model.toggleAIAgent() }
+            },
+            action("toggle-http-client", model: model) {
+                model.toggleDockedTool(.httpClient, defaultZone: .rightTop) { model.toggleHTTPClient() }
+            },
             action("new-ai-agent-thread", model: model) { model.openNewAIAgentThread() },
             action("ask-ai-agent", model: model) { model.askAIAgentFromEditor(presetPrompt: nil) },
             action("explain-with-ai-agent", model: model) {
@@ -95,10 +123,25 @@ enum MacIDEAActionRegistry {
             },
             action("refresh-cargo", model: model) { model.refreshCargoProject() },
             action("cancel-cargo-refresh", model: model) { model.cancelCargoRefresh() },
-            action("toggle-go", model: model) { model.toggleGoProject() },
+            action("toggle-go", model: model) {
+                model.toggleDockedTool(.goTools, defaultZone: .rightTop) { model.toggleGoProject() }
+            },
             action("refresh-go", model: model) { model.refreshGoProject() },
             action("cancel-go-refresh", model: model) { model.cancelGoRefresh() },
-            action("toggle-debug", model: model) { model.toggleDebug() },
+            action("toggle-debug", model: model) {
+                model.toggleDockedTool(.debug, defaultZone: .bottomLeft) { model.toggleDebug() }
+            },
+            action("toggle-plugins", model: model) { model.togglePluginPanel() },
+            action("hide-all-tool-windows", model: model) { model.hideAllToolWindows() },
+            action("toggle-soft-wrap", model: model) { model.toggleSoftWrap() },
+            action("toggle-blame", model: model) {
+                if let url = model.activeDocument?.url { model.toggleBlame(for: url) }
+            },
+            action("select-in-project-view", model: model) { model.selectActiveFileInProjectTree() },
+            action("next-error", model: model) { model.navigateToError(forward: true) },
+            action("previous-error", model: model) { model.navigateToError(forward: false) },
+            action("previous-editor-tab", model: model) { model.selectAdjacentEditorTab(offset: -1) },
+            action("next-editor-tab", model: model) { model.selectAdjacentEditorTab(offset: 1) },
             action("search-in-project", model: model) { model.openProjectSearch() },
             action("replace-in-project", model: model) { model.openProjectReplace() },
             action("find-in-file", model: model) { model.showFindBar() },

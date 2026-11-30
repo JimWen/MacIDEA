@@ -1202,6 +1202,40 @@ struct CodeEditorView: NSViewRepresentable {
                     codeTextView?.triggerLanguageAction(actionRequest.kind)
                 }
             }
+            if let lineEditRequest = model.editorLineEditRequest,
+               lineEditRequest.documentID == document.id,
+               context.coordinator.handledLineEditRequestID != lineEditRequest.id {
+                let isFocusedEditor = codeTextView.window?.firstResponder === codeTextView
+                let anotherEditorHasFocus = (codeTextView.window?.firstResponder as? CodeTextView) != nil && !isFocusedEditor
+                if isFocusedEditor || !anotherEditorHasFocus {
+                    context.coordinator.handledLineEditRequestID = lineEditRequest.id
+                    Task { @MainActor [weak model, weak codeTextView] in
+                        guard model?.consumeEditorLineEditRequest(id: lineEditRequest.id) == true else { return }
+                        let action: CodeTextView.LineEditingAction = switch lineEditRequest.kind {
+                        case .toggleLineComment: .toggleLineComment
+                        case .duplicateLine: .duplicate
+                        case .deleteLine: .deleteLine
+                        case .moveLineUp: .moveUp
+                        case .moveLineDown: .moveDown
+                        }
+                        _ = codeTextView?.triggerLineEditingAction(action)
+                    }
+                }
+            }
+            if let foldRequest = model.editorFoldRequest,
+               foldRequest.documentID == document.id,
+               context.coordinator.handledFoldRequestID != foldRequest.id {
+                let isFocusedEditor = codeTextView.window?.firstResponder === codeTextView
+                let anotherEditorHasFocus = (codeTextView.window?.firstResponder as? CodeTextView) != nil && !isFocusedEditor
+                if isFocusedEditor || !anotherEditorHasFocus {
+                    context.coordinator.handledFoldRequestID = foldRequest.id
+                    let coordinator = context.coordinator
+                    Task { @MainActor [weak model] in
+                        guard model?.consumeEditorFoldRequest(id: foldRequest.id) == true else { return }
+                        coordinator.performFoldCommand(foldRequest.kind)
+                    }
+                }
+            }
         }
         context.coordinator.refreshRunnableMarkersIfNeeded()
         context.coordinator.applySynchronizedMarkdownScrollIfNeeded(to: container.scrollView)
@@ -1242,6 +1276,8 @@ struct CodeEditorView: NSViewRepresentable {
         private var appliedPreviewLine: Int?
         var appliedNavigationTargetID: UUID?
         var handledLanguageActionRequestID: UUID?
+        var handledLineEditRequestID: UUID?
+        var handledFoldRequestID: UUID?
         var foldRegions: [JavaFoldRegion] = []
         var collapsedFoldIDs: Set<String> = []
         var implementationMarkers: [JavaImplementationMarker] = []
@@ -1600,6 +1636,8 @@ struct CodeEditorView: NSViewRepresentable {
                 operation = .toggleLineComment(token: token)
             case .duplicate:
                 operation = .duplicateLine
+            case .deleteLine:
+                operation = .deleteLine
             case .moveUp:
                 operation = .moveLineUp
             case .moveDown:
@@ -2659,6 +2697,48 @@ struct CodeEditorView: NSViewRepresentable {
             applyFoldState()
         }
 
+        func performFoldCommand(_ kind: EditorFoldCommandKind) {
+            guard !foldRegions.isEmpty else { return }
+            switch kind {
+            case .expandAll:
+                guard !collapsedFoldIDs.isEmpty else { return }
+                collapsedFoldIDs.removeAll()
+                applyFoldState()
+            case .collapseAll:
+                let allIDs = Set(foldRegions.map(\.id))
+                guard collapsedFoldIDs != allIDs else { return }
+                collapsedFoldIDs = allIDs
+                applyFoldState()
+            case .toggleCurrent, .expandCurrent, .collapseCurrent:
+                let currentLine = currentEditorZeroBasedLine()
+                // Prefer the narrowest region covering the caret line.
+                let target = foldRegions
+                    .filter { $0.startLine <= currentLine && currentLine <= $0.endLine }
+                    .min { ($0.endLine - $0.startLine) < ($1.endLine - $1.startLine) }
+                guard let target else { return }
+                switch kind {
+                case .toggleCurrent:
+                    toggleFold(target)
+                case .expandCurrent:
+                    if collapsedFoldIDs.remove(target.id) != nil {
+                        applyFoldState()
+                    }
+                case .collapseCurrent:
+                    if collapsedFoldIDs.insert(target.id).inserted {
+                        applyFoldState()
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        private func currentEditorZeroBasedLine() -> Int {
+            guard let textView = textView as? CodeTextView else { return 0 }
+            let location = textView.selectedRange().location
+            return textView.lineNumber(at: location, in: textView.string as NSString)
+        }
+
         private func applyFoldState() {
             guard let document else { return }
             (textView as? CodeTextView)?.updateFolds(
@@ -2951,6 +3031,13 @@ struct CodeEditorView: NSViewRepresentable {
                 gutter?.updateDebugBreakpointMessages(debugBreakpointMessages)
                 gutter?.updateCurrentExecutionLine(currentExecutionLine)
                 (textView as? CodeTextView)?.updateCurrentExecutionLine(currentExecutionLine)
+            }
+            gutter?.canToggleBlame = model.gitRepositoryRoot != nil
+            gutter?.onToggleBlame = { [weak model] in
+                model?.toggleBlame(for: url)
+            }
+            gutter?.onCopyLineReference = { [weak model] line in
+                model?.copyProjectItemReference(url, kind: .pathWithLine(line + 1))
             }
         }
 
@@ -3380,6 +3467,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     enum LineEditingAction: Equatable {
         case toggleLineComment
         case duplicate
+        case deleteLine
         case moveUp
         case moveDown
     }
@@ -3675,6 +3763,15 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         return performLineEditingOperation(result)
     }
 
+    @discardableResult
+    func triggerLineEditingAction(_ action: LineEditingAction) -> Bool {
+        guard isEditable,
+              isExternalEditSuspended?() != true,
+              !hasMarkedText(),
+              let result = onLineEditingAction?(action) else { return false }
+        return performLineEditingOperation(result)
+    }
+
     /// 判断按键组合对应的行级编辑操作；不匹配返回 nil。
     static func lineEditingShortcut(
         modifiers: NSEvent.ModifierFlags,
@@ -3693,6 +3790,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         if modifiers == .command {
             if character == "/" { return .toggleLineComment }
             if character?.lowercased() == "d" { return .duplicate }
+            if keyCode == Self.deleteKeyCode { return .deleteLine }
             return nil
         }
         // 方向键用 keyCode 判断，与键盘布局无关
@@ -3702,6 +3800,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         return nil
     }
 
+    private static let deleteKeyCode: UInt16 = 51
     private static let upArrowKeyCode: UInt16 = 126
     private static let downArrowKeyCode: UInt16 = 125
 
@@ -6228,6 +6327,9 @@ final class LineNumberGutterView: NSView {
     private var onSetDebugBreakpointEnabled: ((Int, Bool) -> Void)?
     private var onToggleAllDebugBreakpoints: (() -> Void)?
     private var onRunToCursor: ((Int) -> Void)?
+    var canToggleBlame = false
+    var onToggleBlame: (() -> Void)?
+    var onCopyLineReference: ((Int) -> Void)?
     private var canAddDebugBreakpoint: ((Int) -> Bool)?
     private var isRunToCursorEnabled = false
     private var areBreakpointsMuted = false
@@ -7308,13 +7410,37 @@ final class LineNumberGutterView: NSView {
             return nil
         }
         if gutterLayout.lineNumberRange.contains(localX),
-           let line = editorLine(at: point),
-           onRunToCursor != nil {
+           let line = editorLine(at: point) {
             guard let window else { return nil }
+            var items: [MacIDEAContextMenuItem] = []
+            if canToggleBlame, let onToggleBlame {
+                items.append(
+                    .action(
+                        "Annotate with Git Blame",
+                        systemImage: "person.text.rectangle",
+                        shortcut: isBlameVisible ? "✓" : nil,
+                        action: onToggleBlame
+                    )
+                )
+            }
+            if let onCopyLineReference {
+                items.append(
+                    .action("Copy Reference", systemImage: "doc.on.doc") {
+                        onCopyLineReference(line)
+                    }
+                )
+            }
+            if onRunToCursor != nil {
+                if !items.isEmpty { items.append(.separator) }
+                items.append(
+                    .action("Run to Cursor", isEnabled: isRunToCursorEnabled) { [weak self] in
+                        self?.onRunToCursor?(line)
+                    }
+                )
+            }
+            guard !items.isEmpty else { return super.menu(for: event) }
             MacIDEAContextMenuPresenter.shared.show(
-                items: [.action("Run to Cursor", isEnabled: isRunToCursorEnabled) { [weak self] in
-                    self?.onRunToCursor?(line)
-                }],
+                items: items,
                 at: window.convertPoint(toScreen: event.locationInWindow),
                 appearance: effectiveAppearance,
                 locale: .current

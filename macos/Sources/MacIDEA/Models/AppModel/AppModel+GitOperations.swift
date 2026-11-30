@@ -9,8 +9,206 @@ extension AppModel {
 
     func showGitDirectoryDiff(for directoryURL: URL) async {
         activeDocumentID = nil
+        activeFileComparison = nil
         guard let feature = await activateGitModule() else { return }
         await feature.showDirectoryDiff(at: directoryURL)
+    }
+
+    func showGitHistory(for itemURL: URL) async {
+        guard let gitFeature = await activateGitModule() else { return }
+        let normalizedItem = itemURL.standardizedFileURL
+        let repositoryRoot = resolvedGitRepositoryRoot(for: normalizedItem, in: gitFeature)
+            ?? gitFeature.gitRepositoryRoot
+        guard let repositoryRoot else {
+            showNotification("No Git repository found for \(normalizedItem.lastPathComponent)")
+            return
+        }
+        let rootPath = repositoryRoot.standardizedFileURL.path
+        let itemPath = normalizedItem.path
+        let repoRelativePath: String
+        if itemPath == rootPath {
+            repoRelativePath = ""
+        } else if itemPath.hasPrefix(rootPath + "/") {
+            repoRelativePath = String(itemPath.dropFirst(rootPath.count + 1))
+        } else {
+            repoRelativePath = relativePath(for: normalizedItem)
+        }
+        if gitFeature.gitRepositoryRoot?.standardizedFileURL != repositoryRoot.standardizedFileURL {
+            await gitFeature.selectRepository(repositoryRoot)
+        }
+        isTerminalVisible = false
+        isReferencesVisible = false
+        isProblemsVisible = false
+        isRunVisible = false
+        isDebugVisible = false
+        isTestsVisible = false
+        isGitLogVisible = true
+        requestedGitToolTab = GitToolTabRequest(tab: .log)
+        requestedGitLogPathFilter = GitLogPathFilterRequest(path: repoRelativePath)
+        if repoRelativePath.isEmpty {
+            await gitFeature.applyGitLogFilter(GitLogQuery())
+        } else {
+            await gitFeature.applyGitLogFilter(GitLogQuery(paths: [repoRelativePath]))
+        }
+    }
+
+    func stageProjectItem(_ itemURL: URL) async {
+        guard let gitFeature = await activateGitModule() else { return }
+        let changes = gitChanges(matching: itemURL, in: gitFeature).filter { !$0.isStaged }
+        guard !changes.isEmpty else { return }
+        let pending = gitFeature.beginSetStaging(changes, staged: true)
+        await gitFeature.finishSetStaging(pending, staged: true)
+    }
+
+    func unstageProjectItem(_ itemURL: URL) async {
+        guard let gitFeature = await activateGitModule() else { return }
+        let changes = gitChanges(matching: itemURL, in: gitFeature).filter(\.isStaged)
+        guard !changes.isEmpty else { return }
+        let pending = gitFeature.beginSetStaging(changes, staged: false)
+        await gitFeature.finishSetStaging(pending, staged: false)
+    }
+
+    func requestRollbackProjectItem(_ itemURL: URL) {
+        guard let gitFeature = gitFeatureIfActive else { return }
+        let changes = gitChanges(matching: itemURL, in: gitFeature)
+        if let first = changes.first {
+            gitFeature.requestDiscardChange(first)
+        }
+    }
+
+    func commitProjectItem(_ itemURL: URL) async {
+        guard let gitFeature = await activateGitModule() else { return }
+        if let repoRoot = resolvedGitRepositoryRoot(for: itemURL, in: gitFeature),
+           gitFeature.gitRepositoryRoot?.standardizedFileURL != repoRoot.standardizedFileURL {
+            await gitFeature.selectRepository(repoRoot)
+        }
+        selectedSidebar = .changes
+        isSidebarVisible = true
+        requestedCommitSidebarTab = CommitSidebarTabRequest(tab: .commit)
+        await gitFeature.refreshGit()
+        if let change = gitChanges(matching: itemURL, in: gitFeature).first {
+            await gitFeature.selectChange(change)
+        }
+    }
+
+    func addProjectItemToGitignore(_ itemURL: URL) async {
+        guard let gitFeature = await activateGitModule() else { return }
+        let normalizedItem = itemURL.standardizedFileURL
+        guard let repoRoot = resolvedGitRepositoryRoot(for: normalizedItem, in: gitFeature)
+            ?? gitFeature.gitRepositoryRoot else {
+            showNotification("No Git repository found")
+            return
+        }
+        let rootPath = repoRoot.standardizedFileURL.path
+        let itemPath = normalizedItem.path
+        guard itemPath.hasPrefix(rootPath + "/") else { return }
+        var entry = String(itemPath.dropFirst(rootPath.count + 1))
+        if services.fileOperations.isDirectory(at: normalizedItem), !entry.hasSuffix("/") {
+            entry += "/"
+        }
+        let gitignoreURL = repoRoot.appendingPathComponent(".gitignore")
+        let fileOperations = services.fileOperations
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<Bool, Error> in
+            do {
+                let existing = fileOperations.fileExists(at: gitignoreURL)
+                    ? (try fileOperations.readText(from: gitignoreURL))
+                    : ""
+                let existingLines = Set(
+                    existing
+                        .split(whereSeparator: \.isNewline)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                )
+                if existingLines.contains(entry) {
+                    return .success(false)
+                }
+                let prefix = existing.isEmpty || existing.hasSuffix("\n") ? existing : existing + "\n"
+                try fileOperations.writeText(prefix + entry + "\n", to: gitignoreURL)
+                return .success(true)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        switch result {
+        case .success(true):
+            showNotification("Added \(entry) to .gitignore")
+            await refreshWorkspace()
+            await gitFeature.refreshGit()
+        case .success(false):
+            showNotification("\(entry) is already in .gitignore")
+        case .failure(let error):
+            showNotification(error.localizedDescription)
+        }
+    }
+
+    func showGitShelfTab() async {
+        guard await activateGitModule() != nil else { return }
+        selectedSidebar = .changes
+        isSidebarVisible = true
+        requestedCommitSidebarTab = CommitSidebarTabRequest(tab: .shelf)
+        await refreshGit()
+    }
+
+    func showGitWorktreesTab() async {
+        guard let gitFeature = await activateGitModule() else { return }
+        isTerminalVisible = false
+        isReferencesVisible = false
+        isProblemsVisible = false
+        isRunVisible = false
+        isDebugVisible = false
+        isTestsVisible = false
+        isGitLogVisible = true
+        requestedGitToolTab = GitToolTabRequest(tab: .worktrees)
+        await gitFeature.refreshWorktrees()
+    }
+
+    func requestCreateGitPatch() async {
+        guard let gitFeature = await activateGitModule(),
+              let root = gitFeature.gitRepositoryRoot else { return }
+        selectedSidebar = .changes
+        isSidebarVisible = true
+        gitFeature.patchExchange.beginExport(at: root, surface: .changes)
+    }
+
+    func requestApplyGitPatch() async {
+        guard let gitFeature = await activateGitModule(),
+              let root = gitFeature.gitRepositoryRoot else { return }
+        selectedSidebar = .changes
+        isSidebarVisible = true
+        gitFeature.patchExchange.beginImport(at: root, surface: .changes)
+    }
+
+    func compareWithCurrentBranch() async {
+        guard let gitFeature = await activateGitModule(),
+              let current = gitFeature.currentGitReference else { return }
+        activeDocumentID = nil
+        activeFileComparison = nil
+        await gitFeature.showComparisonWithWorkingTree(for: current)
+    }
+
+    private func resolvedGitRepositoryRoot(for itemURL: URL, in feature: GitFeatureModel) -> URL? {
+        let itemPath = itemURL.standardizedFileURL.path
+        let roots = feature.availableRepositoryRoots.isEmpty
+            ? [feature.gitRepositoryRoot].compactMap { $0 }
+            : feature.availableRepositoryRoots
+        return roots
+            .filter {
+                let rootPath = $0.standardizedFileURL.path
+                return itemPath == rootPath || itemPath.hasPrefix(rootPath + "/")
+            }
+            .max(by: { $0.path.count < $1.path.count })
+    }
+
+    private func gitChanges(matching itemURL: URL, in feature: GitFeatureModel) -> [GitChange] {
+        let normalizedItem = itemURL.standardizedFileURL
+        guard let repoRoot = resolvedGitRepositoryRoot(for: normalizedItem, in: feature) else { return [] }
+        let rootPath = repoRoot.standardizedFileURL.path
+        let itemPath = normalizedItem.path
+        let relative = itemPath == rootPath ? "" : String(itemPath.dropFirst(rootPath.count + 1))
+        let prefix = relative.isEmpty ? "" : relative + "/"
+        return feature.gitChanges.filter {
+            $0.repositoryRoot.standardizedFileURL == repoRoot.standardizedFileURL
+                && (relative.isEmpty || $0.path == relative || $0.path.hasPrefix(prefix))
+        }
     }
 
     func loadGitLineChanges(for fileURL: URL) async {

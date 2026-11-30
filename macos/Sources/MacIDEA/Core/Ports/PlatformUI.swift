@@ -19,6 +19,7 @@ protocol PlatformUI: AnyObject {
     /// Opens a URL in the system default web browser, regardless of its file association.
     func openInBrowser(_ url: URL)
     func copyToClipboard(_ value: String)
+    func readClipboardString() -> String?
     func markdownImageFromClipboard() -> MarkdownImageSource?
     func presentCommandFailure(_ message: String)
 }
@@ -27,6 +28,7 @@ extension PlatformUI {
     func activateApplication() {}
     func beginFocusHandoff(to target: FocusHandoffTarget) {}
     func cancelFocusHandoff(for target: FocusHandoffTarget) {}
+    func readClipboardString() -> String? { nil }
     func startAccessingProject(_ url: URL) -> Bool { false }
     func stopAccessingProject(_ url: URL) {}
 }

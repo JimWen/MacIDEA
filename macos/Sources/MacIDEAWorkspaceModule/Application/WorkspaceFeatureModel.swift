@@ -21,6 +21,7 @@ package final class WorkspaceFeatureModel: ObservableObject {
     @Published package private(set) var directoryMarks: [String: WorkspaceDirectoryMark] = [:]
     @Published package var projectItemEditRequest: ProjectItemEditRequest?
     @Published package var pendingProjectItemDeletion: ProjectItemDeletionRequest?
+    @Published package private(set) var itemClipboard: ProjectItemClipboard?
     @Published package private(set) var isPerformingProjectItemOperation = false
     package private(set) var gitOperationFreezeDepth = 0
 
@@ -202,6 +203,7 @@ package final class WorkspaceFeatureModel: ObservableObject {
         loadErrorMessage = nil
         projectItemEditRequest = nil
         pendingProjectItemDeletion = nil
+        itemClipboard = nil
         isPerformingProjectItemOperation = false
     }
 
@@ -470,14 +472,24 @@ package final class WorkspaceFeatureModel: ObservableObject {
         }
     }
 
-    package func requestCreateFile(in directory: URL) {
-        guard !isPerformingProjectItemOperation, isWorkspaceURL(directory) else { return }
-        projectItemEditRequest = ProjectItemEditRequest(kind: .createFile, targetURL: directory)
+    package func requestCreateFile(in directory: URL, template: ProjectFileTemplate = .plain) {
+        let targetDirectory = fileOperations.isDirectory(at: directory)
+            ? directory
+            : directory.deletingLastPathComponent()
+        guard !isPerformingProjectItemOperation, isWorkspaceURL(targetDirectory) else { return }
+        projectItemEditRequest = ProjectItemEditRequest(
+            kind: .createFile,
+            targetURL: targetDirectory,
+            template: template
+        )
     }
 
     package func requestCreateDirectory(in directory: URL) {
-        guard !isPerformingProjectItemOperation, isWorkspaceURL(directory) else { return }
-        projectItemEditRequest = ProjectItemEditRequest(kind: .createDirectory, targetURL: directory)
+        let targetDirectory = fileOperations.isDirectory(at: directory)
+            ? directory
+            : directory.deletingLastPathComponent()
+        guard !isPerformingProjectItemOperation, isWorkspaceURL(targetDirectory) else { return }
+        projectItemEditRequest = ProjectItemEditRequest(kind: .createDirectory, targetURL: targetDirectory)
     }
 
     package func requestRenameProjectItem(at url: URL) {
@@ -496,7 +508,10 @@ package final class WorkspaceFeatureModel: ObservableObject {
         guard let operationWorkspaceURL = workspaceURL else { return }
         let operationWorkspaceGeneration = workspaceGeneration
         let operationDirectoryMarks = directoryMarks
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = request.kind == .createFile
+            ? request.template.normalizedFileName(from: trimmedName)
+            : trimmedName
         guard isValidProjectItemName(name) else {
             notify?("Use a valid file or directory name")
             return
@@ -524,6 +539,12 @@ package final class WorkspaceFeatureModel: ObservableObject {
                 }
         }
 
+        let initialContent = request.kind == .createFile
+            ? request.template.initialContent(
+                fileName: name,
+                directoryName: request.targetURL.lastPathComponent
+            )
+            : nil
         let fileOperations = self.fileOperations
         let errorMessage = await Task.detached(priority: .userInitiated) { () -> String? in
             guard !fileOperations.fileExists(at: destination) else {
@@ -532,7 +553,11 @@ package final class WorkspaceFeatureModel: ObservableObject {
             do {
                 switch request.kind {
                 case .createFile:
-                    try fileOperations.createFile(at: destination)
+                    if let initialContent {
+                        try fileOperations.writeText(initialContent, to: destination)
+                    } else {
+                        try fileOperations.createFile(at: destination)
+                    }
                 case .createDirectory:
                     try fileOperations.createDirectory(at: destination, withIntermediateDirectories: false)
                 case .rename:
@@ -611,6 +636,157 @@ package final class WorkspaceFeatureModel: ObservableObject {
             notify?("Duplicated \(sourceURL.lastPathComponent)")
             await refreshCurrent()
         }
+    }
+
+    package func copyProjectItem(_ url: URL) {
+        let normalized = url.standardizedFileURL
+        guard isWorkspaceURL(normalized),
+              normalized != workspaceURL?.standardizedFileURL else { return }
+        itemClipboard = ProjectItemClipboard(url: normalized, operation: .copy)
+        notify?("Copied \(normalized.lastPathComponent)")
+    }
+
+    package func cutProjectItem(_ url: URL) {
+        let normalized = url.standardizedFileURL
+        guard isWorkspaceURL(normalized),
+              normalized != workspaceURL?.standardizedFileURL else { return }
+        itemClipboard = ProjectItemClipboard(url: normalized, operation: .cut)
+        notify?("Cut \(normalized.lastPathComponent)")
+    }
+
+    package func clearProjectItemClipboard() {
+        itemClipboard = nil
+    }
+
+    package func canPasteProjectItem(into targetURL: URL) -> Bool {
+        guard !isPerformingProjectItemOperation,
+              let clipboard = itemClipboard,
+              fileOperations.fileExists(at: clipboard.url) else { return false }
+        let directory = fileOperations.isDirectory(at: targetURL)
+            ? targetURL.standardizedFileURL
+            : targetURL.deletingLastPathComponent().standardizedFileURL
+        guard isWorkspaceURL(directory) else { return false }
+        // Prevent copying or moving a directory into itself or any of its descendants.
+        if fileOperations.isDirectory(at: clipboard.url),
+           urlContains(clipboard.url, child: directory) {
+            return false
+        }
+        return true
+    }
+
+    package func pasteProjectItem(into targetURL: URL) async {
+        guard !isPerformingProjectItemOperation,
+              let operationWorkspaceURL = workspaceURL,
+              let clipboard = itemClipboard else { return }
+        let operationWorkspaceGeneration = workspaceGeneration
+        let operationDirectoryMarks = directoryMarks
+        let sourceURL = clipboard.url.standardizedFileURL
+        let destinationDirectory = fileOperations.isDirectory(at: targetURL)
+            ? targetURL.standardizedFileURL
+            : targetURL.deletingLastPathComponent().standardizedFileURL
+        guard isWorkspaceURL(sourceURL),
+              isWorkspaceURL(destinationDirectory),
+              fileOperations.fileExists(at: sourceURL) else {
+            itemClipboard = nil
+            notify?("The clipboard item is no longer available")
+            return
+        }
+        if fileOperations.isDirectory(at: sourceURL),
+           urlContains(sourceURL, child: destinationDirectory) {
+            notify?("Cannot paste a folder inside itself")
+            return
+        }
+
+        let desiredDestination = destinationDirectory.appendingPathComponent(sourceURL.lastPathComponent).standardizedFileURL
+        if clipboard.operation == .cut && desiredDestination == sourceURL {
+            itemClipboard = nil
+            return
+        }
+        let destination: URL
+        if fileOperations.fileExists(at: desiredDestination) {
+            if clipboard.operation == .cut {
+                notify?("An item named '\(sourceURL.lastPathComponent)' already exists")
+                return
+            }
+            destination = availablePasteURL(for: sourceURL, in: destinationDirectory)
+        } else {
+            destination = desiredDestination
+        }
+
+        var relocatedHistoryFiles: [(URL, URL)] = []
+        if clipboard.operation == .cut {
+            if documentsProvider?().contains(where: { $0.isDirty && urlContains(sourceURL, child: $0.url) }) == true {
+                notify?("Save or discard unsaved files before moving this item")
+                return
+            }
+            let sourcePath = sourceURL.path
+            await recordHistory?(sourceURL, .beforeRename)
+            relocatedHistoryFiles = projectFiles
+                .filter { urlContains(sourceURL, child: $0) }
+                .map { source in
+                    let suffix = String(source.standardizedFileURL.path.dropFirst(sourcePath.count))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    return (source, suffix.isEmpty ? destination : destination.appendingPathComponent(suffix))
+                }
+        }
+
+        isPerformingProjectItemOperation = true
+        let fileOperations = self.fileOperations
+        let operation = clipboard.operation
+        let errorMessage = await Task.detached(priority: .userInitiated) { () -> String? in
+            do {
+                switch operation {
+                case .copy:
+                    try fileOperations.copyItem(at: sourceURL, to: destination)
+                case .cut:
+                    try fileOperations.moveItem(at: sourceURL, to: destination)
+                }
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
+        isPerformingProjectItemOperation = false
+
+        if let errorMessage {
+            notify?(errorMessage)
+            return
+        }
+
+        if operation == .cut {
+            itemClipboard = nil
+            let marksToMigrate: [String: WorkspaceDirectoryMark]
+            if workspaceURL == operationWorkspaceURL,
+               workspaceGeneration == operationWorkspaceGeneration {
+                marksToMigrate = directoryMarks
+            } else {
+                marksToMigrate = operationDirectoryMarks
+            }
+            let migratedMarks = Self.directoryMarks(
+                marksToMigrate,
+                moving: sourceURL,
+                to: destination,
+                in: operationWorkspaceURL
+            )
+            await persistDirectoryMarksAfterFileOperation(
+                migratedMarks,
+                previousMarks: marksToMigrate,
+                workspaceURL: operationWorkspaceURL,
+                workspaceGeneration: operationWorkspaceGeneration
+            )
+            guard workspaceURL == operationWorkspaceURL,
+                  workspaceGeneration == operationWorkspaceGeneration else { return }
+            for (source, dest) in relocatedHistoryFiles {
+                await relocateHistory?(source, dest)
+            }
+            relocateOpenDocuments?(sourceURL, destination)
+            notify?("Moved \(sourceURL.lastPathComponent)")
+        } else {
+            guard workspaceURL == operationWorkspaceURL,
+                  workspaceGeneration == operationWorkspaceGeneration else { return }
+            notify?("Pasted \(destination.lastPathComponent)")
+        }
+        await refreshCurrent()
     }
 
     package func requestDeleteProjectItem(at url: URL, isDirectory: Bool) {
@@ -1005,8 +1181,8 @@ package final class WorkspaceFeatureModel: ObservableObject {
     }
 
     private func urlContains(_ parent: URL, child: URL) -> Bool {
-        let parentPath = parent.standardizedFileURL.path
-        let childPath = child.standardizedFileURL.path
+        let parentPath = parent.resolvingSymlinksInPath().standardizedFileURL.path
+        let childPath = child.resolvingSymlinksInPath().standardizedFileURL.path
         return childPath == parentPath || childPath.hasPrefix(parentPath + "/")
     }
 
@@ -1028,7 +1204,10 @@ package final class WorkspaceFeatureModel: ObservableObject {
     }
 
     private func availableDuplicateURL(for sourceURL: URL) -> URL {
-        let parent = sourceURL.deletingLastPathComponent()
+        availablePasteURL(for: sourceURL, in: sourceURL.deletingLastPathComponent())
+    }
+
+    private func availablePasteURL(for sourceURL: URL, in parent: URL) -> URL {
         let fileExtension = sourceURL.pathExtension
         let baseName = fileExtension.isEmpty
             ? sourceURL.lastPathComponent

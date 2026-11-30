@@ -96,15 +96,101 @@ package enum ProjectItemEditKind: Sendable {
     case rename
 }
 
+package enum ProjectFileTemplate: String, Equatable, Sendable {
+    case plain
+    case goFile
+    case rustFile
+    case pythonFile
+    case markdownFile
+
+    package var defaultExtension: String? {
+        switch self {
+        case .plain: nil
+        case .goFile: "go"
+        case .rustFile: "rs"
+        case .pythonFile: "py"
+        case .markdownFile: "md"
+        }
+    }
+
+    package var dialogTitle: String {
+        switch self {
+        case .plain: "New File"
+        case .goFile: "New Go File"
+        case .rustFile: "New Rust File"
+        case .pythonFile: "New Python File"
+        case .markdownFile: "New Markdown File"
+        }
+    }
+
+    package func normalizedFileName(from rawName: String) -> String {
+        guard let ext = defaultExtension else { return rawName }
+        if rawName.contains(".") { return rawName }
+        return "\(rawName).\(ext)"
+    }
+
+    package func initialContent(fileName: String, directoryName: String) -> String? {
+        switch self {
+        case .plain:
+            return nil
+        case .goFile:
+            let sanitized = Self.goPackageName(from: directoryName)
+            return "package \(sanitized)\n\n"
+        case .rustFile:
+            return "\n"
+        case .pythonFile:
+            return "\n"
+        case .markdownFile:
+            let stem = (fileName as NSString).deletingPathExtension
+            let heading = stem.isEmpty ? "Document" : stem
+            return "# \(heading)\n\n"
+        }
+    }
+
+    private static func goPackageName(from directoryName: String) -> String {
+        let lowered = directoryName.lowercased()
+        let filtered = String(lowered.unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0) || $0 == "_"
+        })
+        guard let first = filtered.unicodeScalars.first else { return "main" }
+        if CharacterSet.decimalDigits.contains(first) {
+            return "pkg_" + filtered
+        }
+        return filtered
+    }
+}
+
+package struct ProjectItemClipboard: Equatable, Sendable {
+    package enum Operation: Equatable, Sendable {
+        case copy
+        case cut
+    }
+
+    package let url: URL
+    package let operation: Operation
+
+    package init(url: URL, operation: Operation) {
+        self.url = url.standardizedFileURL
+        self.operation = operation
+    }
+}
+
 package struct ProjectItemEditRequest: Identifiable, Sendable {
     package let id: UUID
     package let kind: ProjectItemEditKind
     package let targetURL: URL
+    package let template: ProjectFileTemplate
 
-    package init(id: UUID = UUID(), kind: ProjectItemEditKind, targetURL: URL) {
+    package init(
+        id: UUID = UUID(),
+        kind: ProjectItemEditKind,
+        targetURL: URL,
+        template: ProjectFileTemplate = .plain
+    ) {
         self.id = id
         self.kind = kind
         self.targetURL = targetURL
+        self.template = template
     }
 }
 

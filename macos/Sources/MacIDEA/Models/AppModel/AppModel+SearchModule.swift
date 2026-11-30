@@ -138,6 +138,22 @@ extension AppModel {
         isProjectSearchPresented = true
     }
 
+    func openProjectSearch(in directoryURL: URL) {
+        guard workspaceURL != nil else { return }
+        let relative = relativePath(for: directoryURL)
+        projectSearchScope = relative.isEmpty ? .project : .directory
+        projectSearchDirectory = relative
+        openProjectSearch()
+    }
+
+    func openProjectReplace(in directoryURL: URL) {
+        guard workspaceURL != nil else { return }
+        let relative = relativePath(for: directoryURL)
+        projectSearchScope = relative.isEmpty ? .project : .directory
+        projectSearchDirectory = relative
+        openProjectReplace()
+    }
+
     func clearProjectReplacementPreview() {
         searchRequests.invalidate(.replacement)
         searchFeatureIfActive?.clearProjectReplacementPreview()

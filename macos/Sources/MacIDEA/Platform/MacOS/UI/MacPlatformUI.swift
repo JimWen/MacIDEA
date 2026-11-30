@@ -81,6 +81,10 @@ final class MacPlatformUI: PlatformUI {
         NSPasteboard.general.setString(value, forType: .string)
     }
 
+    func readClipboardString() -> String? {
+        NSPasteboard.general.string(forType: .string)
+    }
+
     func markdownImageFromClipboard() -> MarkdownImageSource? {
         MarkdownClipboardImageReader.read(from: .general)
     }

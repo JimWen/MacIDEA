@@ -23,6 +23,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             invalidateCargoWorkspace()
             invalidateGoWorkspace()
             invalidateAIAgentWorkspace()
+            invalidateHTTPClientWorkspace()
         }
     }
     @Published private(set) var standaloneFileURL: URL? {
@@ -64,6 +65,13 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     @Published var isAIAgentActivating = false
     @Published var aiAgentActivationError: String?
     var aiAgentWorkspaceHostStorage: (any AIAgentWorkspaceHost)?
+    @Published var isHTTPClientVisible = false
+    @Published var isHTTPClientActivating = false
+    @Published var httpClientActivationError: String?
+    @Published var httpClientWorkspaceState = HTTPClientWorkspaceState.defaultStarter()
+    var httpClientLoadedWorkspaceKey: String?
+    var httpClientActivationTask: Task<Void, Never>?
+    @Published var httpClientIncomingImport: HTTPClientIncomingImport?
     @Published var editingRunConfiguration: RunConfiguration?
     @Published var pendingGitPushReference: GitReference?
     @Published var pendingNewBranchReference: GitReference?
@@ -147,8 +155,18 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         javaFeature.javaCodeVisionHints
     }
     @Published var blameVisibleURL: URL?
+    @Published var activeFileComparison: FileComparisonSession?
+    @Published var pendingCompareFileURL: URL?
     @Published var gitLogSearchQuery = ""
+    @Published var requestedGitLogPathFilter: GitLogPathFilterRequest?
+    @Published var requestedGitToolTab: GitToolTabRequest?
+    @Published var requestedCommitSidebarTab: CommitSidebarTabRequest?
     @Published var commitEditorRequestVersion = 0
+    @Published var editorLineEditRequest: EditorLineEditCommandRequest?
+    @Published var editorFoldRequest: EditorFoldCommandRequest?
+    @Published var editorSplitRequest: EditorSplitCommandRequest?
+    @Published var workbenchLayoutResetRequest = 0
+    @Published var togglePluginPanelRequest = 0
     @Published var sessionLanguageIntelligenceModeOverride: LanguageIntelligenceMode?
     @Published var projectEnvironmentSnapshot = ProjectEnvironmentSnapshot()
     var projectEnvironmentRefreshTask: Task<Void, Never>?
@@ -192,6 +210,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     let workspaceFeature: WorkspaceFeatureModel
     let githubFeature: GitHubFeatureModel
     let editorTabOrderFeature = EditorTabOrderFeatureModel()
+    let workbenchDockFeature = WorkbenchDockFeatureModel()
     let mediaFeature = MediaDocumentFeatureModel()
     let terminalPlacementFeature: TerminalPlacementFeatureModel
     var debugTerminalSessionIDs: Set<UUID> = []
@@ -224,6 +243,9 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
     var aiAgentCapability: MacIDEAAIAgentModule.AIAgentCapability? {
         cachedModuleCapability(.aiAgentWorkspace)
+    }
+    var httpClientCapability: (any HTTPClientToolCapability)? {
+        moduleCapabilities[.httpClientTool]?.value as? any HTTPClientToolCapability
     }
     let documentFeature: DocumentFeatureModel
     let javaFeature: JavaFeatureModel
@@ -441,6 +463,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             handleCargoModuleEvent(event)
             handleGoModuleEvent(event)
             handleAIAgentModuleEvent(event)
+            handleHTTPClientModuleEvent(event)
             if event.name == "module.sleeping" || event.name == "module.shutdown" {
                 if event.source == .database, selectedSidebar == .database {
                     selectedSidebar = .project
@@ -1101,6 +1124,15 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         navigationHistoryFeature.reset()
         virtualDocumentProviderIDs.removeAll()
         blameVisibleURL = nil
+        activeFileComparison = nil
+        pendingCompareFileURL = nil
+        requestedGitLogPathFilter = nil
+        requestedGitToolTab = nil
+        requestedCommitSidebarTab = nil
+        editorLineEditRequest = nil
+        editorFoldRequest = nil
+        editorSplitRequest = nil
+        workbenchDockFeature.resetToDefaults()
         gitFeatureIfActive?.reset()
         documentFeature.reset()
         mediaFeature.reset()
@@ -1220,6 +1252,15 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         navigationHistoryFeature.reset()
         virtualDocumentProviderIDs.removeAll()
         blameVisibleURL = nil
+        activeFileComparison = nil
+        pendingCompareFileURL = nil
+        requestedGitLogPathFilter = nil
+        requestedGitToolTab = nil
+        requestedCommitSidebarTab = nil
+        editorLineEditRequest = nil
+        editorFoldRequest = nil
+        editorSplitRequest = nil
+        workbenchDockFeature.resetToDefaults()
         gitLogSearchQuery = ""
         projectItemEditRequest = nil
         pendingProjectItemDeletion = nil
@@ -1313,8 +1354,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         await workspaceFeature.markDirectory(url, as: mark)
     }
 
-    func requestCreateFile(in directory: URL) {
-        workspaceFeature.requestCreateFile(in: directory)
+    func requestCreateFile(in directory: URL, template: ProjectFileTemplate = .plain) {
+        workspaceFeature.requestCreateFile(in: directory, template: template)
     }
 
     func requestCreateDirectory(in directory: URL) {
@@ -1354,10 +1395,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
 
     func copyProjectItemPath(_ url: URL, relative: Bool) {
-        let relativeValue = relativePath(for: url)
-        let value = relative ? (relativeValue.isEmpty ? "." : relativeValue) : url.path
-        platformUI.copyToClipboard(value)
-        showNotification(relative ? "Copied relative path" : "Copied path")
+        copyProjectItemReference(url, kind: relative ? .relativePath : .absolutePath)
     }
 
     func showLocalHistory(for fileURL: URL) {

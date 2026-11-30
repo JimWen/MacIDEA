@@ -53,6 +53,7 @@ struct WorkbenchView: View {
     @State private var workbenchBackgroundImage: NSImage?
     @State private var isBackgroundPickerPresented = false
     @State private var isRunConfigurationPickerPresented = false
+    @StateObject private var toolDragState = WorkbenchToolDragState()
 
     var body: some View {
         let _ = MacIDEASignpost.bodyEvaluated("WorkbenchView")
@@ -276,6 +277,16 @@ struct WorkbenchView: View {
             didRestoreLayout = false
             restoreLayout()
         }
+        .onChange(of: model.togglePluginPanelRequest) { _ in
+            isPluginPanelPresented.toggle()
+        }
+        .onChange(of: model.workbenchLayoutResetRequest) { _ in
+            sidebarWidth = 320
+            topPaneHeight = nil
+            rightSidebarWidth = 420
+            model.workbenchDockFeature.resetToDefaults()
+            saveLayout(sidebarWidth: 320, topPaneHeight: nil, rightSidebarWidth: 420)
+        }
     }
 
     private var workbenchContent: some View {
@@ -303,26 +314,35 @@ struct WorkbenchView: View {
                     0,
                     geometry.size.width - ActivityBarMetrics.width - WorkbenchLayoutMetrics.rightActivityBarWidth
                 )
+                let isRightMaximized = model.workbenchDockFeature.maximizedEdge == .right
                 let maximumRight = max(
                     0,
-                    WorkbenchLayoutMetrics.dockedToolWidth(
-                        availableWidth: geometry.size.width,
-                        preferredWidth: min(760, availableForCenter)
-                    )
+                    isRightMaximized
+                        ? availableForCenter * 0.78
+                        : WorkbenchLayoutMetrics.dockedToolWidth(
+                            availableWidth: geometry.size.width,
+                            preferredWidth: min(760, availableForCenter)
+                        )
                 )
                 let minimumRight = min(WorkbenchLayoutMetrics.minimumDockedToolWidth, maximumRight)
+                let effectiveRightWidth = isRightMaximized ? maximumRight : rightSidebarWidth
+                let dockTools = allDockTools
+                let rightVisible = isRightSidebarVisible(in: dockTools)
                 HStack(spacing: 0) {
-                    activityBar
+                    activityBar(tools: dockTools)
                     MacIDEASplitPaneView(
                         axis: .horizontal,
                         placement: .trailing,
-                        defaultSize: rightSidebarWidth,
+                        defaultSize: effectiveRightWidth,
                         minimum: minimumRight,
                         maximum: maximumRight,
-                        flexibleMinimum: min(WorkbenchLayoutMetrics.minimumWorkspaceContentWidth, availableForCenter),
+                        flexibleMinimum: isRightMaximized
+                            ? min(220, availableForCenter * 0.22)
+                            : min(WorkbenchLayoutMetrics.minimumWorkspaceContentWidth, availableForCenter),
                         showsIdleDivider: false,
-                        isSizedPaneVisible: isRightSidebarVisible,
+                        isSizedPaneVisible: rightVisible,
                         onCommit: { width in
+                            model.workbenchDockFeature.clearMaximizeIfMatching(.right)
                             rightSidebarWidth = width
                             saveLayout(
                                 sidebarWidth: sidebarWidth,
@@ -331,15 +351,18 @@ struct WorkbenchView: View {
                             )
                         },
                         sized: {
-                            rightSidebarPanelContent
+                            rightSidebarPanelContent(tools: dockTools, isVisible: rightVisible)
                         },
                         flexible: {
-                            workspaceArea
+                            workspaceArea(tools: dockTools)
                         }
                     )
-                    pluginActivityBar
+                    pluginActivityBar(tools: dockTools)
                 }
                 .frame(maxHeight: .infinity)
+            }
+            .overlay {
+                WorkbenchDockDropOverlay(dragState: toolDragState)
             }
 
             statusBar
@@ -884,54 +907,132 @@ struct WorkbenchView: View {
         }
     }
 
-    private var activityBar: some View {
-        GeometryReader { geometry in
+    private var allDockTools: [WorkbenchDockToolEntry] {
+        WorkbenchDockCatalog.allTools(model: model, moduleUIRegistry: moduleUIRegistry)
+    }
+
+    private func dockTools(in zone: WorkbenchDockZone, from all: [WorkbenchDockToolEntry]) -> [WorkbenchDockToolEntry] {
+        WorkbenchDockCatalog.tools(in: zone, from: all, dockFeature: model.workbenchDockFeature)
+    }
+
+    private func dockableRailButton(
+        entry: WorkbenchDockToolEntry,
+        currentZone: WorkbenchDockZone
+    ) -> some View {
+        let dragged = DraggedWorkbenchTool(
+            id: entry.toolID,
+            defaultZone: entry.defaultZone,
+            sourceZone: currentZone,
+            title: entry.title,
+            systemImage: entry.systemImage,
+            ideaAssetPath: entry.ideaAssetPath
+        )
+        return Group {
+            if let ideaAssetPath = entry.ideaAssetPath {
+                MacIDEAResourceIcon(
+                    resourcePath: ideaAssetPath,
+                    size: 18,
+                    fallbackSystemImage: entry.systemImage
+                )
+            } else {
+                Image(systemName: entry.systemImage)
+                    .font(.system(size: 16, weight: .medium))
+            }
+        }
+        .frame(
+            width: ActivityBarMetrics.buttonWidth,
+            height: ActivityBarMetrics.buttonHeight
+        )
+        .macideaRowHover(
+            isActive: entry.isSelected,
+            cornerRadius: 4,
+            activeBackground: MacIDEATheme.subtleSelection
+        )
+        .foregroundStyle(entry.isSelected ? MacIDEATheme.primaryText : MacIDEATheme.secondaryText)
+        .opacity(entry.isEnabled ? 1 : 0.45)
+        .overlay {
+            WorkbenchToolDragSourceOverlay(
+                tool: dragged,
+                isEnabled: entry.isEnabled,
+                dragState: toolDragState,
+                onClick: entry.toggleAction,
+                onDrop: { targetZone in
+                    model.moveDockedTool(entry.toolID, to: targetZone, defaultZone: entry.defaultZone)
+                    saveLayout(sidebarWidth: sidebarWidth, topPaneHeight: topPaneHeight, rightSidebarWidth: rightSidebarWidth)
+                },
+                contextMenuItems: {
+                    dockContextMenuItems(for: entry, currentZone: currentZone)
+                }
+            )
+        }
+        .macideaPointer()
+        .help(
+            entry.disabledHelp.map { Text(LocalizedStringKey($0)) }
+                ?? commandHelp(entry.title, commandID: entry.commandID)
+        )
+        .accessibilityLabel(LocalizedStringKey(entry.title))
+    }
+
+    private func dockContextMenuItems(
+        for entry: WorkbenchDockToolEntry,
+        currentZone: WorkbenchDockZone
+    ) -> [MacIDEAContextMenuItem] {
+        let edge = currentZone.edge
+        let isMaximized = model.workbenchDockFeature.maximizedEdge == edge
+        let moveItems: [MacIDEAContextMenuItem] = WorkbenchDockZone.allCases.map { zone in
+            .action(
+                zone.title,
+                shortcut: currentZone == zone ? "✓" : nil
+            ) {
+                model.moveDockedTool(entry.toolID, to: zone, defaultZone: entry.defaultZone)
+                saveLayout(sidebarWidth: sidebarWidth, topPaneHeight: topPaneHeight, rightSidebarWidth: rightSidebarWidth)
+            }
+        }
+        var items: [MacIDEAContextMenuItem] = [
+            .submenu("Move to", items: moveItems),
+            .separator,
+            .action(
+                isMaximized ? "Restore Tool Window Size" : "Maximize Tool Window",
+                systemImage: isMaximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+            ) {
+                model.toggleMaximizeDockEdge(edge)
+            }
+        ]
+        if entry.isSelected {
+            items.append(
+                .action("Hide", systemImage: "minus") {
+                    model.closeDockedTool(entry.toolID, defaultZone: entry.defaultZone)
+                }
+            )
+        }
+        items += [
+            .separator,
+            .action("Reset Default Layout", systemImage: "arrow.counterclockwise") {
+                model.resetWorkbenchLayout()
+            }
+        ]
+        return items
+    }
+
+    private func activityBar(tools: [WorkbenchDockToolEntry]) -> some View {
+        let leftTopTools = dockTools(in: .leftTop, from: tools)
+        let leftBottomTools = dockTools(in: .leftBottom, from: tools)
+        let bottomLeftTools = dockTools(in: .bottomLeft, from: tools)
+        let bottomRightTools = dockTools(in: .bottomRight, from: tools)
+        return GeometryReader { geometry in
             VStack(spacing: 0) {
                 VStack(spacing: ActivityBarMetrics.spacing) {
-                    ForEach(model.availableSidebarDestinations) { destination in
-                        Button {
-                            if let id = destination.commandID { model.performShortcutCommand(id: id) }
-                            else { model.toggleSidebar(destination) }
-                        } label: {
-                            Group {
-                                if let ideaAssetPath = destination.ideaAssetPath {
-                                    MacIDEAResourceIcon(
-                                        resourcePath: ideaAssetPath,
-                                        size: 18,
-                                        fallbackSystemImage: destination.systemImage
-                                    )
-                                } else {
-                                    Image(systemName: destination.systemImage)
-                                        .font(.system(size: 16, weight: .medium))
-                                }
-                            }
-                                .frame(
-                                    width: ActivityBarMetrics.buttonWidth,
-                                    height: ActivityBarMetrics.buttonHeight
-                                )
-                                .macideaRowHover(
-                                    isActive: model.isSidebarVisible && model.selectedSidebar == destination,
-                                    cornerRadius: 4,
-                                    activeBackground: MacIDEATheme.subtleSelection
-                                )
+                    ForEach(leftTopTools) { entry in
+                        dockableRailButton(entry: entry, currentZone: .leftTop)
+                    }
+                    if !leftBottomTools.isEmpty {
+                        Rectangle()
+                            .fill(MacIDEATheme.divider)
+                            .frame(width: 18, height: 1)
+                            .padding(.vertical, 2)
+                        ForEach(leftBottomTools) { entry in
+                            dockableRailButton(entry: entry, currentZone: .leftBottom)
                         }
-                        .buttonStyle(.plain)
-                        .macideaPointer()
-                        .disabled(!destination.isAvailable || destination.commandID.map {
-                            !model.canPerformShortcutCommand(id: $0)
-                        } == true)
-                        .foregroundStyle(model.isSidebarVisible && model.selectedSidebar == destination ? MacIDEATheme.primaryText : MacIDEATheme.secondaryText)
-                        .help(
-                            destination.isAvailable
-                                ? commandHelp(destination.title, commandID: destination.commandID)
-                                : Text("Pull Requests integration is under development")
-                        )
-                        .accessibilityLabel(LocalizedStringKey(destination.title))
-                        .accessibilityHint(
-                            destination.isAvailable
-                                ? LocalizedStringKey("")
-                                : LocalizedStringKey("Pull Requests integration is under development")
-                        )
                     }
                 }
                 .padding(.top, ActivityBarMetrics.edgeInset)
@@ -940,18 +1041,16 @@ struct WorkbenchView: View {
 
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: ActivityBarMetrics.spacing) {
-                        ForEach(model.activityBarContributions) { contribution in
-                            if let renderer = moduleUIRegistry.renderer(for: contribution),
-                               renderer.isVisible(model) {
-                                activityToolButton(
-                                    systemImage: contribution.icon ?? "square.grid.2x2",
-                                    ideaAssetPath: renderer.ideaAssetPath,
-                                    help: contribution.title,
-                                    commandID: moduleUIRegistry.commandID(for: contribution),
-                                    isSelected: renderer.isSelected(model)
-                                ) {
-                                    moduleUIRegistry.perform(contribution, model: model)
-                                }
+                        ForEach(bottomLeftTools) { entry in
+                            dockableRailButton(entry: entry, currentZone: .bottomLeft)
+                        }
+                        if !bottomRightTools.isEmpty {
+                            Rectangle()
+                                .fill(MacIDEATheme.divider)
+                                .frame(width: 18, height: 1)
+                                .padding(.vertical, 2)
+                            ForEach(bottomRightTools) { entry in
+                                dockableRailButton(entry: entry, currentZone: .bottomRight)
                             }
                         }
 
@@ -981,8 +1080,10 @@ struct WorkbenchView: View {
         .frame(width: ActivityBarMetrics.width)
     }
 
-    private var pluginActivityBar: some View {
-        VStack(spacing: ActivityBarMetrics.spacing) {
+    private func pluginActivityBar(tools: [WorkbenchDockToolEntry]) -> some View {
+        let rightTopTools = dockTools(in: .rightTop, from: tools)
+        let rightBottomTools = dockTools(in: .rightBottom, from: tools)
+        return VStack(spacing: ActivityBarMetrics.spacing) {
             Button {
                 isNotificationCenterPresented.toggle()
                 if isNotificationCenterPresented {
@@ -1022,34 +1123,8 @@ struct WorkbenchView: View {
                     .environmentObject(model)
             }
 
-            ForEach(model.rightSidebarContributions) { contribution in
-                if let renderer = moduleUIRegistry.renderer(for: contribution),
-                   renderer.isVisible(model) {
-                    Button { moduleUIRegistry.perform(contribution, model: model) } label: {
-                        Group {
-                            if let asset = renderer.ideaAssetPath {
-                                MacIDEAResourceIcon(resourcePath: asset, size: 18,
-                                    fallbackSystemImage: contribution.icon ?? "rectangle.rightthird.inset.filled")
-                            } else {
-                                Image(systemName: contribution.icon ?? "rectangle.rightthird.inset.filled")
-                                    .font(.system(size: 18))
-                            }
-                        }
-                            .frame(width: ActivityBarMetrics.buttonWidth, height: ActivityBarMetrics.buttonHeight)
-                            .macideaRowHover(
-                                isActive: renderer.isSelected(model),
-                                cornerRadius: 4,
-                                activeBackground: MacIDEATheme.subtleSelection
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .macideaPointer()
-                    .foregroundStyle(renderer.isSelected(model) ? MacIDEATheme.primaryText : MacIDEATheme.secondaryText)
-                    .disabled(moduleUIRegistry.commandID(for: contribution).map { !model.canPerformShortcutCommand(id: $0) } == true)
-                    .help(commandHelp(contribution.title, commandID: moduleUIRegistry.commandID(for: contribution)))
-                    .accessibilityLabel(contribution.title)
-
-                }
+            ForEach(rightTopTools) { entry in
+                dockableRailButton(entry: entry, currentZone: .rightTop)
             }
             Button { isPluginPanelPresented.toggle() } label: {
                 Image(systemName: "puzzlepiece.extension")
@@ -1062,8 +1137,18 @@ struct WorkbenchView: View {
             .foregroundStyle(isPluginPanelPresented ? MacIDEATheme.primaryText : MacIDEATheme.secondaryText)
             .help("Plugins")
             Spacer()
+            if !rightBottomTools.isEmpty {
+                Rectangle()
+                    .fill(MacIDEATheme.divider)
+                    .frame(width: 18, height: 1)
+                    .padding(.vertical, 2)
+                ForEach(rightBottomTools) { entry in
+                    dockableRailButton(entry: entry, currentZone: .rightBottom)
+                }
+            }
         }
         .padding(.top, ActivityBarMetrics.edgeInset)
+        .padding(.bottom, ActivityBarMetrics.edgeInset)
         .frame(width: ActivityBarMetrics.rightWidth)
         .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.titlebar)
     }
@@ -1072,14 +1157,52 @@ struct WorkbenchView: View {
         model.notifications.lazy.filter { !$0.isRead }.count
     }
 
-    private var rightSidebarPanelContent: some View {
+    private func dockedEdgePane(
+        edge: WorkbenchDockEdge,
+        allTools: [WorkbenchDockToolEntry],
+        projectTreeRowHeight: CGFloat
+    ) -> WorkbenchDockedEdgePane {
+        let primaryID = WorkbenchDockCatalog.activeTool(in: edge.primaryZone, from: allTools, model: model)
+        let secondaryID = WorkbenchDockCatalog.activeTool(in: edge.secondaryZone, from: allTools, model: model)
+        let primaryContent = primaryID.map {
+            WorkbenchDockCatalog.toolContent(
+                for: $0,
+                model: model,
+                moduleUIRegistry: moduleUIRegistry,
+                projectTreeRowHeight: projectTreeRowHeight
+            )
+        }
+        let secondaryContent = secondaryID.map {
+            WorkbenchDockCatalog.toolContent(
+                for: $0,
+                model: model,
+                moduleUIRegistry: moduleUIRegistry,
+                projectTreeRowHeight: projectTreeRowHeight
+            )
+        }
+        return WorkbenchDockedEdgePane(
+            edge: edge,
+            primaryTool: primaryContent,
+            secondaryTool: secondaryContent,
+            splitRatio: model.workbenchDockFeature.splitRatio(for: edge),
+            onSplitRatioCommitted: { ratio in
+                model.workbenchDockFeature.setSplitRatio(ratio, for: edge)
+                saveLayout(sidebarWidth: sidebarWidth, topPaneHeight: topPaneHeight, rightSidebarWidth: rightSidebarWidth)
+            }
+        )
+    }
+
+    private func rightSidebarPanelContent(
+        tools: [WorkbenchDockToolEntry],
+        isVisible: Bool
+    ) -> some View {
         Group {
-            if isRightSidebarVisible {
-                moduleUIRegistry.selectedToolContent(
-                    from: model.rightSidebarContributions,
-                    model: model
+            if isVisible {
+                dockedEdgePane(
+                    edge: .right,
+                    allTools: tools,
+                    projectTreeRowHeight: settings.projectTreeRowHeight
                 )
-                .equatable()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .workbenchPaneChrome(
                     background: model.workbenchBackgroundFeature.hasImage
@@ -1102,10 +1225,14 @@ struct WorkbenchView: View {
         }
     }
 
-    private var isRightSidebarVisible: Bool {
-        model.rightSidebarContributions.contains { contribution in
-            moduleUIRegistry.renderer(for: contribution)?.isSelected(model) == true
-        }
+    private func isLeftSidebarVisible(in tools: [WorkbenchDockToolEntry]) -> Bool {
+        WorkbenchDockCatalog.activeTool(in: .leftTop, from: tools, model: model) != nil
+            || WorkbenchDockCatalog.activeTool(in: .leftBottom, from: tools, model: model) != nil
+    }
+
+    private func isRightSidebarVisible(in tools: [WorkbenchDockToolEntry]) -> Bool {
+        WorkbenchDockCatalog.activeTool(in: .rightTop, from: tools, model: model) != nil
+            || WorkbenchDockCatalog.activeTool(in: .rightBottom, from: tools, model: model) != nil
     }
 
     private var runConfigurationSetupTitle: String {
@@ -1179,25 +1306,33 @@ struct WorkbenchView: View {
         return title + Text(" (\(binding))")
     }
 
-    private var workspaceArea: some View {
-        WorkbenchWorkspaceSplitView(
-            sidebarWidth: sidebarWidth,
-            isSidebarVisible: model.isSidebarVisible,
-            topPaneHeight: topPaneHeight,
-            isBottomToolVisible: isBottomToolVisible,
+    private func workspaceArea(tools: [WorkbenchDockToolEntry]) -> some View {
+        let isBottomMaximized = model.workbenchDockFeature.maximizedEdge == .bottom
+        let isLeftMaximized = model.workbenchDockFeature.maximizedEdge == .left
+        return WorkbenchWorkspaceSplitView(
+            sidebarWidth: isLeftMaximized ? 520 : sidebarWidth,
+            isSidebarVisible: isLeftSidebarVisible(in: tools),
+            topPaneHeight: isBottomMaximized ? 120 : topPaneHeight,
+            isBottomToolVisible: isBottomToolVisible(in: tools),
             actions: WorkbenchWorkspaceSplitActions(
                 onSidebarWidthCommitted: { width in
+                    model.workbenchDockFeature.clearMaximizeIfMatching(.left)
                     sidebarWidth = width
                     saveLayout(sidebarWidth: width, topPaneHeight: topPaneHeight)
                 },
                 onTopPaneHeightCommitted: { height in
+                    model.workbenchDockFeature.clearMaximizeIfMatching(.bottom)
                     topPaneHeight = height
                     saveLayout(sidebarWidth: sidebarWidth, topPaneHeight: height)
                 }
             ),
             hasWorkbenchBackground: model.workbenchBackgroundFeature.hasImage,
             sidebar: {
-                activeSidebar(projectTreeRowHeight: settings.projectTreeRowHeight)
+                dockedEdgePane(
+                    edge: .left,
+                    allTools: tools,
+                    projectTreeRowHeight: settings.projectTreeRowHeight
+                )
             },
             editor: {
                 Group {
@@ -1216,53 +1351,18 @@ struct WorkbenchView: View {
                 }
             },
             bottomTool: {
-                Group {
-                    if model.isReferencesVisible {
-                        LanguageReferencesView()
-                    } else {
-                        moduleUIRegistry.selectedToolContent(
-                            from: model.activityBarContributions,
-                            model: model
-                        )
-                        .equatable()
-                    }
-                }
+                dockedEdgePane(
+                    edge: .bottom,
+                    allTools: tools,
+                    projectTreeRowHeight: settings.projectTreeRowHeight
+                )
             }
         )
     }
 
-    @ViewBuilder
-    private func activeSidebar(projectTreeRowHeight: CGFloat) -> some View {
-        Group {
-            switch model.selectedSidebar {
-            case .project:
-                ProjectSidebarView(rowHeight: projectTreeRowHeight)
-            case .structure:
-                StructureSidebarView()
-            case .changes:
-                ChangesSidebarView()
-            case .pullRequests:
-                if MacIDEAFeatureAvailability.githubPullRequests {
-                    GitHubPullRequestsSidebarView()
-                } else {
-                    GitHubFeatureUnavailableView()
-                }
-            case .search:
-                SearchSidebarView()
-            case .database:
-                if model.isDatabaseModuleActive {
-                    DatabaseSidebarView()
-                } else {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .task { await model.activateDatabaseModule() }
-                }
-            }
-        }
-    }
-
-    private var isBottomToolVisible: Bool {
-        model.isGitLogVisible || model.isTerminalVisible || model.isReferencesVisible || model.isProblemsVisible || model.isDebugVisible || model.isRunVisible || model.isTestsVisible
+    private func isBottomToolVisible(in tools: [WorkbenchDockToolEntry]) -> Bool {
+        WorkbenchDockCatalog.activeTool(in: .bottomLeft, from: tools, model: model) != nil
+            || WorkbenchDockCatalog.activeTool(in: .bottomRight, from: tools, model: model) != nil
     }
 
     private var statusBar: some View {
@@ -1422,6 +1522,7 @@ struct WorkbenchView: View {
         sidebarWidth = CGFloat(layout.sidebarWidth)
         topPaneHeight = layout.topPaneHeight.map { CGFloat($0) }
         rightSidebarWidth = CGFloat(layout.rightSidebarWidth ?? 420)
+        model.workbenchDockFeature.load(layout.dockConfiguration)
         didRestoreLayout = true
     }
 
@@ -1435,7 +1536,8 @@ struct WorkbenchView: View {
             WorkbenchLayout(
                 sidebarWidth: Double(sidebarWidth),
                 topPaneHeight: topPaneHeight.map(Double.init),
-                rightSidebarWidth: Double(rightSidebarWidth ?? self.rightSidebarWidth)
+                rightSidebarWidth: Double(rightSidebarWidth ?? self.rightSidebarWidth),
+                dockConfiguration: model.workbenchDockFeature.configuration
             ),
             for: workspaceURL
         )

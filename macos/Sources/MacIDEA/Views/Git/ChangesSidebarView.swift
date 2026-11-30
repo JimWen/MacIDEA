@@ -78,6 +78,9 @@ private struct GitChangesSidebarContent: View {
         }
         .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.sidebar)
         .onAppear {
+            if let request = model.requestedCommitSidebarTab {
+                selectedTab = request.tab == .shelf ? .shelf : .commit
+            }
             selectRequestedStashIfNeeded()
             if let id = feature.selectedChange?.id {
                 selection.select(id, orderedIDs: visibleChangeIDs, command: false, shift: false)
@@ -85,6 +88,10 @@ private struct GitChangesSidebarContent: View {
         }
         .onChange(of: visibleChangeIDs) { selection.retain($0) }
         .onChange(of: model.commitEditorRequestVersion) { _ in selectedTab = .commit }
+        .onChange(of: model.requestedCommitSidebarTab) { request in
+            guard let request else { return }
+            selectedTab = request.tab == .shelf ? .shelf : .commit
+        }
         .modifier(GitPatchPresentation(editor: feature.patchExchange, surface: .changes))
         .onChange(of: model.requestedStashReference) { _ in
             selectRequestedStashIfNeeded()

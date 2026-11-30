@@ -39,8 +39,29 @@ extension AppModel {
     }
 
     func showBlame(for fileURL: URL) {
+        toggleBlame(for: fileURL)
+    }
+
+    func toggleBlame(for fileURL: URL) {
         let normalizedURL = fileURL.standardizedFileURL
-        blameVisibleURL = blameVisibleURL == normalizedURL ? nil : normalizedURL
+        if blameVisibleURL == normalizedURL {
+            blameVisibleURL = nil
+            return
+        }
+        if activeDocument?.url.standardizedFileURL != normalizedURL {
+            openFile(normalizedURL)
+        }
+        blameVisibleURL = normalizedURL
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let gitFeature = await self.activateGitModule() else { return }
+            let blameLines = await gitFeature.loadBlame(for: normalizedURL)
+            guard self.blameVisibleURL == normalizedURL else { return }
+            if blameLines.isEmpty {
+                self.blameVisibleURL = nil
+                self.showNotification("No Git blame annotations available for \(normalizedURL.lastPathComponent)")
+            }
+        }
     }
 
     func hideBlame() {

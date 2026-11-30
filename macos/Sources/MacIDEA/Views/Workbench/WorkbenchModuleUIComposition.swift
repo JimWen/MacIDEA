@@ -17,6 +17,7 @@ enum WorkbenchModuleUIComposition {
                 languageRegistration,
                 executionRegistration,
                 aiAgentRegistration,
+                httpClientRegistration,
                 cargoRegistration,
                 goRegistration,
                 debugRegistration
@@ -126,6 +127,19 @@ enum WorkbenchModuleUIComposition {
             isSelected: { $0.isAIAgentToolWindowSelected },
             content: { _ in AnyView(AIAgentToolWindowView()) },
             contentIdentity: { WorkbenchModuleUIRegistry.Renderer.featureIdentity($0.aiAgentFeatureIfActive) }
+        )]
+    )
+
+    private static let httpClientRegistration = WorkbenchModuleUIRegistry.Registration(
+        contributions: OfficialPluginCatalog.httpClientContributions,
+        actions: [.init(id: "httpClient.toggle", commandID: "toggle-http-client")],
+        renderers: [.init(
+            id: "httpClient.workbench",
+            ideaAssetPath: nil,
+            isVisible: { $0.isHTTPClientAvailable },
+            isSelected: { $0.isHTTPClientToolWindowSelected },
+            content: { _ in AnyView(HTTPClientToolWindowView()) },
+            contentIdentity: { WorkbenchModuleUIRegistry.Renderer.featureIdentity($0.httpClientCapability) }
         )]
     )
 

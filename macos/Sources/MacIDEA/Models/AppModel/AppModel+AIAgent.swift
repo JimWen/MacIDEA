@@ -25,6 +25,7 @@ extension AppModel {
         if isAIAgentVisible {
             isGoVisible = false
             isCargoVisible = false
+            isHTTPClientVisible = false
             Task { [weak self] in
                 await self?.activateAIAgentModule()
             }
@@ -36,6 +37,7 @@ extension AppModel {
         isAIAgentVisible = true
         isGoVisible = false
         isCargoVisible = false
+        isHTTPClientVisible = false
         Task { [weak self] in
             guard let self, let feature = await self.activateAIAgentModule() else { return }
             _ = feature.createThread()
@@ -111,6 +113,7 @@ extension AppModel {
         isAIAgentVisible = true
         isGoVisible = false
         isCargoVisible = false
+        isHTTPClientVisible = false
         let attachment = makeActiveEditorAttachment(rootPath: aiAgentFeatureIfActive?.selectedThread?.effectiveRootPath)
         Task { [weak self] in
             guard let self, let feature = await self.activateAIAgentModule() else { return }
