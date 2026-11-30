@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import ImageIO
 import SwiftUI
 import MacIDEAGitModule
 
@@ -1554,9 +1556,64 @@ struct WorkbenchView: View {
     }
 
     private func updateWorkbenchBackgroundImage(_ data: Data?) {
-        workbenchBackgroundImage = data.flatMap(NSImage.init(data:))
+        workbenchBackgroundImage = data.flatMap(WorkbenchBackgroundImageCache.shared.image(for:))
     }
 
+}
+
+/// Cross-window bounded cache of downsampled workbench wallpaper images so
+/// multi-window sessions share one decoded bitmap instead of decoding full-res
+/// 4K/5K images (~33 MB each) per window.
+@MainActor
+final class WorkbenchBackgroundImageCache {
+    static let shared = WorkbenchBackgroundImageCache()
+    private static let maximumPixelDimension = 2_560
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 4
+        return cache
+    }()
+
+    func image(for data: Data) -> NSImage? {
+        let key = Self.cacheKey(for: data) as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let decoded = downsample(data) ?? NSImage(data: data)
+        if let decoded {
+            cache.setObject(decoded, forKey: key)
+        }
+        return decoded
+    }
+
+    static func cacheKey(for data: Data) -> String {
+        // Full-content hardware-accelerated SHA-256 identity avoids collisions
+        // between equal-length images that differ only in unsampled regions.
+        let digest = SHA256.hash(data: data)
+        let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        var hex: [UInt8] = []
+        hex.reserveCapacity(64)
+        for byte in digest {
+            hex.append(hexDigits[Int(byte >> 4)])
+            hex.append(hexDigits[Int(byte & 0x0f)])
+        }
+        return "\(data.count):\(String(decoding: hex, as: UTF8.self))"
+    }
+
+    private func downsample(_ data: Data) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: Self.maximumPixelDimension
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
 }
 
 private struct WorkbenchNotificationCenterView: View {

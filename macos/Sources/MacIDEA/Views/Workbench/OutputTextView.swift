@@ -67,7 +67,14 @@ struct OutputTextView: View {
             isDark: isDark
         )
         dimTimestamps(in: &result, text: parsed.cleanText, theme: theme, isDark: isDark)
-        for location in matchLocations(in: parsed.cleanText, searchRoots: searchRoots, fileExists: fileExists) {
+        var existsCache: [URL: Bool] = [:]
+        let cachedFileExists: (URL) -> Bool = { url in
+            if let cached = existsCache[url] { return cached }
+            let exists = fileExists(url)
+            existsCache[url] = exists
+            return exists
+        }
+        for location in matchLocations(in: parsed.cleanText, searchRoots: searchRoots, fileExists: cachedFileExists) {
             let range = NSRange(location.range, in: parsed.cleanText)
             result.addAttribute(
                 .link,
@@ -362,16 +369,32 @@ enum OutputTextUpdate: Equatable {
 
     private static let minimumSlidingOverlapBytes = 4_096
 
-    static func plan(previous: String, next: String, previousHadANSI: Bool) -> Self {
+    static func plan(
+        previous: String,
+        next: String,
+        previousHadANSI: Bool,
+        previousEndsWithDefaultANSIStyle: Bool = false
+    ) -> Self {
         guard previous != next else { return .unchanged }
-        guard !previous.isEmpty, !previousHadANSI else { return .replace }
+        let ansiStateOpen = previousHadANSI && !previousEndsWithDefaultANSIStyle
+        guard !previous.isEmpty, !ansiStateOpen else { return .replace }
         guard next.hasPrefix(previous) else {
+            // Sliding-window trimming slices raw UTF-8 offsets; avoid splitting across
+            // ANSI escape sequences or inherited SGR styles by replacing when ANSI was seen.
+            guard !previousHadANSI else { return .replace }
             return slidingWindowUpdate(previous: previous, next: next) ?? .replace
         }
         guard !previous.hasSuffix("\n") else {
             return .append(String(next.dropFirst(previous.count)))
         }
         let tailStart = previous.lastIndex(of: "\n").map { previous.index(after: $0) } ?? previous.startIndex
+        if previousHadANSI && tailStart > previous.startIndex {
+            // Replacing only the last line starts rendering from the default SGR style;
+            // fall back to full replacement if an earlier line left an ANSI style open.
+            guard ANSIOutputRenderer.endsWithDefaultStyle(String(previous[..<tailStart])) else {
+                return .replace
+            }
+        }
         let previousTail = String(previous[tailStart...])
         let nextTail = String(next[tailStart...])
         let cleanTailLength = ANSIOutputRenderer.parse(previousTail).cleanText.utf16.count
@@ -547,6 +570,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
         var scrollToLatestRequest = 0
         private var source = ""
         private var sourceHadANSI = false
+        private var sourceEndsWithDefaultANSIStyle = true
         private var showingEmptyMessage = false
         private var renderedTheme: AppColorTheme?
         private var renderedIsDark: Bool?
@@ -590,18 +614,24 @@ private struct OutputTextStorageView: NSViewRepresentable {
                 ))
                 source = ""
                 sourceHadANSI = false
+                sourceEndsWithDefaultANSIStyle = true
                 showingEmptyMessage = true
             } else {
                 let update = appearanceChanged
                     ? OutputTextUpdate.replace
-                    : OutputTextUpdate.plan(previous: source, next: output, previousHadANSI: sourceHadANSI)
+                    : OutputTextUpdate.plan(
+                        previous: source,
+                        next: output,
+                        previousHadANSI: sourceHadANSI,
+                        previousEndsWithDefaultANSIStyle: sourceEndsWithDefaultANSIStyle
+                    )
                 switch update {
                 case .unchanged:
                     return
                 case let .append(suffix):
                     let rendered = render(suffix, searchRoots, fileExists, isDark, theme)
                     storage.append(rendered)
-                    sourceHadANSI = suffix.unicodeScalars.contains { $0.value == 27 }
+                    updateANSIState(from: suffix, isFullReplacement: false)
                 case let .replaceTail(length, suffix):
                     let rendered = render(suffix, searchRoots, fileExists, isDark, theme)
                     let replacementRange = NSRange(
@@ -609,7 +639,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
                         length: min(length, storage.length)
                     )
                     storage.replaceCharacters(in: replacementRange, with: rendered)
-                    sourceHadANSI = suffix.unicodeScalars.contains { $0.value == 27 }
+                    updateANSIState(from: suffix, isFullReplacement: false)
                 case let .trimPrefix(length, suffix):
                     let rendered = render(suffix, searchRoots, fileExists, isDark, theme)
                     storage.beginEditing()
@@ -619,7 +649,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
                     ))
                     storage.append(rendered)
                     storage.endEditing()
-                    sourceHadANSI = suffix.unicodeScalars.contains { $0.value == 27 }
+                    updateANSIState(from: suffix, isFullReplacement: false)
                 case let .trimPrefixAndReplaceTail(prefixLength, tailLength, suffix):
                     let rendered = render(suffix, searchRoots, fileExists, isDark, theme)
                     storage.beginEditing()
@@ -636,11 +666,11 @@ private struct OutputTextStorageView: NSViewRepresentable {
                         with: rendered
                     )
                     storage.endEditing()
-                    sourceHadANSI = suffix.unicodeScalars.contains { $0.value == 27 }
+                    updateANSIState(from: suffix, isFullReplacement: false)
                 case .replace:
                     let rendered = render(output, searchRoots, fileExists, isDark, theme)
                     storage.setAttributedString(rendered)
-                    sourceHadANSI = output.unicodeScalars.contains { $0.value == 27 }
+                    updateANSIState(from: output, isFullReplacement: true)
                 }
                 source = output
                 showingEmptyMessage = false
@@ -655,6 +685,20 @@ private struct OutputTextStorageView: NSViewRepresentable {
         func scrollToBottom() {
             textView?.scrollToEndOfDocument(nil)
             isAtBottom = true
+        }
+
+        private func updateANSIState(from chunk: String, isFullReplacement: Bool) {
+            let chunkHasANSI = chunk.unicodeScalars.contains(where: { $0.value == 27 })
+            if isFullReplacement {
+                sourceHadANSI = chunkHasANSI
+            } else if chunkHasANSI {
+                sourceHadANSI = true
+            }
+            guard chunkHasANSI else {
+                sourceEndsWithDefaultANSIStyle = true
+                return
+            }
+            sourceEndsWithDefaultANSIStyle = ANSIOutputRenderer.endsWithDefaultStyle(chunk)
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -686,8 +730,13 @@ private struct OutputTextStorageView: NSViewRepresentable {
 enum ANSIOutputRenderer {
     struct Style {
         var foreground: NSColor
+        var hasCustomForeground = false
         var background: NSColor?
         var bold = false
+
+        var isDefault: Bool {
+            !hasCustomForeground && background == nil && !bold
+        }
 
         init(foreground: NSColor = .labelColor, background: NSColor? = nil, bold: Bool = false) {
             self.foreground = foreground
@@ -709,6 +758,15 @@ enum ANSIOutputRenderer {
         /// True when the source carried SGR color codes, meaning the producing
         /// tool already colored its output and callers should not recolor it.
         var hasStyling = false
+        /// True when the parser finished in default SGR styling with no trailing
+        /// incomplete escape sequence, allowing incremental suffix appends.
+        var endsWithDefaultStyle = true
+    }
+
+    /// Returns true when all ANSI sequences in `source` are complete and the
+    /// final SGR state has returned to default styling (e.g., after `\u{1B}[0m`).
+    static func endsWithDefaultStyle(_ source: String) -> Bool {
+        parse(source).endsWithDefaultStyle
     }
 
     /// 便捷渲染:直接由源文本生成 NSAttributedString。
@@ -753,6 +811,7 @@ enum ANSIOutputRenderer {
         var style = Style(foreground: defaultForeground)
         var index = 0
         var sawColorCode = false
+        var hasIncompleteEscape = false
 
         func flush() {
             guard !buffer.isEmpty else { return }
@@ -777,7 +836,11 @@ enum ANSIOutputRenderer {
 
         while index < scalars.count {
             let scalar = scalars[index]
-            if scalar.value == 27, index + 1 < scalars.count {
+            if scalar.value == 27 {
+                if index + 1 >= scalars.count {
+                    hasIncompleteEscape = true
+                    break
+                }
                 flush()
                 if scalars[index + 1] == "[" {
                     var end = index + 2
@@ -790,10 +853,16 @@ enum ANSIOutputRenderer {
                         }
                         index = end + 1
                         continue
+                    } else {
+                        hasIncompleteEscape = true
+                        break
                     }
                 } else if scalars[index + 1] == "]" {
                     var end = index + 2
                     while end < scalars.count, scalars[end].value != 7 { end += 1 }
+                    if end >= scalars.count {
+                        hasIncompleteEscape = true
+                    }
                     index = min(end + 1, scalars.count)
                     continue
                 }
@@ -814,7 +883,12 @@ enum ANSIOutputRenderer {
             index += 1
         }
         flush()
-        return ParsedOutput(cleanText: cleanText, segments: segments, hasStyling: sawColorCode)
+        return ParsedOutput(
+            cleanText: cleanText,
+            segments: segments,
+            hasStyling: sawColorCode,
+            endsWithDefaultStyle: style.isDefault && !hasIncompleteEscape
+        )
     }
 
     private static func applySGR(
@@ -830,8 +904,12 @@ enum ANSIOutputRenderer {
             case 0: style = Style(foreground: defaultForeground)
             case 1: style.bold = true
             case 22: style.bold = false
-            case 30...37, 90...97: style.foreground = paletteColor(code)
-            case 39: style.foreground = defaultForeground
+            case 30...37, 90...97:
+                style.foreground = paletteColor(code)
+                style.hasCustomForeground = true
+            case 39:
+                style.foreground = defaultForeground
+                style.hasCustomForeground = false
             case 40...47, 100...107: style.background = paletteColor(code - 10)
             case 49: style.background = nil
             case 38, 48:
@@ -856,7 +934,12 @@ enum ANSIOutputRenderer {
     }
 
     private static func setColor(_ color: NSColor, foreground: Bool, style: inout Style) {
-        if foreground { style.foreground = color } else { style.background = color }
+        if foreground {
+            style.foreground = color
+            style.hasCustomForeground = true
+        } else {
+            style.background = color
+        }
     }
 
     private static func paletteColor(_ code: Int) -> NSColor {

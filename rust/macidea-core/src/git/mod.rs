@@ -6117,55 +6117,200 @@ const MAX_ALIGNMENT_CELLS: usize = 4096;
 /// each other rather than an unrelated delete plus insert.
 const MIN_PAIR_SIMILARITY: f32 = 0.5;
 
-/// Maximum characters inspected per line during diff similarity alignment so
-/// minified JSON/JS/SVG lines stay bounded in time and memory.
-const MAX_SIMILARITY_CHARS: usize = 512;
+/// Threshold above which bigram counting uses a hash map instead of sorting all
+/// raw bigram occurrences, keeping minified multi-kilobyte lines linear-time
+/// while preserving exact full-line Dice similarity.
+const HASH_COUNT_BIGRAM_THRESHOLD: usize = 512;
+
+/// Compact run-length counted bigrams for exact O(U1 + U2) multiset Dice
+/// similarity over the full trimmed line without prefix truncation.
+enum PreparedBigrams {
+    Empty,
+    Ascii(Vec<(u16, usize)>),
+    Unicode(Vec<([char; 2], usize)>),
+}
+
+/// Precomputed trimmed text and counted sorted character bigrams for O(U1 + U2)
+/// allocation-free exact full-line multiset Dice similarity across a diff block.
+struct PreparedSimilarityLine<'a> {
+    trimmed: &'a str,
+    bigrams: PreparedBigrams,
+    total_bigrams: usize,
+}
+
+impl<'a> PreparedSimilarityLine<'a> {
+    fn new(raw: &'a str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self {
+                trimmed,
+                bigrams: PreparedBigrams::Empty,
+                total_bigrams: 0,
+            };
+        }
+        if trimmed.is_ascii() {
+            let bytes = trimmed.as_bytes();
+            let (counted, total_bigrams) = Self::count_ascii_bigrams(bytes);
+            return Self {
+                trimmed,
+                bigrams: PreparedBigrams::Ascii(counted),
+                total_bigrams,
+            };
+        }
+        let (counted, total_bigrams) = Self::count_unicode_bigrams(trimmed);
+        Self {
+            trimmed,
+            bigrams: PreparedBigrams::Unicode(counted),
+            total_bigrams,
+        }
+    }
+
+    fn count_ascii_bigrams(bytes: &[u8]) -> (Vec<(u16, usize)>, usize) {
+        if bytes.len() < 2 {
+            // Treat a single character as one bigram against itself so short
+            // lines can still match rather than always scoring zero.
+            let b = bytes[0] as u16;
+            return (vec![((b << 8) | b, 1)], 1);
+        }
+        let total = bytes.len() - 1;
+        if bytes.len() <= HASH_COUNT_BIGRAM_THRESHOLD {
+            let mut raw: Vec<u16> = bytes
+                .windows(2)
+                .map(|pair| ((pair[0] as u16) << 8) | (pair[1] as u16))
+                .collect();
+            raw.sort_unstable();
+            return (Self::compact_sorted(raw), total);
+        }
+        let mut counts: rustc_hash::FxHashMap<u16, usize> = rustc_hash::FxHashMap::default();
+        for pair in bytes.windows(2) {
+            let bg = ((pair[0] as u16) << 8) | (pair[1] as u16);
+            *counts.entry(bg).or_insert(0) += 1;
+        }
+        let mut counted: Vec<(u16, usize)> = counts.into_iter().collect();
+        counted.sort_unstable_by_key(|&(bg, _)| bg);
+        (counted, total)
+    }
+
+    fn count_unicode_bigrams(text: &str) -> (Vec<([char; 2], usize)>, usize) {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return (Vec::new(), 0);
+        };
+        let Some(second) = chars.next() else {
+            return (vec![([first, first], 1)], 1);
+        };
+        if text.len() <= HASH_COUNT_BIGRAM_THRESHOLD {
+            let mut raw = Vec::with_capacity(text.len());
+            let mut prev = second;
+            raw.push([first, second]);
+            for ch in chars {
+                raw.push([prev, ch]);
+                prev = ch;
+            }
+            let total = raw.len();
+            raw.sort_unstable();
+            return (Self::compact_sorted(raw), total);
+        }
+        let mut counts: rustc_hash::FxHashMap<[char; 2], usize> = rustc_hash::FxHashMap::default();
+        let mut prev = second;
+        *counts.entry([first, second]).or_insert(0) += 1;
+        let mut total = 1usize;
+        for ch in chars {
+            *counts.entry([prev, ch]).or_insert(0) += 1;
+            prev = ch;
+            total += 1;
+        }
+        let mut counted: Vec<([char; 2], usize)> = counts.into_iter().collect();
+        counted.sort_unstable_by_key(|&(bg, _)| bg);
+        (counted, total)
+    }
+
+    fn compact_sorted<T: Copy + Eq>(sorted: Vec<T>) -> Vec<(T, usize)> {
+        let mut compacted: Vec<(T, usize)> = Vec::with_capacity(sorted.len());
+        for item in sorted {
+            if let Some(last) = compacted.last_mut() {
+                if last.0 == item {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            compacted.push((item, 1));
+        }
+        compacted
+    }
+
+    fn counted_dice<T: Ord>(
+        left: &[(T, usize)],
+        left_total: usize,
+        right: &[(T, usize)],
+        right_total: usize,
+    ) -> f32 {
+        let total = left_total + right_total;
+        if total == 0 {
+            return 0.0;
+        }
+        let mut shared = 0usize;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < left.len() && j < right.len() {
+            match left[i].0.cmp(&right[j].0) {
+                std::cmp::Ordering::Equal => {
+                    shared += left[i].1.min(right[j].1);
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        (2 * shared) as f32 / total as f32
+    }
+
+    fn similarity(&self, other: &Self) -> f32 {
+        if self.trimmed == other.trimmed {
+            return 1.0;
+        }
+        if self.total_bigrams == 0 || other.total_bigrams == 0 {
+            return 0.0;
+        }
+        match (&self.bigrams, &other.bigrams) {
+            (PreparedBigrams::Ascii(left), PreparedBigrams::Ascii(right)) => {
+                Self::counted_dice(left, self.total_bigrams, right, other.total_bigrams)
+            }
+            (PreparedBigrams::Unicode(left), PreparedBigrams::Unicode(right)) => {
+                Self::counted_dice(left, self.total_bigrams, right, other.total_bigrams)
+            }
+            (PreparedBigrams::Ascii(left), PreparedBigrams::Unicode(right)) => {
+                let converted: Vec<([char; 2], usize)> = left
+                    .iter()
+                    .map(|&(bg, count)| {
+                        ([(bg >> 8) as u8 as char, (bg & 0xff) as u8 as char], count)
+                    })
+                    .collect();
+                Self::counted_dice(&converted, self.total_bigrams, right, other.total_bigrams)
+            }
+            (PreparedBigrams::Unicode(left), PreparedBigrams::Ascii(right)) => {
+                let converted: Vec<([char; 2], usize)> = right
+                    .iter()
+                    .map(|&(bg, count)| {
+                        ([(bg >> 8) as u8 as char, (bg & 0xff) as u8 as char], count)
+                    })
+                    .collect();
+                Self::counted_dice(left, self.total_bigrams, &converted, other.total_bigrams)
+            }
+            _ => 0.0,
+        }
+    }
+}
 
 /// Character-bigram Dice coefficient over the trimmed lines, in [0, 1].
 ///
 /// Bigrams tolerate the reindentation and small edits that dominate real diffs,
 /// where a prefix/suffix comparison would score a mid-line change at zero.
+#[cfg(test)]
 fn line_similarity(left: &str, right: &str) -> f32 {
-    let left = left.trim();
-    let right = right.trim();
-    if left == right {
-        return 1.0;
-    }
-    if left.is_empty() || right.is_empty() {
-        return 0.0;
-    }
-
-    let collect_bigrams = |text: &str| -> Vec<[char; 2]> {
-        let chars: Vec<char> = text.chars().take(MAX_SIMILARITY_CHARS).collect();
-        if chars.len() < 2 {
-            // Treat a single character as one bigram against itself so short
-            // lines can still match rather than always scoring zero.
-            return vec![[chars[0], chars[0]]];
-        }
-        chars.windows(2).map(|pair| [pair[0], pair[1]]).collect()
-    };
-
-    let left_bigrams = collect_bigrams(left);
-    let right_bigrams = collect_bigrams(right);
-    let total = left_bigrams.len() + right_bigrams.len();
-
-    // Multiset intersection in O(L1 + L2) using bigram frequency counts.
-    let mut counts: rustc_hash::FxHashMap<[char; 2], usize> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(right_bigrams.len(), Default::default());
-    for bigram in right_bigrams {
-        *counts.entry(bigram).or_insert(0) += 1;
-    }
-    let mut shared = 0usize;
-    for bigram in &left_bigrams {
-        if let Some(remaining) = counts.get_mut(bigram) {
-            if *remaining > 0 {
-                *remaining -= 1;
-                shared += 1;
-            }
-        }
-    }
-
-    (2 * shared) as f32 / total as f32
+    let left_prepared = PreparedSimilarityLine::new(left);
+    let right_prepared = PreparedSimilarityLine::new(right);
+    left_prepared.similarity(&right_prepared)
 }
 
 /// Pairs removals with additions, then emits one row per pair.
@@ -6200,6 +6345,18 @@ fn pair_diff_entries(
             .collect();
     }
 
+    let prepared_removed: Vec<PreparedSimilarityLine<'_>> = removed
+        .iter()
+        .map(|entry| PreparedSimilarityLine::new(&entry.text))
+        .collect();
+    let prepared_added: Vec<PreparedSimilarityLine<'_>> = added
+        .iter()
+        .map(|entry| PreparedSimilarityLine::new(&entry.text))
+        .collect();
+
+    // Precompute and cache similarity scores once so DP and backtracking never
+    // recompute bigrams or allocate per cell.
+    let mut similarities = vec![0f32; rows * columns];
     // score[i][j] = best total similarity aligning removed[i..] with added[j..].
     let mut score = vec![vec![0f32; columns + 1]; rows + 1];
     for i in (0..rows).rev() {
@@ -6208,7 +6365,8 @@ fn pair_diff_entries(
             let skip_addition = score[i][j + 1];
             let best_skip = skip_removal.max(skip_addition);
 
-            let similarity = line_similarity(&removed[i].text, &added[j].text);
+            let similarity = prepared_removed[i].similarity(&prepared_added[j]);
+            similarities[i * columns + j] = similarity;
             let paired = if similarity >= MIN_PAIR_SIMILARITY {
                 similarity + score[i + 1][j + 1]
             } else {
@@ -6222,7 +6380,7 @@ fn pair_diff_entries(
     let mut pairs = Vec::with_capacity(rows.max(columns));
     let (mut i, mut j) = (0usize, 0usize);
     while i < rows && j < columns {
-        let similarity = line_similarity(&removed[i].text, &added[j].text);
+        let similarity = similarities[i * columns + j];
         let paired = if similarity >= MIN_PAIR_SIMILARITY {
             similarity + score[i + 1][j + 1]
         } else {
@@ -7361,5 +7519,47 @@ mod tests {
                 .as_u64()
                 .expect("fixture count should be a number") as usize
         );
+    }
+
+    #[test]
+    fn long_lines_sharing_512_char_prefix_are_not_treated_as_identical_or_paired() {
+        let prefix = "p".repeat(600);
+        let removed_long = format!("{prefix}{}", "ab".repeat(500));
+        let added_long = format!("{prefix}{}", "xy".repeat(500));
+
+        let score = line_similarity(&removed_long, &added_long);
+        assert!(
+            score < super::MIN_PAIR_SIMILARITY,
+            "expected full-line Dice below {}, got {score}",
+            super::MIN_PAIR_SIMILARITY
+        );
+
+        let pairs = pair_diff_entries(
+            &[
+                DiffEntry {
+                    number: 1,
+                    text: removed_long,
+                },
+                DiffEntry {
+                    number: 2,
+                    text: "const other = 1".into(),
+                },
+            ],
+            &[
+                DiffEntry {
+                    number: 1,
+                    text: added_long,
+                },
+                DiffEntry {
+                    number: 2,
+                    text: "const other = 2".into(),
+                },
+            ],
+        );
+        assert!(
+            !pairs.contains(&(Some(0), Some(0))),
+            "lines differing after 512 chars must not pair as a modification: {pairs:?}"
+        );
+        assert!(pairs.contains(&(Some(1), Some(1))));
     }
 }

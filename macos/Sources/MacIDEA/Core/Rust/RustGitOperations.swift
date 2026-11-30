@@ -132,6 +132,30 @@ struct RustGitOperations: GitOperations, Sendable {
         write(at: change.repositoryRoot, operation: "unstage", paths: change.pathspecs)
     }
 
+    func stage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult? {
+        let paths = uniquePathspecs(from: changes)
+        guard !paths.isEmpty else { return GitProcessResult(output: "", exitCode: 0) }
+        return write(at: rootURL, operation: "stage", paths: paths)
+    }
+
+    func unstage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult? {
+        let paths = uniquePathspecs(from: changes)
+        guard !paths.isEmpty else { return GitProcessResult(output: "", exitCode: 0) }
+        return write(at: rootURL, operation: "unstage", paths: paths)
+    }
+
+    private func uniquePathspecs(from changes: [GitChange]) -> [String] {
+        var seen: Set<String> = []
+        var paths: [String] = []
+        paths.reserveCapacity(changes.count)
+        for change in changes {
+            for pathspec in change.pathspecs where seen.insert(pathspec).inserted {
+                paths.append(pathspec)
+            }
+        }
+        return paths
+    }
+
     func discard(_ change: GitChange) -> GitProcessResult? {
         return write(at: change.repositoryRoot, operation: "discard", paths: change.pathspecs)
     }

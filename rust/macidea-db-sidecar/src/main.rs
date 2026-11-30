@@ -24,10 +24,11 @@ use sqlx::{
     ValueRef,
 };
 use std::{
+    collections::{HashMap, VecDeque},
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     process::{Child, Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
@@ -37,6 +38,8 @@ struct Request {
     method: String,
     #[serde(default)]
     params: Value,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -250,11 +253,259 @@ fn default_filter_join() -> String {
     "and".into()
 }
 
+const MAX_CACHED_POOLS: usize = 8;
+
+/// Bounded LRU pool cache used by `--serve` persistent NDJSON mode so repeated
+/// SQL queries reuse warm connection pools instead of reconnecting per request.
+/// SSH-tunneled connections are excluded so tunnels never linger across calls.
+#[derive(Default)]
+struct ServerPoolCache {
+    direct: HashMap<String, DirectPool>,
+    direct_order: VecDeque<String>,
+    any: HashMap<String, AnyPool>,
+    any_order: VecDeque<String>,
+    sqlite_identities: HashMap<String, Option<(u64, u64)>>,
+}
+
+impl ServerPoolCache {
+    fn sqlite_file_identity(connection: &Connection) -> Option<(u64, u64)> {
+        if connection.kind != "sqlite"
+            || connection.path.is_empty()
+            || connection.path == ":memory:"
+        {
+            return None;
+        }
+        let metadata = std::fs::metadata(&connection.path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_nanos = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            Some((metadata.len(), modified_nanos))
+        }
+    }
+
+    fn invalidate_if_sqlite_replaced(&mut self, key: &str, connection: &Connection) {
+        if connection.kind != "sqlite" {
+            return;
+        }
+        let current = Self::sqlite_file_identity(connection);
+        if let Some(previous) = self.sqlite_identities.get(key) {
+            if *previous != current {
+                self.evict_key(key);
+            }
+        }
+    }
+
+    fn pool_key(connection: &Connection) -> Option<String> {
+        if !connection.ssh_host.is_empty() {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        for field in [
+            connection.kind.as_str(),
+            connection.host.as_str(),
+            &connection.port.to_string(),
+            connection.username.as_str(),
+            connection.password.as_str(),
+            connection.database.as_str(),
+            connection.path.as_str(),
+            if connection.ssl { "1" } else { "0" },
+            connection.ca_certificate_path.as_str(),
+            connection.server_name.as_str(),
+            if connection.read_only { "1" } else { "0" },
+        ] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        Some(format!("{:x}", hasher.finalize()))
+    }
+
+    async fn get_or_connect_direct(
+        &mut self,
+        connection: &Connection,
+    ) -> Result<(DirectPool, bool), (String, String)> {
+        let Some(key) = Self::pool_key(connection) else {
+            return Ok((connect_direct(connection).await?, false));
+        };
+        self.invalidate_if_sqlite_replaced(&key, connection);
+        if let Some(pool) = self.direct.get(&key) {
+            if !pool.is_closed() {
+                Self::touch_order(&mut self.direct_order, &key);
+                return Ok((pool.clone(), true));
+            }
+            self.direct.remove(&key);
+            self.direct_order.retain(|k| k != &key);
+        }
+        let pool = connect_direct(connection).await?;
+        while self.direct_order.len() >= MAX_CACHED_POOLS {
+            if let Some(evicted_key) = self.direct_order.pop_front() {
+                if let Some(old) = self.direct.remove(&evicted_key) {
+                    let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, old.close()).await;
+                }
+                if !self.any.contains_key(&evicted_key) {
+                    self.sqlite_identities.remove(&evicted_key);
+                }
+            }
+        }
+        if connection.kind == "sqlite" {
+            self.sqlite_identities
+                .insert(key.clone(), Self::sqlite_file_identity(connection));
+        }
+        self.direct.insert(key.clone(), pool.clone());
+        self.direct_order.push_back(key);
+        Ok((pool, true))
+    }
+
+    async fn get_or_connect_any(
+        &mut self,
+        connection: &Connection,
+    ) -> Result<(AnyPool, bool), (String, String)> {
+        let Some(key) = Self::pool_key(connection) else {
+            return Ok((connect(connection).await?, false));
+        };
+        self.invalidate_if_sqlite_replaced(&key, connection);
+        if let Some(pool) = self.any.get(&key) {
+            if !pool.is_closed() {
+                Self::touch_order(&mut self.any_order, &key);
+                return Ok((pool.clone(), true));
+            }
+            self.any.remove(&key);
+            self.any_order.retain(|k| k != &key);
+        }
+        let pool = connect(connection).await?;
+        while self.any_order.len() >= MAX_CACHED_POOLS {
+            if let Some(evicted_key) = self.any_order.pop_front() {
+                if let Some(old) = self.any.remove(&evicted_key) {
+                    let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, old.close()).await;
+                }
+                if !self.direct.contains_key(&evicted_key) {
+                    self.sqlite_identities.remove(&evicted_key);
+                }
+            }
+        }
+        if connection.kind == "sqlite" {
+            self.sqlite_identities
+                .insert(key.clone(), Self::sqlite_file_identity(connection));
+        }
+        self.any.insert(key.clone(), pool.clone());
+        self.any_order.push_back(key);
+        Ok((pool, true))
+    }
+
+    fn touch_order(order: &mut VecDeque<String>, key: &str) {
+        order.retain(|existing| existing != key);
+        order.push_back(key.to_string());
+    }
+
+    fn evict_key(&mut self, key: &str) {
+        self.direct_order.retain(|existing| existing != key);
+        self.any_order.retain(|existing| existing != key);
+        self.sqlite_identities.remove(key);
+        if let Some(pool) = self.direct.remove(key) {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
+            });
+        }
+        if let Some(pool) = self.any.remove(key) {
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
+            });
+        }
+    }
+
+    fn evict_connection(&mut self, connection: &Connection) {
+        let Some(key) = Self::pool_key(connection) else {
+            return;
+        };
+        self.evict_key(&key);
+    }
+
+    async fn close_all(&mut self) {
+        self.direct_order.clear();
+        self.any_order.clear();
+        self.sqlite_identities.clear();
+        for (_, pool) in self.direct.drain() {
+            let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
+        }
+        for (_, pool) in self.any.drain() {
+            let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
+        }
+    }
+}
+
+const DEFAULT_SERVE_REQUEST_TIMEOUT_MS: u64 = 60_000;
+const MIN_SERVE_REQUEST_TIMEOUT_MS: u64 = 50;
+const MAX_SERVE_REQUEST_TIMEOUT_MS: u64 = 300_000;
+const MAX_PENDING_SERVE_LINES: usize = 64;
+const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn serve_request_timeout_ms(request: &Request) -> u64 {
+    request
+        .timeout_ms
+        .unwrap_or(DEFAULT_SERVE_REQUEST_TIMEOUT_MS)
+        .clamp(MIN_SERVE_REQUEST_TIMEOUT_MS, MAX_SERVE_REQUEST_TIMEOUT_MS)
+}
+
+fn extract_connection(params: &Value) -> Option<Connection> {
+    params
+        .get("connection")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+enum InFlightOutcome {
+    Completed(Response),
+    TimedOut,
+    CancelledByControl {
+        control_id: String,
+        shutdown_after: bool,
+    },
+    OutputBroken,
+}
+
+fn parse_control_interrupt(line: &str, active_request_id: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let req: Request = serde_json::from_str(trimmed).ok()?;
+    if req.method == "shutdown"
+        && req
+            .params
+            .get("immediate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return Some((req.id, true));
+    }
+    if req.method == "cancel" {
+        let target = req.params.get("targetId").and_then(Value::as_str);
+        if target.is_none() || target == Some(active_request_id) {
+            return Some((req.id, false));
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() {
     sqlx::any::install_default_drivers();
+    let serve_mode = std::env::args().any(|arg| arg == "--serve");
+    if serve_mode {
+        run_ndjson_server().await;
+        return;
+    }
     let response = match read_request() {
-        Ok(request) => dispatch(request).await,
+        Ok(request) => dispatch(request, None).await,
         Err(message) => Response::failure("unknown", "invalid_request", message),
     };
     println!(
@@ -266,6 +517,198 @@ async fn main() {
     }
 }
 
+async fn run_ndjson_server() {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(32);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_result in stdin.lock().lines() {
+            let Ok(line) = line_result else { break };
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdout = BufWriter::new(io::stdout());
+    run_ndjson_server_with_channel(rx, |payload| {
+        writeln!(stdout, "{payload}")?;
+        stdout.flush()
+    })
+    .await;
+}
+
+async fn run_ndjson_server_with_channel<F>(
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+    mut write_line: F,
+) where
+    F: FnMut(&str) -> io::Result<()>,
+{
+    let mut cache = ServerPoolCache::default();
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut input_closed = false;
+
+    loop {
+        let next_line = if let Some(queued) = pending.pop_front() {
+            queued
+        } else if input_closed {
+            break;
+        } else {
+            match rx.recv().await {
+                Some(line) => line,
+                None => break,
+            }
+        };
+
+        let trimmed = next_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let request: Request = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(err) => {
+                let resp = Response::failure(
+                    "unknown",
+                    "invalid_request",
+                    format!("Invalid request JSON: {err}"),
+                );
+                if write_line(&serde_json::to_string(&resp).unwrap_or_default()).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        if request.method == "shutdown" {
+            let resp = Response::success(request.id, json!({"shutdown": true}));
+            let _ = write_line(&serde_json::to_string(&resp).unwrap_or_default());
+            break;
+        }
+        if request.method == "cancel" {
+            let resp = Response::success(request.id, json!({"cancelled": false}));
+            if write_line(&serde_json::to_string(&resp).unwrap_or_default()).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let request_id = request.id.clone();
+        let timeout_ms = serve_request_timeout_ms(&request);
+        let connection_for_eviction = extract_connection(&request.params);
+
+        let outcome = {
+            let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
+            tokio::pin!(deadline);
+            let dispatch_fut = dispatch(request, Some(&mut cache));
+            tokio::pin!(dispatch_fut);
+            loop {
+                tokio::select! {
+                    response = &mut dispatch_fut => {
+                        break InFlightOutcome::Completed(response);
+                    }
+                    _ = &mut deadline => {
+                        break InFlightOutcome::TimedOut;
+                    }
+                    maybe_line = rx.recv(), if !input_closed => {
+                        match maybe_line {
+                            Some(line) => {
+                                if let Some((control_id, shutdown_after)) =
+                                    parse_control_interrupt(&line, &request_id)
+                                {
+                                    break InFlightOutcome::CancelledByControl {
+                                        control_id,
+                                        shutdown_after,
+                                    };
+                                }
+                                if pending.len() >= MAX_PENDING_SERVE_LINES {
+                                    let overflow_id = serde_json::from_str::<Request>(line.trim())
+                                        .map(|req| req.id)
+                                        .unwrap_or_else(|_| "unknown".to_string());
+                                    let resp = Response::failure(
+                                        overflow_id,
+                                        "server_overloaded",
+                                        format!(
+                                            "Pending NDJSON request queue exceeded {MAX_PENDING_SERVE_LINES} items"
+                                        ),
+                                    );
+                                    if write_line(
+                                        &serde_json::to_string(&resp).unwrap_or_default(),
+                                    )
+                                    .is_err()
+                                    {
+                                        break InFlightOutcome::OutputBroken;
+                                    }
+                                } else {
+                                    pending.push_back(line);
+                                }
+                            }
+                            None => {
+                                input_closed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            InFlightOutcome::Completed(response) => {
+                if write_line(&serde_json::to_string(&response).expect("serialize response"))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            InFlightOutcome::TimedOut => {
+                if let Some(connection) = connection_for_eviction.as_ref() {
+                    cache.evict_connection(connection);
+                }
+                let resp = Response::failure(
+                    request_id,
+                    "request_timeout",
+                    format!("Database request timed out after {timeout_ms}ms"),
+                );
+                if write_line(&serde_json::to_string(&resp).unwrap_or_default()).is_err() {
+                    break;
+                }
+            }
+            InFlightOutcome::CancelledByControl {
+                control_id,
+                shutdown_after,
+            } => {
+                if let Some(connection) = connection_for_eviction.as_ref() {
+                    cache.evict_connection(connection);
+                }
+                let cancelled = Response::failure(
+                    request_id,
+                    "request_cancelled",
+                    if shutdown_after {
+                        "Database request cancelled by immediate shutdown"
+                    } else {
+                        "Database request cancelled"
+                    },
+                );
+                if write_line(&serde_json::to_string(&cancelled).unwrap_or_default()).is_err() {
+                    break;
+                }
+                let control_resp = if shutdown_after {
+                    Response::success(control_id, json!({"shutdown": true}))
+                } else {
+                    Response::success(control_id, json!({"cancelled": true}))
+                };
+                let _ = write_line(&serde_json::to_string(&control_resp).unwrap_or_default());
+                if shutdown_after {
+                    break;
+                }
+            }
+            InFlightOutcome::OutputBroken => {
+                if let Some(connection) = connection_for_eviction.as_ref() {
+                    cache.evict_connection(connection);
+                }
+                break;
+            }
+        }
+    }
+    cache.close_all().await;
+}
+
 fn read_request() -> Result<Request, String> {
     let mut input = String::new();
     io::stdin()
@@ -274,16 +717,16 @@ fn read_request() -> Result<Request, String> {
     serde_json::from_str(&input).map_err(|e| format!("Invalid request JSON: {e}"))
 }
 
-async fn dispatch(request: Request) -> Response {
+async fn dispatch(request: Request, pool_cache: Option<&mut ServerPoolCache>) -> Response {
     let id = request.id;
     let result = if request.method == "capabilities" {
         Ok(json!({
             "protocolVersion": 1,
             "databaseTypes": ["mysql", "mariadb", "postgresql", "sqlite", "sqlserver", "mongodb", "redis", "nacos"],
-            "features": ["testConnection", "schema", "indexes", "foreignKeys", "objects", "schemaChanges", "pagedFilterSort", "transactionalCrud", "query", "explain", "diagnostics", "csvImportExport", "jsonImportExport", "sqlBackupRestore", "writeProtection", "sqlServerDataGrid", "mongoCollections", "mongoDocumentEditor", "redisScan", "redisStringHashEditor", "redisTTL", "redisFlushDatabase", "nacosConfigManagement", "nacosServiceDiscovery"]
+            "features": ["testConnection", "schema", "indexes", "foreignKeys", "objects", "schemaChanges", "pagedFilterSort", "transactionalCrud", "query", "explain", "diagnostics", "csvImportExport", "jsonImportExport", "sqlBackupRestore", "writeProtection", "sqlServerDataGrid", "mongoCollections", "mongoDocumentEditor", "redisScan", "redisStringHashEditor", "redisTTL", "redisFlushDatabase", "nacosConfigManagement", "nacosServiceDiscovery", "ndjsonServe"]
         }))
     } else {
-        database_method(&request.method, request.params).await
+        database_method(&request.method, request.params, pool_cache).await
     };
     match result {
         Ok(value) => Response::success(id, value),
@@ -291,7 +734,11 @@ async fn dispatch(request: Request) -> Response {
     }
 }
 
-async fn database_method(method: &str, value: Value) -> DbResult {
+async fn database_method(
+    method: &str,
+    value: Value,
+    pool_cache: Option<&mut ServerPoolCache>,
+) -> DbResult {
     let params: Params =
         serde_json::from_value(value).map_err(|e| ("invalid_params".into(), e.to_string()))?;
     match params.connection.kind.as_str() {
@@ -299,11 +746,15 @@ async fn database_method(method: &str, value: Value) -> DbResult {
         "nacos" => nacos_method(method, params).await,
         "sqlserver" => sqlserver_adapter::method(method, params).await,
         "mongodb" => mongodb_adapter::method(method, params).await,
-        _ => sql_database_method(method, params).await,
+        _ => sql_database_method(method, params, pool_cache).await,
     }
 }
 
-async fn sql_database_method(method: &str, params: Params) -> DbResult {
+async fn sql_database_method(
+    method: &str,
+    params: Params,
+    mut pool_cache: Option<&mut ServerPoolCache>,
+) -> DbResult {
     let tunnel = open_ssh_tunnel(&params.connection).await?;
     let connection = if tunnel.is_some() {
         params.connection.with_tunnel()?
@@ -325,20 +776,95 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
             | "schemaChange"
             | "transaction"
     );
-    let direct = if needs_direct {
-        Some(connect_direct(&connection).await?)
+    let needs_any_pool = matches!(
+        method,
+        "testConnection"
+            | "listDatabases"
+            | "listTables"
+            | "describeTable"
+            | "listIndexes"
+            | "listForeignKeys"
+            | "listObjects"
+            | "pageTable"
+            | "execute"
+            | "explain"
+            | "diagnostics"
+            | "exportSql"
+            | "exportSqlToFile"
+            | "importSql"
+            | "importSqlFile"
+            | "restoreSql"
+            | "restoreSqlFile"
+    );
+    // Arbitrary SQL, DDL, and restore endpoints can leave connection-scoped state
+    // (open transactions, PRAGMA foreign_keys, SET search_path, temp tables).
+    // Never reuse pooled connections across them, and evict any prior cached pool
+    // for this connection so subsequent queries observe a clean session.
+    let mutates_session_or_schema = matches!(
+        method,
+        "execute"
+            | "importSql"
+            | "importSqlFile"
+            | "restoreSql"
+            | "restoreSqlFile"
+            | "schemaChange"
+            | "transaction"
+    );
+    if mutates_session_or_schema {
+        if let Some(cache) = pool_cache.as_deref_mut() {
+            cache.evict_connection(&connection);
+        }
+    }
+    let (direct, direct_cached) = if needs_direct {
+        if !mutates_session_or_schema {
+            if let Some(cache) = pool_cache.as_deref_mut() {
+                let (pool, cached) = cache.get_or_connect_direct(&connection).await?;
+                (Some(pool), cached)
+            } else {
+                (Some(connect_direct(&connection).await?), false)
+            }
+        } else {
+            (Some(connect_direct(&connection).await?), false)
+        }
     } else {
-        None
+        (None, false)
     };
-    let pool = connect(&connection).await?;
+    let (pool, any_cached) = if needs_any_pool {
+        if !mutates_session_or_schema {
+            if let Some(cache) = pool_cache.as_deref_mut() {
+                let (any_pool, cached) = cache.get_or_connect_any(&connection).await?;
+                (Some(any_pool), cached)
+            } else {
+                (Some(connect(&connection).await?), false)
+            }
+        } else {
+            (Some(connect(&connection).await?), false)
+        }
+    } else {
+        (None, false)
+    };
     let result = match method {
         "testConnection" => Ok(json!({"connected": true})),
-        "listDatabases" => list_databases(&pool, kind).await,
-        "listTables" => list_tables(&pool, kind, &params.schema).await,
-        "describeTable" => describe_table(&pool, kind, &params.schema, &params.table).await,
-        "listIndexes" => list_indexes(&pool, kind, &params.schema, &params.table).await,
-        "listForeignKeys" => list_foreign_keys(&pool, kind, &params.schema, &params.table).await,
-        "listObjects" => list_objects(&pool, kind, &params.schema, &params.object_kind).await,
+        "listDatabases" => list_databases(pool.as_ref().unwrap(), kind).await,
+        "listTables" => list_tables(pool.as_ref().unwrap(), kind, &params.schema).await,
+        "describeTable" => {
+            describe_table(pool.as_ref().unwrap(), kind, &params.schema, &params.table).await
+        }
+        "listIndexes" => {
+            list_indexes(pool.as_ref().unwrap(), kind, &params.schema, &params.table).await
+        }
+        "listForeignKeys" => {
+            list_foreign_keys(pool.as_ref().unwrap(), kind, &params.schema, &params.table).await
+        }
+        "listObjects" => {
+            list_objects(
+                pool.as_ref().unwrap(),
+                kind,
+                &params.schema,
+                &params.object_kind,
+            )
+            .await
+        }
         "query" => {
             query_direct(
                 direct.as_ref().unwrap(),
@@ -350,7 +876,7 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
         }
         "pageTable" => {
             page_table(
-                &pool,
+                pool.as_ref().unwrap(),
                 direct.as_ref().unwrap(),
                 kind,
                 &params.schema,
@@ -369,7 +895,7 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
                 params.confirmed,
                 params.allow_write,
             )?;
-            execute(&pool, &params.sql, &params.values).await
+            execute(pool.as_ref().unwrap(), &params.sql, &params.values).await
         }
         "applyChanges" => {
             ensure_mutations_allowed(
@@ -395,8 +921,16 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
             )?;
             schema_change(direct.as_ref().unwrap(), kind, &params).await
         }
-        "explain" => explain(&pool, kind, &params.sql, &params.explain_format).await,
-        "diagnostics" => diagnostics(&pool, kind, &params).await,
+        "explain" => {
+            explain(
+                pool.as_ref().unwrap(),
+                kind,
+                &params.sql,
+                &params.explain_format,
+            )
+            .await
+        }
+        "diagnostics" => diagnostics(pool.as_ref().unwrap(), kind, &params).await,
         "transaction" => {
             ensure_transaction_allowed(
                 &connection,
@@ -450,7 +984,7 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
         }
         "exportSql" => {
             export_sql(
-                &pool,
+                pool.as_ref().unwrap(),
                 direct.as_ref().unwrap(),
                 kind,
                 &params.schema,
@@ -463,7 +997,7 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
         }
         "exportSqlToFile" => {
             export_sql_to_file(
-                &pool,
+                pool.as_ref().unwrap(),
                 direct.as_ref().unwrap(),
                 kind,
                 &params.schema,
@@ -477,25 +1011,37 @@ async fn sql_database_method(method: &str, params: Params) -> DbResult {
         }
         "importSql" => {
             ensure_write_allowed(&connection, "RESTORE", params.confirmed, params.allow_write)?;
-            import_sql(&pool, &params.data).await
+            import_sql(pool.as_ref().unwrap(), &params.data).await
         }
         "importSqlFile" => {
             ensure_write_allowed(&connection, "RESTORE", params.confirmed, params.allow_write)?;
-            import_sql_file(&pool, &params.output_path).await
+            import_sql_file(pool.as_ref().unwrap(), &params.output_path).await
         }
         "restoreSql" => {
             ensure_write_allowed(&connection, "RESTORE", params.confirmed, params.allow_write)?;
-            restore_sql(&pool, kind, &params.schema, &params.data).await
+            restore_sql(pool.as_ref().unwrap(), kind, &params.schema, &params.data).await
         }
         "restoreSqlFile" => {
             ensure_write_allowed(&connection, "RESTORE", params.confirmed, params.allow_write)?;
-            restore_sql_file(&pool, kind, &params.schema, &params.output_path).await
+            restore_sql_file(
+                pool.as_ref().unwrap(),
+                kind,
+                &params.schema,
+                &params.output_path,
+            )
+            .await
         }
         _ => Err(("unknown_method".into(), format!("Unknown method: {method}"))),
     };
-    pool.close().await;
-    if let Some(direct) = direct {
-        direct.close().await;
+    if let Some(any_pool) = pool {
+        if !any_cached {
+            any_pool.close().await;
+        }
+    }
+    if let Some(direct_pool) = direct {
+        if !direct_cached {
+            direct_pool.close().await;
+        }
     }
     if let Some(mut tunnel) = tunnel {
         let _ = tunnel.child.kill();
@@ -1536,6 +2082,7 @@ fn ensure_specialized_write(
     Ok(())
 }
 
+#[derive(Clone)]
 enum DirectPool {
     MySql(MySqlPool),
     Postgres(PgPool),
@@ -1543,6 +2090,14 @@ enum DirectPool {
 }
 
 impl DirectPool {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::MySql(pool) => pool.is_closed(),
+            Self::Postgres(pool) => pool.is_closed(),
+            Self::Sqlite(pool) => pool.is_closed(),
+        }
+    }
+
     async fn close(self) {
         match self {
             Self::MySql(pool) => pool.close().await,
@@ -1738,6 +2293,20 @@ async fn open_ssh_tunnel(connection: &Connection) -> Result<Option<SshTunnel>, (
             _ => 5432,
         }
     };
+    // Verify the local forward port is unbound before spawning ssh so a pre-existing
+    // local listener can never masquerade as our tunnel and receive DB credentials.
+    let probe_listener = std::net::TcpListener::bind(("127.0.0.1", connection.ssh_local_port))
+        .map_err(|error| {
+            (
+                "ssh_tunnel_port_in_use".into(),
+                format!(
+                    "Local SSH tunnel port {} is unavailable: {error}",
+                    connection.ssh_local_port
+                ),
+            )
+        })?;
+    drop(probe_listener);
+
     let target = format!("{}:{target_port}", connection.host);
     let destination = format!("{}@{}", connection.ssh_username, connection.ssh_host);
     let mut command = Command::new("ssh");
@@ -1748,7 +2317,10 @@ async fn open_ssh_tunnel(connection: &Connection) -> Result<Option<SshTunnel>, (
         .arg("-o")
         .arg("ExitOnForwardFailure=yes")
         .arg("-L")
-        .arg(format!("{}:{}", connection.ssh_local_port, target))
+        .arg(format!(
+            "127.0.0.1:{}:{}",
+            connection.ssh_local_port, target
+        ))
         .arg("-p")
         .arg(
             if connection.ssh_port == 0 {
@@ -1761,7 +2333,7 @@ async fn open_ssh_tunnel(connection: &Connection) -> Result<Option<SshTunnel>, (
     if !connection.ssh_key_path.is_empty() {
         command.arg("-i").arg(&connection.ssh_key_path);
     }
-    let mut child = command
+    let child = command
         .arg("--")
         .arg(destination)
         .stdin(Stdio::null())
@@ -1769,17 +2341,54 @@ async fn open_ssh_tunnel(connection: &Connection) -> Result<Option<SshTunnel>, (
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| ("ssh_tunnel_failed".into(), error.to_string()))?;
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    if let Some(status) = child
-        .try_wait()
-        .map_err(|error| ("ssh_tunnel_failed".into(), error.to_string()))?
-    {
-        return Err((
-            "ssh_tunnel_failed".into(),
-            format!("SSH tunnel exited with status {status}"),
-        ));
+    // Wrap immediately so every early error/timeout exit kills and reaps the child.
+    let mut tunnel = SshTunnel { child };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let addr = ("127.0.0.1", connection.ssh_local_port);
+    loop {
+        if let Some(status) = tunnel
+            .child
+            .try_wait()
+            .map_err(|error| ("ssh_tunnel_failed".into(), error.to_string()))?
+        {
+            return Err((
+                "ssh_tunnel_failed".into(),
+                format!("SSH tunnel exited with status {status}"),
+            ));
+        }
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            Duration::from_millis(80),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            drop(stream);
+            // Re-check child liveness after probing (including a brief grace yield) so
+            // ExitOnForwardFailure on a concurrent port collision is caught before use.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if let Some(status) = tunnel
+                .child
+                .try_wait()
+                .map_err(|error| ("ssh_tunnel_failed".into(), error.to_string()))?
+            {
+                return Err((
+                    "ssh_tunnel_failed".into(),
+                    format!("SSH tunnel exited with status {status}"),
+                ));
+            }
+            return Ok(Some(tunnel));
+        }
+        if Instant::now() >= deadline {
+            return Err((
+                "ssh_tunnel_failed".into(),
+                format!(
+                    "SSH tunnel did not become ready on 127.0.0.1:{} within 3s",
+                    connection.ssh_local_port
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    Ok(Some(SshTunnel { child }))
 }
 
 async fn connect(connection: &Connection) -> Result<AnyPool, (String, String)> {
@@ -4972,5 +5581,527 @@ mod tests {
             open_ssh_tunnel(&bad_host).await.err().unwrap().0,
             "unsupported_proxy"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_rejects_occupied_local_port_before_spawning() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_port = listener.local_addr().unwrap().port();
+        let conn = Connection {
+            kind: "postgresql".into(),
+            host: "db.internal".into(),
+            port: 5432,
+            username: "u".into(),
+            password: String::new(),
+            database: "app".into(),
+            path: String::new(),
+            ssl: false,
+            ca_certificate_path: String::new(),
+            server_name: String::new(),
+            ssh_host: "bastion.internal".into(),
+            ssh_port: 22,
+            ssh_username: "alice".into(),
+            ssh_key_path: String::new(),
+            ssh_local_port: occupied_port,
+            proxy_url: String::new(),
+            read_only: false,
+            production_protection: false,
+        };
+        let err = open_ssh_tunnel(&conn)
+            .await
+            .err()
+            .expect("occupied local port must be rejected");
+        assert_eq!(err.0, "ssh_tunnel_port_in_use");
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn server_pool_cache_isolates_and_evicts_session_mutating_execute() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir =
+                std::env::temp_dir().join(format!("macidea-db-session-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("session.sqlite");
+            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+            let setup = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE items(id INT); INSERT INTO items VALUES (1);")
+                .execute(&setup)
+                .await
+                .unwrap();
+            setup.close().await;
+
+            let mut cache = ServerPoolCache::default();
+            let conn_json = json!({
+                "kind": "sqlite",
+                "path": db_path.to_string_lossy(),
+                "readOnly": false
+            });
+
+            // Warm cached DirectPool with a read query.
+            let warm = dispatch(
+                Request {
+                    id: "q1".into(),
+                    method: "query".into(),
+                    params: json!({"connection": conn_json, "sql": "SELECT count(*) AS c FROM items", "limit": 10}),
+                    timeout_ms: None,
+                },
+                Some(&mut cache),
+            )
+            .await;
+            assert!(warm.ok);
+            assert_eq!(cache.direct.len(), 1);
+
+            // Execute arbitrary SQL that mutates connection-scoped state (TEMP table).
+            let exec = dispatch(
+                Request {
+                    id: "e1".into(),
+                    method: "execute".into(),
+                    params: json!({
+                        "connection": conn_json,
+                        "sql": "CREATE TEMP TABLE session_leak(x INT)",
+                        "allowWrite": true
+                    }),
+                    timeout_ms: None,
+                },
+                Some(&mut cache),
+            )
+            .await;
+            assert!(exec.ok, "execute failed: {:?}", exec.error.map(|e| e.message));
+            assert_eq!(cache.direct.len(), 0);
+            assert_eq!(cache.any.len(), 0);
+
+            // Subsequent query must open a clean session and NOT see the TEMP table.
+            let follow_up = dispatch(
+                Request {
+                    id: "q2".into(),
+                    method: "query".into(),
+                    params: json!({"connection": conn_json, "sql": "SELECT * FROM session_leak", "limit": 10}),
+                    timeout_ms: None,
+                },
+                Some(&mut cache),
+            )
+            .await;
+            assert!(!follow_up.ok, "session-scoped TEMP table must not leak across requests");
+
+            cache.close_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("session isolation test timed out");
+    }
+
+    #[tokio::test]
+    async fn server_pool_cache_reuses_sqlite_direct_pool_without_opening_any_pool() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir =
+                std::env::temp_dir().join(format!("macidea-db-cache-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("cache.sqlite");
+            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+            let setup = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE kv(k TEXT PRIMARY KEY, v INT); INSERT INTO kv VALUES ('a', 7), ('b', 35);")
+                .execute(&setup)
+                .await
+                .unwrap();
+            setup.close().await;
+
+            let mut cache = ServerPoolCache::default();
+            for req_id in ["q1", "q2", "q3"] {
+                let req = Request {
+                    id: req_id.to_string(),
+                    method: "query".to_string(),
+                    params: json!({
+                        "connection": {"kind": "sqlite", "path": db_path.to_string_lossy(), "readOnly": true},
+                        "sql": "SELECT sum(v) AS total FROM kv",
+                        "limit": 10
+                    }),
+                    timeout_ms: None,
+                };
+                let resp = dispatch(req, Some(&mut cache)).await;
+                assert!(resp.ok, "query {req_id} failed: {:?}", resp.error.map(|e| e.message));
+                assert_eq!(resp.result.unwrap()["rows"][0]["total"], json!(42));
+            }
+            // Direct-only query must reuse one cached DirectPool and open zero AnyPools.
+            assert_eq!(cache.direct.len(), 1);
+            assert_eq!(cache.any.len(), 0);
+            cache.close_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("server pool cache test timed out");
+    }
+
+    async fn next_bounded_response(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        label: &str,
+    ) -> String {
+        let mut batch = Vec::with_capacity(1);
+        let count = tokio::time::timeout(Duration::from_secs(2), rx.recv_many(&mut batch, 1))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+        assert_eq!(count, 1, "channel closed before receiving {label}");
+        batch.pop().expect("batch contains one response")
+    }
+
+    #[tokio::test]
+    async fn ndjson_server_times_out_locked_query_and_serves_following_requests() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir =
+                std::env::temp_dir().join(format!("macidea-db-timeout-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("locked.sqlite");
+            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+            let lock_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let mut lock_conn = lock_pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA journal_mode = DELETE;")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE kv(k TEXT PRIMARY KEY, v INT); INSERT INTO kv VALUES ('a', 42);",
+            )
+            .execute(&mut *lock_conn)
+            .await
+            .unwrap();
+            // Hold an EXCLUSIVE lock so a second connection blocks on SQLite busy_timeout.
+            sqlx::query("BEGIN EXCLUSIVE")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+
+            let (req_tx, req_rx) = tokio::sync::mpsc::channel::<String>(16);
+            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let server_fut = run_ndjson_server_with_channel(req_rx, move |line| {
+                let _ = resp_tx.send(line.to_string());
+                Ok(())
+            });
+            let db_path_str = db_path.to_string_lossy().to_string();
+            let client_fut = async move {
+                let locked_req = json!({
+                    "id": "q-locked",
+                    "method": "query",
+                    "timeoutMs": 120,
+                    "params": {
+                        "connection": {"kind": "sqlite", "path": db_path_str, "readOnly": true},
+                        "sql": "SELECT v FROM kv",
+                        "limit": 10
+                    }
+                });
+                req_tx.send(locked_req.to_string()).await.unwrap();
+
+                let first_line = next_bounded_response(&mut resp_rx, "timeout response").await;
+                let first_json: Value = serde_json::from_str(&first_line).unwrap();
+                assert_eq!(first_json["id"], json!("q-locked"));
+                assert_eq!(first_json["ok"], json!(false));
+                assert_eq!(first_json["error"]["code"], json!("request_timeout"));
+
+                // Release the exclusive lock; the next query must reconnect cleanly and succeed.
+                sqlx::query("ROLLBACK")
+                    .execute(&mut *lock_conn)
+                    .await
+                    .unwrap();
+                drop(lock_conn);
+                lock_pool.close().await;
+
+                let ok_req = json!({
+                    "id": "q-ok",
+                    "method": "query",
+                    "params": {
+                        "connection": {"kind": "sqlite", "path": db_path_str, "readOnly": true},
+                        "sql": "SELECT v FROM kv",
+                        "limit": 10
+                    }
+                });
+                req_tx.send(ok_req.to_string()).await.unwrap();
+                req_tx
+                    .send(json!({"id": "stop", "method": "shutdown"}).to_string())
+                    .await
+                    .unwrap();
+
+                let second_line = next_bounded_response(&mut resp_rx, "query response").await;
+                let second_json: Value = serde_json::from_str(&second_line).unwrap();
+                assert_eq!(second_json["id"], json!("q-ok"));
+                assert_eq!(second_json["ok"], json!(true));
+                assert_eq!(second_json["result"]["rows"][0]["v"], json!(42));
+
+                let stop_line = next_bounded_response(&mut resp_rx, "shutdown response").await;
+                let stop_json: Value = serde_json::from_str(&stop_line).unwrap();
+                assert_eq!(stop_json["id"], json!("stop"));
+                assert_eq!(stop_json["ok"], json!(true));
+                assert_eq!(stop_json["result"]["shutdown"], json!(true));
+            };
+
+            tokio::join!(server_fut, client_fut);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("ndjson server timeout test timed out");
+    }
+
+    #[tokio::test]
+    async fn ndjson_server_immediate_shutdown_cancels_blocked_query() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir =
+                std::env::temp_dir().join(format!("macidea-db-cancel-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("cancel.sqlite");
+            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+            let lock_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let mut lock_conn = lock_pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA journal_mode = DELETE;")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE kv(k TEXT PRIMARY KEY, v INT); INSERT INTO kv VALUES ('a', 1);",
+            )
+            .execute(&mut *lock_conn)
+            .await
+            .unwrap();
+            sqlx::query("BEGIN EXCLUSIVE")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+
+            let (req_tx, req_rx) = tokio::sync::mpsc::channel::<String>(16);
+            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let server_fut = run_ndjson_server_with_channel(req_rx, move |line| {
+                let _ = resp_tx.send(line.to_string());
+                Ok(())
+            });
+            let db_path_str = db_path.to_string_lossy().to_string();
+            let client_fut = async move {
+                let blocked_req = json!({
+                    "id": "q-blocked",
+                    "method": "query",
+                    "timeoutMs": 30_000,
+                    "params": {
+                        "connection": {"kind": "sqlite", "path": db_path_str, "readOnly": true},
+                        "sql": "SELECT v FROM kv",
+                        "limit": 10
+                    }
+                });
+                let stop_req = json!({
+                    "id": "stop-now",
+                    "method": "shutdown",
+                    "params": {"immediate": true}
+                });
+                req_tx.send(blocked_req.to_string()).await.unwrap();
+                req_tx.send(stop_req.to_string()).await.unwrap();
+
+                let cancelled_line = next_bounded_response(&mut resp_rx, "cancel response").await;
+                let cancelled_json: Value = serde_json::from_str(&cancelled_line).unwrap();
+                assert_eq!(cancelled_json["id"], json!("q-blocked"));
+                assert_eq!(cancelled_json["ok"], json!(false));
+                assert_eq!(cancelled_json["error"]["code"], json!("request_cancelled"));
+
+                let stop_line = next_bounded_response(&mut resp_rx, "shutdown response").await;
+                let stop_json: Value = serde_json::from_str(&stop_line).unwrap();
+                assert_eq!(stop_json["id"], json!("stop-now"));
+                assert_eq!(stop_json["ok"], json!(true));
+                assert_eq!(stop_json["result"]["shutdown"], json!(true));
+            };
+
+            tokio::join!(server_fut, client_fut);
+            sqlx::query("ROLLBACK")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+            drop(lock_conn);
+            lock_pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("ndjson server immediate shutdown test timed out");
+    }
+
+    #[tokio::test]
+    async fn server_pool_cache_invalidates_sqlite_pool_when_file_replaced() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir =
+                std::env::temp_dir().join(format!("macidea-db-inode-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("live.sqlite");
+            let replacement_path = dir.join("replacement.sqlite");
+
+            for (path, val) in [(&db_path, 101i64), (&replacement_path, 202i64)] {
+                let url = format!("sqlite://{}?mode=rwc", path.display());
+                let setup = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect(&url)
+                    .await
+                    .unwrap();
+                sqlx::query(&format!(
+                    "CREATE TABLE kv(v INT); INSERT INTO kv VALUES ({val});"
+                ))
+                .execute(&setup)
+                .await
+                .unwrap();
+                setup.close().await;
+            }
+
+            let mut cache = ServerPoolCache::default();
+            let conn_json = json!({
+                "kind": "sqlite",
+                "path": db_path.to_string_lossy(),
+                "readOnly": true
+            });
+
+            let first = dispatch(
+                Request {
+                    id: "q1".into(),
+                    method: "query".into(),
+                    params: json!({"connection": conn_json, "sql": "SELECT v FROM kv", "limit": 10}),
+                    timeout_ms: None,
+                },
+                Some(&mut cache),
+            )
+            .await;
+            assert!(first.ok);
+            assert_eq!(first.result.unwrap()["rows"][0]["v"], json!(101));
+
+            // Atomically replace the SQLite file at the same path (new inode).
+            std::fs::rename(&replacement_path, &db_path).unwrap();
+
+            let second = dispatch(
+                Request {
+                    id: "q2".into(),
+                    method: "query".into(),
+                    params: json!({"connection": conn_json, "sql": "SELECT v FROM kv", "limit": 10}),
+                    timeout_ms: None,
+                },
+                Some(&mut cache),
+            )
+            .await;
+            assert!(second.ok);
+            assert_eq!(second.result.unwrap()["rows"][0]["v"], json!(202));
+
+            cache.close_all().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("sqlite inode replacement test timed out");
+    }
+
+    #[tokio::test]
+    async fn ndjson_server_rejects_excess_backlog_above_limit() {
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            sqlx::any::install_default_drivers();
+            let dir =
+                std::env::temp_dir().join(format!("macidea-db-backlog-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("backlog.sqlite");
+            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+
+            let lock_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let mut lock_conn = lock_pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA journal_mode = DELETE;")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE kv(v INT); INSERT INTO kv VALUES (1);")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+            sqlx::query("BEGIN EXCLUSIVE")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+
+            let (req_tx, req_rx) = tokio::sync::mpsc::channel::<String>(128);
+            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let server_fut = run_ndjson_server_with_channel(req_rx, move |line| {
+                let _ = resp_tx.send(line.to_string());
+                Ok(())
+            });
+            let db_path_str = db_path.to_string_lossy().to_string();
+            let client_fut = async move {
+                // First request blocks on the exclusive lock while we fill the backlog.
+                req_tx
+                    .send(
+                        json!({
+                            "id": "blocker",
+                            "method": "query",
+                            "timeoutMs": 30_000,
+                            "params": {
+                                "connection": {"kind": "sqlite", "path": db_path_str, "readOnly": true},
+                                "sql": "SELECT v FROM kv",
+                                "limit": 10
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .unwrap();
+                for idx in 0..=MAX_PENDING_SERVE_LINES {
+                    req_tx
+                        .send(json!({"id": format!("p-{idx}"), "method": "capabilities"}).to_string())
+                        .await
+                        .unwrap();
+                }
+                // Wait for the server_overloaded rejection emitted for the overflow item.
+                let overflow_line = next_bounded_response(&mut resp_rx, "overflow response").await;
+                let overflow_json: Value = serde_json::from_str(&overflow_line).unwrap();
+                assert_eq!(overflow_json["ok"], json!(false));
+                assert_eq!(overflow_json["error"]["code"], json!("server_overloaded"));
+
+                // Immediate shutdown must still be accepted even when backlog is full.
+                req_tx
+                    .send(
+                        json!({"id": "stop", "method": "shutdown", "params": {"immediate": true}})
+                            .to_string(),
+                    )
+                    .await
+                    .unwrap();
+                let cancel_line = next_bounded_response(&mut resp_rx, "cancel response").await;
+                let cancel_json: Value = serde_json::from_str(&cancel_line).unwrap();
+                assert_eq!(cancel_json["id"], json!("blocker"));
+                assert_eq!(cancel_json["error"]["code"], json!("request_cancelled"));
+                let stop_line = next_bounded_response(&mut resp_rx, "shutdown response").await;
+                let stop_json: Value = serde_json::from_str(&stop_line).unwrap();
+                assert_eq!(stop_json["id"], json!("stop"));
+                assert_eq!(stop_json["ok"], json!(true));
+            };
+
+            tokio::join!(server_fut, client_fut);
+            sqlx::query("ROLLBACK")
+                .execute(&mut *lock_conn)
+                .await
+                .unwrap();
+            drop(lock_conn);
+            lock_pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+        result.expect("ndjson backlog limit test timed out");
     }
 }

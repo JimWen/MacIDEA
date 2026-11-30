@@ -30,27 +30,156 @@ public struct LocalHistoryDiffRow: Identifiable, Sendable {
 enum LocalHistoryDiffPairing {
     static let maximumAlignmentCells = 4_096
     static let minimumPairSimilarity = 0.5
+    private static let hashCountThreshold = 512
 
-    static func similarity(_ left: String, _ right: String) -> Double {
-        let left = left.trimmingCharacters(in: .whitespaces)
-        let right = right.trimmingCharacters(in: .whitespaces)
-        if left == right { return 1 }
-        if left.isEmpty || right.isEmpty { return 0 }
-        func bigrams(_ text: String) -> [String] {
-            let characters = Array(text)
-            guard characters.count >= 2 else { return [String(repeating: String(characters[0]), count: 2)] }
-            return (0..<(characters.count - 1)).map { String(characters[$0...($0 + 1)]) }
+    private struct CharacterBigram: Hashable, Comparable {
+        let first: Character
+        let second: Character
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            lhs.first == rhs.first ? lhs.second < rhs.second : lhs.first < rhs.first
         }
-        let leftBigrams = bigrams(left)
-        var rightBigrams = bigrams(right)
-        var shared = 0
-        for bigram in leftBigrams {
-            if let index = rightBigrams.firstIndex(of: bigram) {
-                rightBigrams.remove(at: index)
-                shared += 1
+    }
+
+    private struct PreparedLine {
+        let trimmed: String
+        let asciiBigrams: [(UInt16, Int)]?
+        let unicodeBigrams: [(CharacterBigram, Int)]?
+        let totalBigrams: Int
+
+        init(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            self.trimmed = trimmed
+            guard !trimmed.isEmpty else {
+                asciiBigrams = nil
+                unicodeBigrams = nil
+                totalBigrams = 0
+                return
+            }
+            if trimmed.utf8.allSatisfy({ $0 < 0x80 }) {
+                let (counted, total) = Self.countedASCIIBigrams(for: trimmed)
+                asciiBigrams = counted
+                unicodeBigrams = nil
+                totalBigrams = total
+            } else {
+                let (counted, total) = Self.countedUnicodeBigrams(for: trimmed)
+                asciiBigrams = nil
+                unicodeBigrams = counted
+                totalBigrams = total
             }
         }
-        return Double(2 * shared) / Double(leftBigrams.count + bigrams(right).count)
+
+        private static func countedASCIIBigrams(for text: String) -> ([(UInt16, Int)], Int) {
+            let bytes = Array(text.utf8)
+            if bytes.count < 2 {
+                let b = UInt16(bytes[0])
+                return ([((b << 8) | b, 1)], 1)
+            }
+            let total = bytes.count - 1
+            if bytes.count <= LocalHistoryDiffPairing.hashCountThreshold {
+                var raw: [UInt16] = []
+                raw.reserveCapacity(total)
+                for idx in 0..<total {
+                    raw.append((UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1]))
+                }
+                raw.sort()
+                return (compactSorted(raw), total)
+            }
+            var counts: [UInt16: Int] = [:]
+            for idx in 0..<total {
+                let bg = (UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1])
+                counts[bg, default: 0] += 1
+            }
+            var counted = Array(counts)
+            counted.sort { $0.0 < $1.0 }
+            return (counted, total)
+        }
+
+        private static func countedUnicodeBigrams(for text: String) -> ([(CharacterBigram, Int)], Int) {
+            let chars = Array(text)
+            guard chars.count >= 2 else {
+                return ([(CharacterBigram(first: chars[0], second: chars[0]), 1)], 1)
+            }
+            let total = chars.count - 1
+            if chars.count <= LocalHistoryDiffPairing.hashCountThreshold {
+                var raw: [CharacterBigram] = []
+                raw.reserveCapacity(total)
+                for idx in 0..<total {
+                    raw.append(CharacterBigram(first: chars[idx], second: chars[idx + 1]))
+                }
+                raw.sort()
+                return (compactSorted(raw), total)
+            }
+            var counts: [CharacterBigram: Int] = [:]
+            for idx in 0..<total {
+                let bg = CharacterBigram(first: chars[idx], second: chars[idx + 1])
+                counts[bg, default: 0] += 1
+            }
+            var counted = Array(counts)
+            counted.sort { $0.0 < $1.0 }
+            return (counted, total)
+        }
+
+        private static func compactSorted<T: Equatable>(_ sorted: [T]) -> [(T, Int)] {
+            var compacted: [(T, Int)] = []
+            compacted.reserveCapacity(sorted.count)
+            for item in sorted {
+                if !compacted.isEmpty && compacted[compacted.count - 1].0 == item {
+                    compacted[compacted.count - 1].1 += 1
+                } else {
+                    compacted.append((item, 1))
+                }
+            }
+            return compacted
+        }
+
+        func similarity(to other: PreparedLine) -> Double {
+            if trimmed == other.trimmed { return 1 }
+            if totalBigrams == 0 || other.totalBigrams == 0 { return 0 }
+            if let left = asciiBigrams, let right = other.asciiBigrams {
+                return Self.countedDice(left, totalBigrams, right, other.totalBigrams)
+            }
+            let left = unicodeBigrams ?? Self.asciiToUnicode(asciiBigrams ?? [])
+            let right = other.unicodeBigrams ?? Self.asciiToUnicode(other.asciiBigrams ?? [])
+            return Self.countedDice(left, totalBigrams, right, other.totalBigrams)
+        }
+
+        private static func asciiToUnicode(_ ascii: [(UInt16, Int)]) -> [(CharacterBigram, Int)] {
+            ascii.map { bg, count in
+                let first = Character(UnicodeScalar(UInt8(bg >> 8)))
+                let second = Character(UnicodeScalar(UInt8(bg & 0xff)))
+                return (CharacterBigram(first: first, second: second), count)
+            }
+        }
+
+        private static func countedDice<T: Comparable>(
+            _ left: [(T, Int)],
+            _ leftTotal: Int,
+            _ right: [(T, Int)],
+            _ rightTotal: Int
+        ) -> Double {
+            let total = leftTotal + rightTotal
+            guard total > 0 else { return 0 }
+            var shared = 0
+            var i = 0
+            var j = 0
+            while i < left.count && j < right.count {
+                if left[i].0 == right[j].0 {
+                    shared += min(left[i].1, right[j].1)
+                    i += 1
+                    j += 1
+                } else if left[i].0 < right[j].0 {
+                    i += 1
+                } else {
+                    j += 1
+                }
+            }
+            return Double(2 * shared) / Double(total)
+        }
+    }
+
+    static func similarity(_ left: String, _ right: String) -> Double {
+        PreparedLine(left).similarity(to: PreparedLine(right))
     }
 
     static func pairs(removed: [String], added: [String]) -> [(Int?, Int?)] {
@@ -59,17 +188,22 @@ enum LocalHistoryDiffPairing {
         if rows == 0 || columns == 0 || rows * columns > maximumAlignmentCells {
             return (0..<max(rows, columns)).map { ($0 < rows ? $0 : nil, $0 < columns ? $0 : nil) }
         }
+        let preparedRemoved = removed.map(PreparedLine.init)
+        let preparedAdded = added.map(PreparedLine.init)
+        var similarities = Array(repeating: 0.0, count: rows * columns)
         var score = Array(repeating: Array(repeating: 0.0, count: columns + 1), count: rows + 1)
         for i in stride(from: rows - 1, through: 0, by: -1) {
             for j in stride(from: columns - 1, through: 0, by: -1) {
-                let value = similarity(removed[i], added[j])
+                let value = preparedRemoved[i].similarity(to: preparedAdded[j])
+                similarities[i * columns + j] = value
                 let paired = value >= minimumPairSimilarity ? value + score[i + 1][j + 1] : -Double.infinity
                 score[i][j] = max(paired, score[i + 1][j], score[i][j + 1])
             }
         }
         var result: [(Int?, Int?)] = [], i = 0, j = 0
+        result.reserveCapacity(max(rows, columns))
         while i < rows, j < columns {
-            let value = similarity(removed[i], added[j])
+            let value = similarities[i * columns + j]
             let paired = value >= minimumPairSimilarity ? value + score[i + 1][j + 1] : -Double.infinity
             if paired >= score[i + 1][j], paired >= score[i][j + 1] { result.append((i, j)); i += 1; j += 1 }
             else if score[i + 1][j] >= score[i][j + 1] { result.append((i, nil)); i += 1 }

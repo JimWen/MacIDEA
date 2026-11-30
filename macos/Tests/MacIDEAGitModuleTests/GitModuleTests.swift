@@ -142,6 +142,172 @@ struct GitModuleTests {
         #expect(!feature.isLoadingGitHistory)
     }
 
+    @Test
+    func workingTreeOnlyRefreshDoesNotReloadGitLogHistory() async {
+        final class ChangesBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [GitChange] = []
+            func get() -> [GitChange] { lock.withLock { storage } }
+            func set(_ changes: [GitChange]) { lock.withLock { storage = changes } }
+        }
+        let root = URL(fileURLWithPath: "/workspace")
+        let probe = GitRepositoryHistoryProbe()
+        let changesBox = ChangesBox()
+        let feature = GitFeatureModel(
+            service: GitService(operations: TestGitOperations(repositoryHistoryProbe: probe)),
+            snapshotProvider: { _ in
+                GitSnapshot(repositoryRoot: root, branch: "main", changes: changesBox.get())
+            },
+            repositoryRootsProvider: { _ in [root] }
+        )
+        defer { feature.reset() }
+        feature.configure(
+            workspaceURLProvider: { root },
+            isGitLogVisibleProvider: { true },
+            notify: { _ in },
+            onStateRefreshed: {}
+        )
+
+        // Initial load populates Git Log because gitRepositoryRoot transitions nil -> root.
+        await feature.refreshGit()
+        let initialRequests = probe.requests.count
+        #expect(initialRequests > 0)
+
+        // Ordinary working-tree edit changes gitChanges only; Git Log must NOT reload.
+        changesBox.set([
+            GitChange(
+                repositoryRoot: root,
+                path: "Sources/App.swift",
+                originalPath: nil,
+                indexStatus: " ",
+                workTreeStatus: "M"
+            )
+        ])
+        await feature.refreshGit()
+        #expect(feature.gitChanges.count == 1)
+        #expect(probe.requests.count == initialRequests)
+
+        // Explicit commit/ref history refresh DOES reload Git Log.
+        await feature.refreshGit(includeHistory: true)
+        #expect(probe.requests.count > initialRequests)
+    }
+
+    @Test
+    func finishSetStagingBatchesSameRepositoryChangesIntoOneGitInvocation() async {
+        final class BatchRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var batchCalls: [[String]] = []
+            var singleCalls: [String] = []
+            func recordBatch(_ paths: [String]) { lock.withLock { batchCalls.append(paths) } }
+            func recordSingle(_ path: String) { lock.withLock { singleCalls.append(path) } }
+        }
+        struct BatchSpyGitOperations: GitOperations {
+            let base: TestGitOperations
+            let recorder: BatchRecorder
+            func run(arguments: [String], workingDirectory: String, input: String?) -> GitProcessResult { base.run(arguments: arguments, workingDirectory: workingDirectory, input: input) }
+            func snapshot(at rootURL: URL) -> GitSnapshot? { base.snapshot(at: rootURL) }
+            func repositories(in workspaceURL: URL) -> [URL] { base.repositories(in: workspaceURL) }
+            func watchContext(at rootURL: URL) -> GitWatchContext? { nil }
+            func worktrees(at rootURL: URL) -> [GitWorktree]? { nil }
+            func diffDocument(at rootURL: URL, pathspecs: [String], staged: Bool, untracked: Bool, whitespace: GitDiffWhitespaceMode) -> DiffDocument? { nil }
+            func diffPatch(at rootURL: URL, pathspecs: [String], staged: Bool, untracked: Bool, whitespace: GitDiffWhitespaceMode) -> String? { nil }
+            func commitDiffDocument(at rootURL: URL, commit: String, pathspecs: [String], whitespace: GitDiffWhitespaceMode) -> DiffDocument? { nil }
+            func comparisonDiffDocument(at rootURL: URL, reference: String, pathspecs: [String], whitespace: GitDiffWhitespaceMode) -> DiffDocument? { nil }
+            func comparisonDiffDocument(at rootURL: URL, reference: GitReference, targetReference: GitReference?, pathspecs: [String], whitespace: GitDiffWhitespaceMode) -> DiffDocument? { nil }
+            func applyPatch(_ patch: String, at rootURL: URL, mode: String) -> GitProcessResult? { nil }
+            func history(at rootURL: URL, reference: GitReference?, limit: Int) -> GitHistorySnapshot? { nil }
+            func references(at rootURL: URL, operationID: String) -> GitReferenceSnapshot? { nil }
+            func historyPage(at rootURL: URL, reference: GitReference?, cursor: String?, limit: Int, operationID: String) -> GitHistoryPage? { nil }
+            func closeHistoryCursor(at rootURL: URL, cursor: String) -> Bool { false }
+            func cancel(operationID: String) -> Bool { false }
+            func files(in commit: GitCommit, at rootURL: URL) -> [GitCommitFile]? { nil }
+            func commit(at rootURL: URL, hash: String) -> GitCommit? { nil }
+            func comparison(for reference: GitReference, at rootURL: URL) -> GitBranchComparison? { nil }
+            func comparison(from reference: GitReference, to target: GitReference, at rootURL: URL) -> GitBranchComparison? { nil }
+            func stashes(at rootURL: URL) -> [GitStash]? { nil }
+            func blame(at rootURL: URL, relativePath: String) -> [GitBlameLine]? { nil }
+            func stage(_ change: GitChange) -> GitProcessResult? {
+                recorder.recordSingle(change.path)
+                return GitProcessResult(output: "", exitCode: 0)
+            }
+            func unstage(_ change: GitChange) -> GitProcessResult? {
+                recorder.recordSingle(change.path)
+                return GitProcessResult(output: "", exitCode: 0)
+            }
+            func stage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult? {
+                recorder.recordBatch(changes.map(\.path))
+                return GitProcessResult(output: "", exitCode: 0)
+            }
+            func unstage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult? {
+                recorder.recordBatch(changes.map(\.path))
+                return GitProcessResult(output: "", exitCode: 0)
+            }
+            func discard(_ change: GitChange) -> GitProcessResult? { nil }
+            func discardAll(_ change: GitChange) -> GitProcessResult? { nil }
+            func commit(at rootURL: URL, message: String, amend: Bool) -> GitProcessResult? { nil }
+            func cherryPick(_ hash: String, at rootURL: URL) -> GitProcessResult? { nil }
+            func revert(_ hash: String, at rootURL: URL) -> GitProcessResult? { nil }
+            func resetCurrentBranch(to hash: String, mode: String, at rootURL: URL) -> GitProcessResult? { nil }
+            func createBranch(named name: String, from reference: GitReference, checkout: Bool, at rootURL: URL) -> GitProcessResult? { nil }
+            func createWorktree(named name: String, from reference: GitReference, revision: String?, at destination: URL, repositoryRoot: URL) -> GitProcessResult? { nil }
+            func removeWorktree(_ worktree: GitWorktree, force: Bool, at rootURL: URL) -> GitProcessResult? { nil }
+            func lockWorktree(_ worktree: GitWorktree, at rootURL: URL) -> GitProcessResult? { nil }
+            func unlockWorktree(_ worktree: GitWorktree, at rootURL: URL) -> GitProcessResult? { nil }
+            func repairWorktrees(at rootURL: URL) -> GitProcessResult? { nil }
+            func pruneWorktrees(at rootURL: URL) -> GitProcessResult? { nil }
+            func renameBranch(_ reference: GitReference, to name: String, at rootURL: URL) -> GitProcessResult? { nil }
+            func deleteBranch(_ reference: GitReference, at rootURL: URL) -> GitProcessResult? { nil }
+            func mergeBranch(_ reference: GitReference, at rootURL: URL) -> GitProcessResult? { nil }
+            func rebaseCurrentBranch(onto reference: GitReference, at rootURL: URL) -> GitProcessResult? { nil }
+            func checkoutAndRebase(_ reference: GitReference, at rootURL: URL) -> GitProcessResult? { nil }
+            func updateCurrentBranch(at rootURL: URL, strategy: GitPullStrategy) -> GitProcessResult? { nil }
+            func pullRemoteReference(_ reference: GitReference, strategy: GitPullStrategy, at rootURL: URL) -> GitProcessResult? { nil }
+            func pullPreflight(at rootURL: URL) -> GitPullPreflightState? { nil }
+            func conflictMarkerPaths(at rootURL: URL) -> [String] { [] }
+            func integrationPreflight(for target: GitIntegrationTarget, operation: GitIntegrationOperation, at rootURL: URL) -> GitIntegrationPreflightState? { nil }
+            func fetch(at rootURL: URL) -> GitProcessResult? { nil }
+            func executionSettings(_ request: GitConfigurationEdit, save: Bool) -> Result<GitExecutionSettingsSnapshot, GitFetchFailure> { .failure(GitFetchFailure("unused")) }
+            func fetchPlan(options: GitFetchOptions) -> Result<GitFetchPlan, GitFetchFailure> { .failure(GitFetchFailure("unused")) }
+            func fetch(at rootURL: URL, options: GitFetchOptions, operationID: String) -> GitProcessResult? { nil }
+            func checkout(_ reference: GitReference, at rootURL: URL, force: Bool, autoStash: Bool) -> GitProcessResult? { nil }
+            func checkoutBlockingPaths(for reference: GitReference, at rootURL: URL) -> [String] { [] }
+            func operationState(at rootURL: URL) -> GitOperationState? { nil }
+            func continueOperation(at rootURL: URL) -> GitProcessResult? { nil }
+            func abortOperation(at rootURL: URL) -> GitProcessResult? { nil }
+            func skipOperationStep(at rootURL: URL) -> GitProcessResult? { nil }
+            func checkoutRevision(_ revision: String, at rootURL: URL) -> GitProcessResult? { nil }
+            func push(_ reference: GitReference, at rootURL: URL) -> GitProcessResult? { nil }
+            func cloneRepository(from remote: String, to destination: URL) -> GitProcessResult? { nil }
+            func stash(message: String, includeUntracked: Bool, at rootURL: URL) -> GitProcessResult? { nil }
+            func applyStash(_ stash: GitStash, at rootURL: URL) -> GitProcessResult? { nil }
+            func popStash(_ stash: GitStash, at rootURL: URL) -> GitProcessResult? { nil }
+            func dropStash(_ stash: GitStash, at rootURL: URL) -> GitProcessResult? { nil }
+            func stageAll(at rootURL: URL) -> GitProcessResult? { nil }
+            func createTag(named name: String, at revision: String, message: String?, rootURL: URL) -> GitProcessResult? { nil }
+            func deleteTag(named name: String, rootURL: URL) -> GitProcessResult? { nil }
+            func exportPatch(at rootURL: URL, source: GitPatchSource, paths: [String], base: String?, target: String?, metadataOnly: Bool) -> Result<GitPatchExport, GitPatchFailure> { .failure(GitPatchFailure("unused")) }
+        }
+
+        let root = URL(fileURLWithPath: "/workspace")
+        let recorder = BatchRecorder()
+        let changes = ["a.swift", "b.swift", "c.swift", "d.swift"].map { path in
+            GitChange(repositoryRoot: root, path: path, originalPath: nil, indexStatus: " ", workTreeStatus: "M")
+        }
+        let ops = BatchSpyGitOperations(
+            base: TestGitOperations(snapshotValue: GitSnapshot(repositoryRoot: root, branch: "main", changes: changes)),
+            recorder: recorder
+        )
+        let feature = GitFeatureModel(service: GitService(operations: ops))
+        defer { feature.reset() }
+        feature.configure(workspaceURLProvider: { root }, isGitLogVisibleProvider: { false }, notify: { _ in }, onStateRefreshed: {})
+
+        let pending = feature.beginSetStaging(changes, staged: true)
+        await feature.finishSetStaging(pending, staged: true)
+
+        #expect(recorder.singleCalls.isEmpty)
+        #expect(recorder.batchCalls == [["a.swift", "b.swift", "c.swift", "d.swift"]])
+    }
+
     @Test(arguments: [false, true])
     func gitRefreshPreservesStagedDeletionAndUntrackedReplacement(reverseRecords: Bool) async {
         let root = URL(fileURLWithPath: "/workspace")

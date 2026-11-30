@@ -207,4 +207,62 @@ struct OutputTextUpdateTests {
     func replacesWhenANSIStateCouldCrossTheBoundary() {
         #expect(OutputTextUpdate.plan(previous: "\u{1B}[31mred\n", next: "\u{1B}[31mred\nmore\n", previousHadANSI: true) == .replace)
     }
+
+    @Test
+    func appendsIncrementallyWhenPreviousANSIReturnsToDefaultStyle() {
+        let resetChunk = "\u{1B}[32mPASS\u{1B}[0m test_alpha\n"
+        #expect(ANSIOutputRenderer.endsWithDefaultStyle(resetChunk))
+        #expect(!ANSIOutputRenderer.endsWithDefaultStyle("\u{1B}[31munclosed\n"))
+        #expect(!ANSIOutputRenderer.endsWithDefaultStyle("trailing\u{1B}[3"))
+        #expect(
+            OutputTextUpdate.plan(
+                previous: resetChunk,
+                next: resetChunk + "\u{1B}[32mPASS\u{1B}[0m test_beta\n",
+                previousHadANSI: true,
+                previousEndsWithDefaultANSIStyle: true
+            ) == .append("\u{1B}[32mPASS\u{1B}[0m test_beta\n")
+        )
+    }
+
+    @Test
+    func replacesWhenTailInheritsANSIStyleFromEarlierLine() {
+        let inheritedTail = "\u{1B}[31mred\nold\u{1B}[0m"
+        #expect(
+            OutputTextUpdate.plan(
+                previous: inheritedTail,
+                next: inheritedTail + " more",
+                previousHadANSI: true,
+                previousEndsWithDefaultANSIStyle: true
+            ) == .replace
+        )
+
+        let resetBeforeTail = "\u{1B}[31mred\u{1B}[0m\nold"
+        #expect(
+            OutputTextUpdate.plan(
+                previous: resetBeforeTail,
+                next: resetBeforeTail + " more",
+                previousHadANSI: true,
+                previousEndsWithDefaultANSIStyle: true
+            ) == .replaceTail(length: 3, with: "old more")
+        )
+    }
+
+    @Test
+    @MainActor
+    func renderOutputMemoizesRepeatedFileExistsProbes() {
+        let root = URL(fileURLWithPath: "/tmp/workspace")
+        var probeCount = 0
+        let output = (0..<20).map { "main.go:\($0 + 1):3: unused variable" }.joined(separator: "\n") + "\n"
+        _ = OutputTextView.renderOutput(
+            output,
+            searchRoots: [root],
+            fileExists: { _ in
+                probeCount += 1
+                return true
+            },
+            isDark: true,
+            theme: .macidea
+        )
+        #expect(probeCount == 1)
+    }
 }

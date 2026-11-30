@@ -2287,6 +2287,44 @@ struct MacIDEACoreLogicTests {
     }
 
     @Test
+    func diffPairingPreservesFullLineContentBeyond512Characters() {
+        let prefix = String(repeating: "p", count: 600)
+        let removedLong = prefix + String(repeating: "ab", count: 500)
+        let addedLong = prefix + String(repeating: "xy", count: 500)
+
+        #expect(DiffPairing.similarity(removedLong, addedLong) < DiffPairing.minimumPairSimilarity)
+        let pairs = DiffPairing.pairs(
+            removed: [removedLong, "let shared = 1"],
+            added: [addedLong, "let shared = 2"]
+        )
+        #expect(!pairs.contains { $0.0 == 0 && $0.1 == 0 })
+        #expect(pairs.contains { $0.0 == 1 && $0.1 == 1 })
+
+        let historyRows = LocalHistoryDiffBuilder.rows(
+            old: "\(removedLong)\nlet shared = 1\n",
+            current: "\(addedLong)\nlet shared = 2\n"
+        )
+        let pairedLongRow = historyRows.first {
+            $0.kind == .changed && $0.left == removedLong && $0.rightText == addedLong
+        }
+        #expect(pairedLongRow == nil)
+    }
+
+    @Test
+    @MainActor
+    func workbenchBackgroundImageCacheKeysDistinguishEqualLengthBuffers() {
+        var first = Data(repeating: 0x2a, count: 65_536)
+        var second = first
+        // Mutate a single interior byte that a coarse stride sampler could skip.
+        second[12_345] = 0x99
+
+        let firstKey = WorkbenchBackgroundImageCache.cacheKey(for: first)
+        let secondKey = WorkbenchBackgroundImageCache.cacheKey(for: second)
+        #expect(firstKey != secondKey)
+        #expect(WorkbenchBackgroundImageCache.cacheKey(for: first) == firstKey)
+    }
+
+    @Test
     @MainActor
     func diffMapGroupsAdjacentChangesAndKeepsSingleLinesVisible() {
         var rows: [DiffRow] = []

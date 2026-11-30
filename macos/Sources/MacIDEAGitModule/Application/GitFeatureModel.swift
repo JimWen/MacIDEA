@@ -307,6 +307,7 @@ package final class GitFeatureModel: ObservableObject {
     private var deferredSavedChanges: GitDeferredSavedChanges?
     private var nextRefreshRequestID: UInt64 = 0
     private var activeRefreshRequestIDs: Set<UInt64> = []
+    private var pendingHistoryRefresh = false
     private var completedRefreshRequestID: UInt64 = 0
     private var refreshCompletionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var isLoadingInitialGitConsoleEntry = false
@@ -506,11 +507,15 @@ package final class GitFeatureModel: ObservableObject {
         isPerformingBranchOperation = false
         isCloningRepository = false
         isResolvingGitOperation = false
+        pendingHistoryRefresh = false
     }
 
-    package func refreshGit() async {
+    package func refreshGit(includeHistory: Bool = false) async {
         guard let workspaceURLProvider else { return }
         guard !Task.isCancelled else { return }
+        if includeHistory {
+            pendingHistoryRefresh = true
+        }
         nextRefreshRequestID &+= 1
         let requestID = nextRefreshRequestID
         activeRefreshRequestIDs.insert(requestID)
@@ -541,7 +546,9 @@ package final class GitFeatureModel: ObservableObject {
         repeat {
             guard !Task.isCancelled else { return }
             let processingRequestID = activeRefreshRequestIDs.max() ?? requestID
-            await refreshGitState(at: workspaceURL)
+            let forceHistoryRefresh = pendingHistoryRefresh
+            pendingHistoryRefresh = false
+            await refreshGitState(at: workspaceURL, forceHistoryRefresh: forceHistoryRefresh)
             guard !Task.isCancelled else { return }
             completedRefreshRequestID = max(completedRefreshRequestID, processingRequestID)
         } while activeRefreshRequestIDs.contains(where: { $0 > completedRefreshRequestID })
@@ -578,14 +585,19 @@ package final class GitFeatureModel: ObservableObject {
         refreshCompletionWaiters.removeValue(forKey: waiterID)?.resume()
     }
 
-    private func refreshGitState(at workspaceURL: URL) async {
+    private func refreshGitState(
+        at workspaceURL: URL,
+        forceHistoryRefresh: Bool = false
+    ) async {
         guard !Task.isCancelled else { return }
         var didChange = false
+        var historyMetadataChanged = forceHistoryRefresh
         let repositoryRoots = await repositoryRootsProvider(workspaceURL)
         guard !Task.isCancelled else { return }
         if availableRepositoryRoots != repositoryRoots {
             availableRepositoryRoots = repositoryRoots
             didChange = true
+            historyMetadataChanged = true
         }
         if let requestedRepositoryRoot, !repositoryRoots.contains(requestedRepositoryRoot) {
             self.requestedRepositoryRoot = nil
@@ -612,6 +624,7 @@ package final class GitFeatureModel: ObservableObject {
                 isLoadingInitialGitConsoleEntry = false
                 hasLoadedInitialGitConsoleEntry = false
                 didChange = true
+                historyMetadataChanged = true
             }
             if requestedRepositoryRoot == snapshot.repositoryRoot,
                let requestedRepositoryReference {
@@ -619,10 +632,12 @@ package final class GitFeatureModel: ObservableObject {
                 isShowingAllGitReferences = false
                 self.requestedRepositoryReference = nil
                 didChange = true
+                historyMetadataChanged = true
             }
             if currentBranch != snapshot.branch {
                 currentBranch = snapshot.branch
                 didChange = true
+                historyMetadataChanged = true
             }
             if changesChanged {
                 gitChanges = snapshot.changes
@@ -640,6 +655,7 @@ package final class GitFeatureModel: ObservableObject {
             if gitStashes != stashes {
                 gitStashes = stashes
                 didChange = true
+                historyMetadataChanged = true
             }
             let shelves = await shelveService?.entries(for: snapshot.repositoryRoot) ?? []
             guard !Task.isCancelled else { return }
@@ -652,6 +668,7 @@ package final class GitFeatureModel: ObservableObject {
             if gitOperationState != operationState {
                 gitOperationState = operationState
                 didChange = true
+                historyMetadataChanged = true
             }
             await interactiveRebase.refreshSession(at: snapshot.repositoryRoot)
             guard !Task.isCancelled else { return }
@@ -693,6 +710,7 @@ package final class GitFeatureModel: ObservableObject {
                 resetHistoryForRepositoryChange()
                 gitRepositoryRoot = nil
                 didChange = true
+                historyMetadataChanged = true
             }
             if currentBranch != "No Git" { currentBranch = "No Git"; didChange = true }
             if !gitChanges.isEmpty { gitChanges = []; didChange = true }
@@ -706,7 +724,9 @@ package final class GitFeatureModel: ObservableObject {
             if isLoadingDiff { isLoadingDiff = false; didChange = true }
         }
 
-        if didChange && isGitLogVisibleProvider?() == true {
+        // Only reload the full commit log and branch graph when repository/ref/
+        // history metadata actually changed (not on ordinary working-tree saves).
+        if historyMetadataChanged && isGitLogVisibleProvider?() == true {
             guard !Task.isCancelled else { return }
             await refreshGitHistory()
         }
@@ -1393,7 +1413,7 @@ package final class GitFeatureModel: ObservableObject {
         } else {
             notify?(trimmedMessage(result))
         }
-        await refreshGit()
+        await refreshGit(includeHistory: result.succeeded)
         return result.succeeded
     }
 
@@ -1431,7 +1451,7 @@ package final class GitFeatureModel: ObservableObject {
         guard let currentReference = currentGitReference else {
             isCommitting = false
             notify?("Committed changes, but detached HEAD cannot be pushed")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
             return true
         }
 
@@ -1444,7 +1464,7 @@ package final class GitFeatureModel: ObservableObject {
         } else {
             notify?("Committed changes, but push failed: \(trimmedMessage(pushResult))")
         }
-        await refreshGit()
+        await refreshGit(includeHistory: true)
         return true
     }
 
@@ -1500,22 +1520,43 @@ package final class GitFeatureModel: ObservableObject {
     package func finishSetStaging(_ pendingChanges: [GitChange], staged: Bool) async {
         guard !pendingChanges.isEmpty else { return }
 
+        // Group changes by repository root preserving encounter order so each
+        // repository runs ONE `--pathspec-from-file=-` git invocation instead of N.
+        var groupedOrder: [URL] = []
+        var groupedChanges: [URL: [GitChange]] = [:]
+        for change in pendingChanges {
+            let root = change.repositoryRoot.standardizedFileURL
+            if groupedChanges[root] == nil {
+                groupedOrder.append(root)
+                groupedChanges[root] = []
+            }
+            groupedChanges[root]?.append(change)
+        }
+
         var completedChangeIDs = Set<GitChange.ID>()
         var failedChange: GitChange?
         var failedResult: GitService.CommandResult?
         await withGitOperation {
-            for change in pendingChanges {
+            for root in groupedOrder {
+                guard let repoChanges = groupedChanges[root], !repoChanges.isEmpty else { continue }
                 let result = await recordingGitCommand {
-                    staged
-                        ? await service.stage(change)
-                        : await service.unstage(change)
+                    if repoChanges.count == 1, let single = repoChanges.first {
+                        return staged
+                            ? await service.stage(single)
+                            : await service.unstage(single)
+                    }
+                    return staged
+                        ? await service.stage(repoChanges, at: root)
+                        : await service.unstage(repoChanges, at: root)
                 }
                 guard result.succeeded else {
-                    failedChange = change
+                    failedChange = repoChanges.first
                     failedResult = result
                     break
                 }
-                completedChangeIDs.insert(change.id)
+                for change in repoChanges {
+                    completedChangeIDs.insert(change.id)
+                }
             }
         }
 
@@ -2813,7 +2854,7 @@ package final class GitFeatureModel: ObservableObject {
             selectedGitReference = nil
             isShowingAllGitReferences = false
             notify?(checkout ? "Created and checked out \(name)" : "Created branch \(name)")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
         } else {
             notify?(trimmedMessage(result))
         }
@@ -2836,7 +2877,7 @@ package final class GitFeatureModel: ObservableObject {
             isShowingAllGitReferences = false
             closeBranchComparison()
             notify?("Renamed branch to \(name)")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
         } else {
             notify?(trimmedMessage(result))
         }
@@ -2853,7 +2894,7 @@ package final class GitFeatureModel: ObservableObject {
         } else {
             notify?(result.succeeded ? "Deleted \(reference.shortName)" : trimmedMessage(result))
         }
-        await refreshGit()
+        await refreshGit(includeHistory: result.succeeded)
     }
 
     /// Rebuilds the deleted branch at its recorded commit. A failure (for
@@ -2880,7 +2921,7 @@ package final class GitFeatureModel: ObservableObject {
         if result.succeeded {
             recentlyDeletedBranch = nil
             notify?("Restored branch \(deletion.name)")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
         } else {
             notify?(trimmedMessage(result))
         }
@@ -2915,7 +2956,7 @@ package final class GitFeatureModel: ObservableObject {
         isPerformingBranchOperation = false
         if result.succeeded {
             notify?("Created tag \(name)")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
             return nil
         }
         return trimmedMessage(result)
@@ -2934,7 +2975,7 @@ package final class GitFeatureModel: ObservableObject {
         } else {
             notify?(trimmedMessage(result))
         }
-        await refreshGit()
+        await refreshGit(includeHistory: result.succeeded)
     }
 
     /// Rebuilds the deleted tag at its recorded commit. A failure (for example
@@ -2960,7 +3001,7 @@ package final class GitFeatureModel: ObservableObject {
         if result.succeeded {
             recentlyDeletedTag = nil
             notify?("Restored tag \(deletion.name)")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
         } else {
             notify?(trimmedMessage(result))
         }
@@ -2997,7 +3038,7 @@ package final class GitFeatureModel: ObservableObject {
             isResolvingGitOperation = false
             // Refresh either way: a rejected continue leaves the operation in place,
             // but a partial resolution may still have changed the conflict list.
-            await refreshGit()
+            await refreshGit(includeHistory: result.succeeded)
             await restoreDeferredIntegrationStashIfFinished()
             return result
         }
@@ -3102,7 +3143,7 @@ package final class GitFeatureModel: ObservableObject {
                     await service.pullRemoteReference(reference, strategy: strategy, at: gitRepositoryRoot)
                 }
                 isPerformingBranchOperation = false
-                await refreshGit()
+                await refreshGit(includeHistory: true)
                 if gitOperationState?.hasConflicts == true {
                     if let stash = gitStashes.first(where: { $0.message.contains(message) }) {
                         deferredSavedChanges = GitDeferredSavedChanges(stashReference: stash.reference, operationTitle: "pull")
@@ -3134,7 +3175,7 @@ package final class GitFeatureModel: ObservableObject {
                     await service.pullRemoteReference(reference, strategy: strategy, at: gitRepositoryRoot)
                 }
                 isPerformingBranchOperation = false
-                await refreshGit()
+                await refreshGit(includeHistory: true)
                 if gitOperationState?.hasConflicts == true {
                     deferredSavedChanges = GitDeferredSavedChanges(shelfID: shelf.id, operationTitle: "pull")
                     notify?("拉取产生冲突，改动已保留在搁置中")
@@ -3406,13 +3447,13 @@ package final class GitFeatureModel: ObservableObject {
         if let preflight, preflight.upstream == nil {
             isPerformingBranchOperation = false
             notify?("\(reference.shortName) tracks no remote branch")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
             return
         }
         if let preflight, preflight.isUpToDate {
             isPerformingBranchOperation = false
             notify?("\(reference.shortName) is already up to date")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
             return
         }
         // Only a divergent history needs a decision. Git would refuse it with a
@@ -3503,7 +3544,8 @@ package final class GitFeatureModel: ObservableObject {
         }
         guard generation == gitConsoleRepositoryGeneration, gitRepositoryRoot == root else { return }
         notify?(result.succeeded ? "Fetched Git remotes" : trimmedMessage(result))
-        await refreshGit()
+        // A fetch can update some remote-tracking refs even when another ref is rejected.
+        await refreshGit(includeHistory: true)
     }
 
     package func checkoutReference(_ reference: GitReference) async {
@@ -3573,7 +3615,7 @@ package final class GitFeatureModel: ObservableObject {
             } else {
                 notify?("Checked out \(reference.shortName)")
             }
-            await refreshGit()
+            await refreshGit(includeHistory: true)
         } else {
             if let conflict = result.stashRestoreConflict {
                 presentStashRestoreConflict(conflict, operationTitle: "checkout")
@@ -3586,7 +3628,7 @@ package final class GitFeatureModel: ObservableObject {
                 selectedGitReference = nil
                 isShowingAllGitReferences = false
                 closeBranchComparison()
-                await refreshGit()
+                await refreshGit(includeHistory: true)
             }
         }
     }
@@ -3627,7 +3669,7 @@ package final class GitFeatureModel: ObservableObject {
         selectedGitReference = nil
         isShowingAllGitReferences = false
         closeBranchComparison()
-        await refreshGit()
+        await refreshGit(includeHistory: true)
         isPerformingShelfOperation = true
         let restored = await withGitOperation { await restoreShelf(shelf, at: repositoryRoot) }
         isPerformingShelfOperation = false
@@ -3649,7 +3691,7 @@ package final class GitFeatureModel: ObservableObject {
             isShowingAllGitReferences = false
             closeBranchComparison()
             notify?("Checked out \(rawRevision) in detached HEAD")
-            await refreshGit()
+            await refreshGit(includeHistory: true)
         } else {
             notify?(trimmedMessage(result))
         }
@@ -3675,7 +3717,7 @@ package final class GitFeatureModel: ObservableObject {
         }
         isPerformingBranchOperation = false
         notify?(result.succeeded ? "Reset current branch to \(commit.shortHash)" : trimmedMessage(result))
-        await refreshGit()
+        await refreshGit(includeHistory: result.succeeded)
     }
 
     package func createHistoryRecoveryBranch(named rawName: String, from rewrite: GitHistoryRewriteResult) async -> String? {
@@ -3722,7 +3764,7 @@ package final class GitFeatureModel: ObservableObject {
                 ? successfulMessage(result, fallback: "Pushed \(reference.shortName)")
                 : trimmedMessage(result)
         )
-        await refreshGit()
+        await refreshGit(includeHistory: true)
     }
 
     @discardableResult

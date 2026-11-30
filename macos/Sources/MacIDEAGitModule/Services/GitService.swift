@@ -111,6 +111,8 @@ package protocol GitOperations: Sendable {
 
     func stage(_ change: GitChange) -> GitProcessResult?
     func unstage(_ change: GitChange) -> GitProcessResult?
+    func stage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult?
+    func unstage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult?
     func discard(_ change: GitChange) -> GitProcessResult?
     func discardAll(_ change: GitChange) -> GitProcessResult?
     func commit(at rootURL: URL, message: String, amend: Bool) -> GitProcessResult?
@@ -329,6 +331,30 @@ private actor GitHistoryCache {
 
 /// UI-facing Git service. Git command construction, validation, parsing, and
 /// process execution live behind the shared Rust operations port.
+extension GitOperations {
+    package func stage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult? {
+        guard !changes.isEmpty else { return GitProcessResult(output: "", exitCode: 0) }
+        var lastResult = GitProcessResult(output: "", exitCode: 0)
+        for change in changes {
+            guard let result = stage(change) else { return nil }
+            lastResult = result
+            if result.exitCode != 0 { return result }
+        }
+        return lastResult
+    }
+
+    package func unstage(_ changes: [GitChange], at rootURL: URL) -> GitProcessResult? {
+        guard !changes.isEmpty else { return GitProcessResult(output: "", exitCode: 0) }
+        var lastResult = GitProcessResult(output: "", exitCode: 0)
+        for change in changes {
+            guard let result = unstage(change) else { return nil }
+            lastResult = result
+            if result.exitCode != 0 { return result }
+        }
+        return lastResult
+    }
+}
+
 package struct GitService: Sendable {
     private let operations: any GitOperations
     private let historyCache = GitHistoryCache()
@@ -546,6 +572,14 @@ package struct GitService: Sendable {
 
     func unstage(_ change: GitChange) async -> CommandResult {
         await command(at: change.repositoryRoot) { $0.unstage(change) }
+    }
+
+    func stage(_ changes: [GitChange], at repositoryRoot: URL) async -> CommandResult {
+        await command(at: repositoryRoot) { $0.stage(changes, at: repositoryRoot) }
+    }
+
+    func unstage(_ changes: [GitChange], at repositoryRoot: URL) async -> CommandResult {
+        await command(at: repositoryRoot) { $0.unstage(changes, at: repositoryRoot) }
     }
 
     func discard(_ change: GitChange) async -> CommandResult {
