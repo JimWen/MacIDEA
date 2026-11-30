@@ -1,0 +1,7 @@
+{
+  "sidecars": [
+    {
+      "executable": "macidea-http-sidecar"
+    }
+  ]
+}

@@ -271,6 +271,10 @@ public extension ModuleID {
     static let aiAgent = ModuleID("dev.macidea.ai-agent")
     static let aiAssistance = ModuleID("dev.macidea.ai-assistance")
 
+    static func toolExtension(_ toolID: String) -> ModuleID {
+        ModuleID("dev.macidea.tool.\(toolID)")
+    }
+
     static func languageServerExtension(_ languageID: String) -> ModuleID {
         ModuleID("dev.macidea.language.\(languageID).language-server")
     }
@@ -293,6 +297,10 @@ public extension ModuleCapabilityID {
     static let aiAgentWorkspace = ModuleCapabilityID("dev.macidea.capability.ai-agent-workspace")
     static let aiCommitMessage = ModuleCapabilityID("dev.macidea.capability.ai-commit-message")
     static let aiPullRequestDescription = ModuleCapabilityID("dev.macidea.capability.ai-pull-request-description")
+
+    static func toolExtension(_ toolID: String) -> ModuleCapabilityID {
+        ModuleCapabilityID("dev.macidea.capability.\(toolID)")
+    }
 
     static func languageServerExtension(_ languageID: String) -> ModuleCapabilityID {
         ModuleCapabilityID("dev.macidea.capability.language.\(languageID).language-server")

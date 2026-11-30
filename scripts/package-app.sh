@@ -99,6 +99,9 @@ for bundle_name in MacIDEA_MacIDEA.bundle SwiftTerm_SwiftTerm.bundle; do
 done
 OFFICIAL_PLUGIN_DESTINATION="$APP_DIR/Contents/Resources/OfficialPlugins"
 mkdir -p "$OFFICIAL_PLUGIN_DESTINATION"
+if [[ "${MACIDEA_SKIP_HTTP_SIDECAR:-0}" != "1" ]]; then
+    MACIDEA_ARCH="$ARCH" MACIDEA_RUST_CONFIGURATION=release "$ROOT_DIR/scripts/build-http-sidecar.sh" >/dev/null
+fi
 if [[ "$ARCH" == "universal" ]]; then
     arm64_plugin_root=$(MACIDEA_CODESIGN_IDENTITY="$SIGNING_IDENTITY" scripts/build-official-plugins.sh \
         --configuration release \
@@ -111,6 +114,10 @@ if [[ "$ARCH" == "universal" ]]; then
         x86_64_plugin="$x86_64_plugin_root/$plugin_id"
         [[ -d "$x86_64_plugin" ]] || { print -u2 -- "Missing x86_64 plugin package: $plugin_id"; exit 1; }
         cp -R "$arm64_plugin" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id"
+        entrypoint_kind=$(/usr/bin/plutil -extract entrypoint.kind raw "$arm64_plugin/plugin.json")
+        if [[ "$entrypoint_kind" == "declarative" ]]; then
+            continue
+        fi
         bundle_path=$(/usr/bin/plutil -extract entrypoint.bundlePath raw "$arm64_plugin/plugin.json")
         executable_name=$(/usr/bin/plutil -extract CFBundleExecutable raw "$arm64_plugin/$bundle_path/Contents/Info.plist")
         plugin_executable="$bundle_path/Contents/MacOS/$executable_name"
@@ -120,6 +127,19 @@ if [[ "$ARCH" == "universal" ]]; then
             "$x86_64_plugin/$plugin_executable" \
             -output "$universal_plugin"
         mv "$universal_plugin" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/$plugin_executable"
+        if [[ -d "$arm64_plugin/bin" ]]; then
+            for arm64_sidecar in "$arm64_plugin/bin"/*(.N); do
+                sidecar_name="${arm64_sidecar:t}"
+                x86_64_sidecar="$x86_64_plugin/bin/$sidecar_name"
+                if [[ -x "$x86_64_sidecar" ]]; then
+                    universal_sidecar=$(mktemp "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/.sidecar.XXXXXX")
+                    lipo -create "$arm64_sidecar" "$x86_64_sidecar" -output "$universal_sidecar"
+                    mv "$universal_sidecar" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
+                    chmod +x "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
+                    codesign --force --sign "$SIGNING_IDENTITY" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
+                fi
+            done
+        fi
         codesign --force --sign "$SIGNING_IDENTITY" \
             "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/$bundle_path"
     done

@@ -27,6 +27,7 @@ let package = Package(
         .library(name: "MacIDEAGoSupportModule", targets: ["MacIDEAGoSupportModule"]),
         .library(name: "MacIDEARustSupportModule", targets: ["MacIDEARustSupportModule"]),
         .library(name: "MacIDEAPythonSupportModule", targets: ["MacIDEAPythonSupportModule"]),
+        .library(name: "MacIDEAHTTPSupportModule", targets: ["MacIDEAHTTPSupportModule"]),
         .executable(name: "MacIDEACoreVerifier", targets: ["MacIDEACoreVerifier"]),
         .executable(name: "MacIDEAGitGraphVerifier", targets: ["MacIDEAGitGraphVerifier"]),
         .executable(name: "MacIDEAGitPerformanceVerifier", targets: ["MacIDEAGitPerformanceVerifier"]),
@@ -98,6 +99,7 @@ let package = Package(
         .target(name: "MacIDEAGoSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"], path: "Plugins/mac/Official/GoSupport/Sources/MacIDEAGoSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "MacIDEARustSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"], path: "Plugins/mac/Official/RustSupport/Sources/MacIDEARustSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "MacIDEAPythonSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"], path: "Plugins/mac/Official/PythonSupport/Sources/MacIDEAPythonSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "MacIDEAHTTPSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts"], path: "Plugins/mac/Official/HTTPSupport/Sources/MacIDEAHTTPSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(
             name: "MacIDEARustCore",
             path: "macos/Sources/MacIDEARustCore",
@@ -144,7 +146,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MacIDEATests",
-            dependencies: ["MacIDEA", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", "MacIDEAGitModule", "MacIDEADatabaseModule", "MacIDEAAIAgentModule", "MacIDEAAIAssistanceModule", "MacIDEALanguageIntelligenceModule", "MacIDEAGoSupportModule", "MacIDEARustSupportModule", "MacIDEAPythonSupportModule", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEA", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", "MacIDEAGitModule", "MacIDEADatabaseModule", "MacIDEAAIAgentModule", "MacIDEAAIAssistanceModule", "MacIDEALanguageIntelligenceModule", "MacIDEAGoSupportModule", "MacIDEARustSupportModule", "MacIDEAPythonSupportModule", "MacIDEAHTTPSupportModule", .product(name: "Testing", package: "swift-testing")],
             path: "macos/Tests/MacIDEATests",
             resources: [
                 .copy("Fixtures")

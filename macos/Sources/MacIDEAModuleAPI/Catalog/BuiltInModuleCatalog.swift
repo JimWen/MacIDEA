@@ -343,7 +343,61 @@ public enum OfficialPluginCatalog {
         providedCapabilities: [.languageServerExtension(pythonLanguageID)]
     )
 
+    public static let httpClientPluginID = PluginID("dev.macidea.plugin.http-client")
+
+    public static let httpClientContributions: [ModuleContribution] = [
+        ModuleContribution(
+            id: "tool.http-client.workbench",
+            kind: .toolWindow,
+            title: "HTTP Client",
+            icon: "network",
+            placement: .rightSidebar,
+            order: 95,
+            actionID: "httpClient.toggle",
+            rendererID: "httpClient.workbench"
+        )
+    ]
+
+    public static let httpClientModuleManifest = ModuleManifest(
+        id: .httpClient,
+        displayName: "HTTP Client",
+        scope: .workspace,
+        defaultState: .enabled,
+        activationPolicy: .onDemand,
+        sleepPolicy: .whenIdle(afterSeconds: 600),
+        dependencies: [.module(.workspace)],
+        providedCapabilities: [.httpClientTool],
+        isRequired: false
+    )
+
     public static let manifests: [PluginManifest] = [
+        PluginManifest(
+            id: httpClientPluginID,
+            displayName: "HTTP Client",
+            version: BuiltInPluginCatalog.hostVersion,
+            hostCompatibility: PluginHostCompatibility(
+                minimum: BuiltInPluginCatalog.hostVersion,
+                maximumExclusive: PluginVersion(major: 0, minor: 4, patch: 0)
+            ),
+            vendor: BuiltInPluginCatalog.vendor,
+            entrypoint: PluginEntrypoint(
+                kind: .nativeBundle,
+                bundleIdentifier: "dev.macidea.plugin.http-client.bundle",
+                principalClass: "MacIDEAHTTPSupportPluginEntrypoint",
+                bundlePath: "HTTPSupport.bundle"
+            ),
+            modules: [
+                PluginModuleDeclaration(
+                    manifest: httpClientModuleManifest,
+                    contributions: httpClientContributions
+                )
+            ],
+            metadata: PluginMetadata(
+                summary: "Postman-grade Rust HTTP Client plugin supporting collections, environments, secrets, auth, assertions, variable chaining, .http files, Postman v2.1, and cURL.",
+                iconSystemName: "network",
+                category: "tool-plugin"
+            )
+        ),
         PluginManifest(
             id: PluginID("dev.macidea.plugin.go-support"),
             displayName: "Go Support",
@@ -485,4 +539,12 @@ public enum OfficialPluginCatalog {
         default: nil
         }
     }
+}
+
+public extension ModuleID {
+    static let httpClient = ModuleID.toolExtension("http-client")
+}
+
+public extension ModuleCapabilityID {
+    static let httpClientTool = ModuleCapabilityID.toolExtension("http-client")
 }

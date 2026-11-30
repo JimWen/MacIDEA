@@ -106,6 +106,8 @@ struct OfficialPluginVerifier {
                 try await exerciseRust(runtime: runtime, services: services)
             case "dev.macidea.plugin.python-support":
                 try await exercisePython(runtime: runtime, services: services)
+            case "dev.macidea.plugin.http-client":
+                try await exerciseHTTPClient(runtime: runtime, services: services)
             default:
                 throw VerificationError.behavior("No official verification routine for \(manifest.id)")
             }
@@ -505,6 +507,51 @@ struct OfficialPluginVerifier {
         }
         try await runtime.setEnabled(false, for: executionID)
     }
+
+    @MainActor
+    private static func exerciseHTTPClient(
+        runtime: ModuleRuntime, services: VerificationHostServices
+    ) async throws {
+        try await runtime.setEnabled(true, for: .httpClient)
+        guard let http = try await runtime.activateCapability(.httpClientTool) as? any HTTPClientToolCapability else {
+            throw VerificationError.behavior("HTTP Client tool capability is unavailable")
+        }
+
+        // Verify workspace storage + secret stripping & hydration across bundle boundary.
+        let secretVar = HTTPEnvironmentVariable(key: "apiToken", value: "s3cr3t-value", isSecret: true, enabled: true)
+        let env = HTTPEnvironmentItem(name: "QA", variables: [secretVar])
+        let state = HTTPClientWorkspaceState(
+            collections: [HTTPCollectionItem(name: "Smoke", requests: [HTTPRequestItem(name: "Ping", url: "https://example.test/ping")])],
+            environments: [env],
+            activeEnvironmentID: env.id
+        )
+        http.saveWorkspaceState(state, workspaceURL: nil)
+        guard let rawJSON = services.storage.blobs["workspace.json"],
+              let rawString = String(data: rawJSON, encoding: .utf8),
+              !rawString.contains("s3cr3t-value") else {
+            throw VerificationError.behavior("HTTP Client leaked secret variable into plaintext plugin storage")
+        }
+        let reloaded = http.loadWorkspaceState(workspaceURL: nil)
+        guard reloaded.environments.first?.variables.first?.value == "s3cr3t-value" else {
+            throw VerificationError.behavior("HTTP Client failed to hydrate secret variable from host secret store")
+        }
+
+        // Verify sidecar wire invocation through host sidecar service.
+        let response = try await http.execute(
+            request: HTTPRequestItem(name: "Ping", method: "GET", url: "https://example.test/ping"),
+            environment: env,
+            extraVariables: [:],
+            proxyURL: nil,
+            operationID: "verify-http-exec"
+        )
+        guard response.status == 200,
+              response.extractedVariables["session"] == "ok",
+              services.sidecar.invokedExecutables == ["macidea-http-sidecar"] else {
+            throw VerificationError.behavior("HTTP Client sidecar execution changed across the native Bundle boundary")
+        }
+
+        try await runtime.setEnabled(false, for: .httpClient)
+    }
 }
 
 private enum VerificationError: Error {
@@ -521,10 +568,73 @@ private enum VerificationError: Error {
 private final class VerificationHostServices: PluginHostServiceResolving {
     let execution = VerificationExecutionHost()
     let projectTools = VerificationProjectToolHost()
+    let sidecar = VerificationSidecarHost()
+    let storage = VerificationStorageHost()
+    let secrets = VerificationSecretsHost()
     func service(_ id: PluginHostServiceID) -> AnyObject? {
         if id == .languageExecution { return execution }
         if id == .languageProjectTools { return projectTools }
+        if id == .sidecarV1 { return sidecar }
+        if id == .storageV1 { return storage }
+        if id == .secretsV1 { return secrets }
         return nil
+    }
+}
+
+private final class VerificationSidecarHost: PluginSidecarExecuting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var executables: [String] = []
+
+    var invokedExecutables: [String] {
+        lock.withLock { executables }
+    }
+
+    func execute(_ request: PluginSidecarRequest) async throws -> PluginSidecarResponse {
+        lock.withLock { executables.append(request.executableName) }
+        let json = """
+        {"ok":true,"payload":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","finalUrl":"https://example.test/ping","headers":[],"cookies":[],"body":"{\\"ok\\":true}","prettyBody":"{\\n  \\"ok\\": true\\n}","contentType":"application/json","isBinary":false,"truncated":false,"sizeBytes":11,"timing":{"totalMs":4,"ttfbMs":2,"downloadMs":2},"assertionResults":[],"extractedVariables":{"session":"ok"}}}
+        """
+        return PluginSidecarResponse(exitCode: 0, standardOutput: Data(json.utf8))
+    }
+
+    func cancel(operationID: String) {}
+}
+
+private final class VerificationStorageHost: PluginStorageProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var store: [String: Data] = [:]
+
+    var blobs: [String: Data] {
+        lock.withLock { store }
+    }
+
+    func readData(pluginID: PluginID, key: String, scope: PluginStorageScope) throws -> Data? {
+        lock.withLock { store[key] }
+    }
+
+    func writeData(_ data: Data, pluginID: PluginID, key: String, scope: PluginStorageScope) throws {
+        lock.withLock { store[key] = data }
+    }
+
+    func deleteData(pluginID: PluginID, key: String, scope: PluginStorageScope) throws {
+        lock.withLock { _ = store.removeValue(forKey: key) }
+    }
+}
+
+private final class VerificationSecretsHost: PluginSecretsProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var store: [String: String] = [:]
+
+    func readSecret(pluginID: PluginID, key: String) throws -> String? {
+        lock.withLock { store["\(pluginID.rawValue).\(key)"] }
+    }
+
+    func writeSecret(_ value: String, pluginID: PluginID, key: String) throws {
+        lock.withLock { store["\(pluginID.rawValue).\(key)"] = value }
+    }
+
+    func deleteSecret(pluginID: PluginID, key: String) throws {
+        lock.withLock { _ = store.removeValue(forKey: "\(pluginID.rawValue).\(key)") }
     }
 }
 
