@@ -6,6 +6,8 @@ use crate::protocol::{
     FileReadResponse, FileWriteResponse, ReplacementPreviewResponse, SearchMatch, SearchResponse,
     WorkspaceNode, WorkspaceSnapshotResponse,
 };
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern as FuzzyPattern};
+use nucleo_matcher::{Config as FuzzyConfig, Matcher as FuzzyMatcher, Utf32Str};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -214,6 +216,16 @@ fn search_with_index(
     let mut matches = Vec::new();
 
     if file_limit > 0 {
+        let allow_fuzzy = !request.regular_expression && !request.whole_words;
+        let case_matching = if request.case_sensitive {
+            CaseMatching::Respect
+        } else {
+            CaseMatching::Smart
+        };
+        let fuzzy_pattern =
+            allow_fuzzy.then(|| FuzzyPattern::parse(query, case_matching, Normalization::Smart));
+        let mut fuzzy_matcher = FuzzyMatcher::new(FuzzyConfig::DEFAULT.match_paths());
+        let mut haystack_buf = Vec::new();
         let mut ranked_files: Vec<(i32, String)> = Vec::new();
         for id in index.all_file_ids() {
             crate::protocol::cancellation::check()?;
@@ -225,7 +237,14 @@ fn search_with_index(
                 continue;
             }
             if matcher.matches(path) {
-                ranked_files.push((file_match_score(path, query), path.clone()));
+                ranked_files.push((100_000 + file_match_score(path, query), path.clone()));
+            } else if let Some(ref pattern) = fuzzy_pattern {
+                if let Some(score) =
+                    pattern.score(Utf32Str::new(path, &mut haystack_buf), &mut fuzzy_matcher)
+                {
+                    let depth_penalty = path.bytes().filter(|byte| *byte == b'/').count() as i32;
+                    ranked_files.push(((score as i32) - depth_penalty * 2, path.clone()));
+                }
             }
         }
         // Rank matching files before applying `file_limit` so exact filename matches
@@ -317,6 +336,16 @@ pub fn search_everywhere(request: SearchRequest) -> Result<SearchResponse, CoreE
     let mut ranked_types: Vec<(i32, SearchMatch)> = Vec::new();
     let mut ranked_symbols: Vec<(i32, SearchMatch)> = Vec::new();
     if symbol_limit > 0 {
+        let allow_fuzzy = !request.regular_expression && !request.whole_words;
+        let case_matching = if request.case_sensitive {
+            CaseMatching::Respect
+        } else {
+            CaseMatching::Smart
+        };
+        let fuzzy_pattern =
+            allow_fuzzy.then(|| FuzzyPattern::parse(&query, case_matching, Normalization::Smart));
+        let mut fuzzy_matcher = FuzzyMatcher::new(FuzzyConfig::DEFAULT);
+        let mut haystack_buf = Vec::new();
         for id in index.all_file_ids() {
             crate::protocol::cancellation::check()?;
             let Some(indexed_file) = index.file(id) else {
@@ -327,10 +356,19 @@ pub fn search_everywhere(request: SearchRequest) -> Result<SearchResponse, CoreE
             }
             for symbol in index.symbols(id) {
                 crate::protocol::cancellation::check()?;
-                if !matcher.matches(&symbol.name) {
+                let score = if matcher.matches(&symbol.name) {
+                    100_000 + symbol_match_score(&symbol.name, &query)
+                } else if let Some(ref pattern) = fuzzy_pattern {
+                    let Some(fuzzy_score) = pattern.score(
+                        Utf32Str::new(&symbol.name, &mut haystack_buf),
+                        &mut fuzzy_matcher,
+                    ) else {
+                        continue;
+                    };
+                    fuzzy_score as i32
+                } else {
                     continue;
-                }
-                let score = symbol_match_score(&symbol.name, &query);
+                };
                 let result = search_index::make_symbol_match(symbol, indexed_file.path.clone());
                 if result.kind == "type" {
                     ranked_types.push((score, result));

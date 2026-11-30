@@ -764,6 +764,44 @@ fn execute(request: &str) -> CoreResponse {
                 Err(error) => CoreResponse::failure(id, error),
             }
         }
+        CoreCommand::EditorStructuredInspect => {
+            match serde_json::from_value::<crate::editor::StructuredInspectRequest>(parsed.payload)
+                .map_err(|error| {
+                    CoreError::new(
+                        ErrorCode::InvalidRequest,
+                        "Invalid structured inspect request",
+                    )
+                    .with_details(error.to_string())
+                })
+                .map(crate::editor::structured_inspect)
+            {
+                Ok(data) => CoreResponse::success(
+                    id,
+                    serde_json::to_value(data).expect("Structured inspect should encode"),
+                ),
+                Err(error) => CoreResponse::failure(id, error),
+            }
+        }
+        CoreCommand::EditorStructuredTransform => {
+            match serde_json::from_value::<crate::editor::StructuredTransformRequest>(
+                parsed.payload,
+            )
+            .map_err(|error| {
+                CoreError::new(
+                    ErrorCode::InvalidRequest,
+                    "Invalid structured transform request",
+                )
+                .with_details(error.to_string())
+            })
+            .and_then(crate::editor::structured_transform)
+            {
+                Ok(data) => CoreResponse::success(
+                    id,
+                    serde_json::to_value(data).expect("Structured transform should encode"),
+                ),
+                Err(error) => CoreResponse::failure(id, error),
+            }
+        }
         CoreCommand::LspPlainSnippet => {
             match serde_json::from_value::<crate::lsp::PlainSnippetRequest>(parsed.payload).map_err(
                 |error| {

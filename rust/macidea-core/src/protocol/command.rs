@@ -118,6 +118,12 @@ pub enum CoreCommand {
     EditorLineCommentToken,
     /// Computes deterministic multi-language fold regions (`editor.foldRegions`).
     EditorFoldRegions,
+    /// Inspects JSON/YAML/XML/TOML for diagnostics, outline, cursor path, and AST selection
+    /// (`editor.structuredInspect`).
+    EditorStructuredInspect,
+    /// Formats, minifies, sorts keys, or converts JSON/YAML/XML/TOML
+    /// (`editor.structuredTransform`).
+    EditorStructuredTransform,
     /// Reduces an LSP snippet to insertion text (`lsp.plainSnippet`).
     LspPlainSnippet,
     /// Provides lightweight fallback completions (`lsp.builtinCompletions`).
@@ -323,6 +329,8 @@ impl CoreCommand {
             "editor.lineEdit" => Some(Self::EditorLineEdit),
             "editor.lineCommentToken" => Some(Self::EditorLineCommentToken),
             "editor.foldRegions" => Some(Self::EditorFoldRegions),
+            "editor.structuredInspect" => Some(Self::EditorStructuredInspect),
+            "editor.structuredTransform" => Some(Self::EditorStructuredTransform),
             "lsp.plainSnippet" => Some(Self::LspPlainSnippet),
             "lsp.builtinCompletions" => Some(Self::LspBuiltinCompletions),
             "lsp.builtinHover" => Some(Self::LspBuiltinHover),

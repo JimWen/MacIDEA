@@ -285,14 +285,17 @@ pub struct JavaSourceDefinitionResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-/// Foldable Java source region and the text span hidden by folding.
+/// Foldable source region and the text span hidden by folding.
 pub struct JavaFoldRegionResponse {
-    /// Fold category such as imports, declaration, or comment.
+    /// Fold category such as imports, declaration, object, array, element, or comment.
     pub kind: String,
     pub start_line: usize,
     pub end_line: usize,
     pub hidden_start: usize,
     pub hidden_length: usize,
+    /// Optional semantic fold summary displayed when collapsed (e.g. `{ 6 keys }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

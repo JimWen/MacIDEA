@@ -5,7 +5,10 @@ use crate::project::files::{
 };
 use crate::project::symbols::extract_symbols;
 use crate::protocol::{CoreError, ErrorCode, SearchMatch};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rayon::prelude::*;
+use roaring::RoaringBitmap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,8 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub(crate) struct WorkspaceSearchIndex {
     files: Vec<Option<IndexedFile>>,
     free_ids: Vec<u32>,
-    path_to_id: HashMap<String, u32>,
-    postings: HashMap<u32, Vec<u32>>,
+    path_to_id: FxHashMap<String, u32>,
+    postings: FxHashMap<u32, RoaringBitmap>,
     /// Lowercased symbol name mapped to `(file_id, symbol_index)` entries for
     /// O(log N) exact and prefix cross-file lightweight lookup.
     symbols_by_lower_name: BTreeMap<String, Vec<(u32, u32)>>,
@@ -238,36 +241,100 @@ impl WorkspaceSearchIndex {
     fn build(root: &Path, rules: &VisibilityRules) -> Result<Self, CoreError> {
         let mut paths = Vec::new();
         collect_files(root, root, rules, &mut paths)?;
+        crate::protocol::cancellation::check()?;
+
+        // Extract trigrams and symbols in parallel for multi-file workspaces while
+        // assigning file IDs sequentially in deterministic sorted path order.
+        let extracted: Vec<(
+            String,
+            Vec<u32>,
+            ContentIndexState,
+            Vec<IndexedSymbol>,
+            bool,
+        )> = if paths.len() >= 16 {
+            paths
+                .par_iter()
+                .map(|path| {
+                    let relative = relative_path(path, root);
+                    let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+                        read_search_data(path, &relative);
+                    (
+                        relative,
+                        trigrams,
+                        content_state,
+                        symbols,
+                        has_ascii_casefold_non_ascii,
+                    )
+                })
+                .collect()
+        } else {
+            let mut rows = Vec::with_capacity(paths.len());
+            for path in &paths {
+                crate::protocol::cancellation::check()?;
+                let relative = relative_path(path, root);
+                let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+                    read_search_data(path, &relative);
+                rows.push((
+                    relative,
+                    trigrams,
+                    content_state,
+                    symbols,
+                    has_ascii_casefold_non_ascii,
+                ));
+            }
+            rows
+        };
+
         let mut index = Self {
-            files: Vec::new(),
+            files: Vec::with_capacity(extracted.len()),
             free_ids: Vec::new(),
-            path_to_id: HashMap::with_capacity(paths.len()),
-            postings: HashMap::new(),
+            path_to_id: FxHashMap::with_capacity_and_hasher(extracted.len(), Default::default()),
+            postings: FxHashMap::default(),
             symbols_by_lower_name: BTreeMap::new(),
         };
-        for path in paths {
+        for (relative, trigrams, content_state, symbols, has_ascii_casefold_non_ascii) in extracted
+        {
             crate::protocol::cancellation::check()?;
-            let relative = relative_path(&path, root);
-            index.add_file(&path, relative);
+            index.insert_extracted(
+                relative,
+                trigrams,
+                content_state,
+                symbols,
+                has_ascii_casefold_non_ascii,
+            );
         }
         Ok(index)
     }
 
     fn add_file(&mut self, path: &Path, relative: String) {
+        let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+            read_search_data(path, &relative);
+        self.insert_extracted(
+            relative,
+            trigrams,
+            content_state,
+            symbols,
+            has_ascii_casefold_non_ascii,
+        );
+    }
+
+    fn insert_extracted(
+        &mut self,
+        relative: String,
+        trigrams: Vec<u32>,
+        content_state: ContentIndexState,
+        symbols: Vec<IndexedSymbol>,
+        has_ascii_casefold_non_ascii: bool,
+    ) {
         if let Some(existing) = self.path_to_id.get(&relative).copied() {
             self.remove_id(existing);
         }
-        let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
-            read_search_data(path, &relative);
         let id = self
             .free_ids
             .pop()
             .unwrap_or_else(|| u32::try_from(self.files.len()).expect("search index is too large"));
-        for trigram in &trigrams {
-            let posting = self.postings.entry(*trigram).or_default();
-            if let Err(position) = posting.binary_search(&id) {
-                posting.insert(position, id);
-            }
+        for &trigram in &trigrams {
+            self.postings.entry(trigram).or_default().insert(id);
         }
         for (sym_index, symbol) in symbols.iter().enumerate() {
             if let Ok(sym_idx) = u32::try_from(sym_index) {
@@ -322,7 +389,7 @@ impl WorkspaceSearchIndex {
         };
         for trigram in file.trigrams {
             if let Some(posting) = self.postings.get_mut(&trigram) {
-                posting.retain(|value| *value != id);
+                posting.remove(id);
                 if posting.is_empty() {
                     self.postings.remove(&trigram);
                 }
@@ -420,18 +487,17 @@ impl WorkspaceSearchIndex {
             postings.push(posting);
         }
         postings.sort_by_key(|posting| posting.len());
-        let mut candidates = postings[0]
+        let mut intersection = postings[0].clone();
+        for posting in &postings[1..] {
+            intersection &= *posting;
+            if intersection.is_empty() {
+                return Vec::new();
+            }
+        }
+        intersection
             .iter()
-            .copied()
             .filter(|id| self.file(*id).is_some())
-            .collect::<Vec<_>>();
-        candidates.retain(|id| {
-            postings[1..]
-                .iter()
-                .all(|posting| posting.binary_search(id).is_ok())
-        });
-        candidates.sort_unstable();
-        candidates
+            .collect()
     }
 
     pub(crate) fn symbols(&self, id: u32) -> &[IndexedSymbol] {
@@ -493,7 +559,11 @@ impl WorkspaceSearchIndex {
                 .filter_map(Option::as_ref)
                 .map(|file| file.symbols.len())
                 .sum(),
-            posting_count: self.postings.values().map(Vec::len).sum(),
+            posting_count: self
+                .postings
+                .values()
+                .map(|bitmap| bitmap.len() as usize)
+                .sum(),
         }
     }
 }
@@ -627,7 +697,8 @@ fn read_search_data(
 fn unique_trigrams(value: &str) -> Vec<u32> {
     let normalized = value.to_lowercase();
     let bytes = normalized.as_bytes();
-    let mut unique = HashSet::new();
+    let mut unique = FxHashSet::default();
+    unique.reserve(bytes.len().min(4096));
     for window in bytes.windows(3) {
         unique.insert(encode_trigram(window));
     }

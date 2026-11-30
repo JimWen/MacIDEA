@@ -509,6 +509,9 @@ struct RuntimeSession {
     outbound_order: Mutex<()>,
     state: Mutex<SessionState>,
     event_signal: Condvar,
+    /// Wakes the monitor and outbound maintenance workers on shutdown, new deadlines,
+    /// or queued deadline cancellations so idle sessions burn zero polling CPU.
+    maintenance_signal: Condvar,
     process: Arc<dyn LspProcessHandle>,
     active: AtomicBool,
 }
@@ -881,6 +884,7 @@ impl LspEngine {
                 maintenance_write_deadline: None,
             }),
             event_signal: Condvar::new(),
+            maintenance_signal: Condvar::new(),
             process: process.handle,
             active: AtomicBool::new(true),
         });
@@ -1377,6 +1381,7 @@ impl RuntimeSession {
             state
                 .request_by_operation
                 .insert(operation_id, request_id.clone());
+            self.maintenance_signal.notify_all();
             (response.messages, request_id)
         };
         if let Err(error) = self.send_messages(&outbound_order, messages) {
@@ -1476,6 +1481,7 @@ impl RuntimeSession {
             transition_locked(self, &mut state, LspLifecycleState::Stopping, None);
             state.initialize_deadline = None;
             state.shutdown_deadline = Some(Instant::now() + state.shutdown_timeout);
+            self.maintenance_signal.notify_all();
             if state.client.initialized {
                 let response = client_shutdown(ClientShutdownRequest {
                     state: state.client.clone(),
@@ -1670,9 +1676,44 @@ impl RuntimeSession {
                     break;
                 }
                 session.expire_deadlines();
-                thread::sleep(Duration::from_millis(MONITOR_INTERVAL_MS));
+                let wait_for = session.next_monitor_wait();
+                if let Ok(state) = session.lock_state() {
+                    if session.active.load(Ordering::Acquire) {
+                        let _ = session.maintenance_signal.wait_timeout(state, wait_for);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(MONITOR_INTERVAL_MS));
+                }
             }
         });
+    }
+
+    fn next_monitor_wait(&self) -> Duration {
+        let max_idle_wait = Duration::from_millis(100);
+        let Ok(state) = self.lock_state() else {
+            return Duration::from_millis(MONITOR_INTERVAL_MS);
+        };
+        let now = Instant::now();
+        let mut earliest: Option<Instant> = None;
+        for candidate in [
+            state.initialize_deadline,
+            state.shutdown_deadline,
+            state.maintenance_write_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(state.pending.values().map(|pending| pending.deadline))
+        {
+            earliest = Some(match earliest {
+                Some(current) => current.min(candidate),
+                None => candidate,
+            });
+        }
+        match earliest {
+            Some(deadline) if deadline <= now => Duration::from_millis(1),
+            Some(deadline) => (deadline - now).min(max_idle_wait),
+            None => max_idle_wait,
+        }
     }
 
     fn handle_server_message(&self, message: String) -> Result<(), CoreError> {
@@ -2270,8 +2311,26 @@ impl RuntimeSession {
         let session = self.clone();
         thread::spawn(move || {
             while session.active.load(Ordering::Acquire) {
+                if let Ok(state) = session.lock_state() {
+                    let guard = session.maintenance_signal.wait_while(state, |s| {
+                        session.active.load(Ordering::Acquire)
+                            && s.deadline_cancellations.is_empty()
+                    });
+                    drop(guard);
+                } else {
+                    break;
+                }
+                if !session.active.load(Ordering::Acquire) {
+                    break;
+                }
                 session.pump_outbound_maintenance();
-                thread::sleep(Duration::from_millis(MONITOR_INTERVAL_MS));
+                // If `outbound_order` was contended, back off briefly before retrying.
+                if session
+                    .lock_state()
+                    .is_ok_and(|state| !state.deadline_cancellations.is_empty())
+                {
+                    thread::sleep(Duration::from_millis(MONITOR_INTERVAL_MS));
+                }
             }
         });
     }
@@ -2433,6 +2492,7 @@ impl RuntimeSession {
             if let Ok(mut state) = self.lock_state() {
                 if !state.terminal_event_emitted {
                     state.deadline_cancellations.extend(cancellations);
+                    self.maintenance_signal.notify_all();
                 }
             }
         }
@@ -2440,6 +2500,7 @@ impl RuntimeSession {
 
     fn handle_process_exit(&self, exit_code: Option<i32>) {
         self.active.store(false, Ordering::Release);
+        self.maintenance_signal.notify_all();
         self.process.close_input();
         if let Ok(mut state) = self.lock_state() {
             let was_stopping = state.lifecycle == LspLifecycleState::Stopping;
@@ -2545,6 +2606,7 @@ impl RuntimeSession {
             );
             transition_locked(self, &mut state, LspLifecycleState::Failed, Some(error));
             state.terminal_event_emitted = true;
+            self.maintenance_signal.notify_all();
         }
     }
 

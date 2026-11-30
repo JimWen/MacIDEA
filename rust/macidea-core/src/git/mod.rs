@@ -6150,8 +6150,8 @@ fn line_similarity(left: &str, right: &str) -> f32 {
     let total = left_bigrams.len() + right_bigrams.len();
 
     // Multiset intersection in O(L1 + L2) using bigram frequency counts.
-    let mut counts: std::collections::HashMap<[char; 2], usize> =
-        std::collections::HashMap::with_capacity(right_bigrams.len());
+    let mut counts: rustc_hash::FxHashMap<[char; 2], usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(right_bigrams.len(), Default::default());
     for bigram in right_bigrams {
         *counts.entry(bigram).or_insert(0) += 1;
     }

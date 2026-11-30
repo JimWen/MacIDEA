@@ -5,10 +5,16 @@
 
 pub(crate) mod fold_regions;
 pub(crate) mod line_edit;
+pub(crate) mod structured_data;
+pub(crate) mod virtual_document;
 
 pub(crate) use fold_regions::{fold_regions, EditorFoldRegionsRequest};
 pub(crate) use line_edit::{
     line_comment_token, line_edit, LineCommentTokenRequest, LineEditRequest,
+};
+pub(crate) use structured_data::{
+    inspect as structured_inspect, transform as structured_transform, StructuredInspectRequest,
+    StructuredTransformRequest,
 };
 
 #[cfg(test)]

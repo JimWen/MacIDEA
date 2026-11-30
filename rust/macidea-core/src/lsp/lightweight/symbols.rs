@@ -1399,10 +1399,29 @@ fn raw_identifier_at(text: &str, cursor: usize) -> Option<IdentifierOccurrence> 
 }
 
 fn identifier_at(path: &str, text: &str, cursor: usize) -> Option<IdentifierOccurrence> {
-    identifier_occurrences_in_code(path, text)
+    let bytes = text.as_bytes();
+    let clamped = cursor.min(bytes.len());
+    // Fast line-local scan avoids tokenizing the entire multi-megabyte buffer on hover/go-to-def.
+    let line_start = memchr::memrchr(b'\n', &bytes[..clamped])
+        .map(|pos| pos + 1)
+        .unwrap_or(0);
+    let line_end = memchr::memchr(b'\n', &bytes[clamped..])
+        .map(|rel| clamped + rel)
+        .unwrap_or(bytes.len());
+    let line_slice = &text[line_start..line_end];
+    let local_cursor = clamped - line_start;
+    if let Some(mut occurrence) = identifier_occurrences_in_code(path, line_slice)
         .into_iter()
-        .find(|occurrence| occurrence.start <= cursor && cursor <= occurrence.end)
-        .or_else(|| raw_identifier_at(text, cursor))
+        .find(|occ| occ.start <= local_cursor && local_cursor <= occ.end)
+    {
+        let line_number = memchr::memchr_iter(b'\n', &bytes[..line_start]).count() as i64;
+        occurrence.start += line_start;
+        occurrence.end += line_start;
+        occurrence.range.start.line = line_number;
+        occurrence.range.end.line = line_number;
+        return Some(occurrence);
+    }
+    raw_identifier_at(text, cursor)
 }
 
 fn push_identifier(

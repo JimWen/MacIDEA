@@ -608,6 +608,7 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
             let endLine: Int
             let hiddenStart: Int
             let hiddenLength: Int
+            let summary: String?
 
             func makeModel() -> JavaFoldRegion? {
                 guard let kind = JavaFoldKind(rawValue: kind) else { return nil }
@@ -615,7 +616,8 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
                     kind: kind,
                     startLine: startLine,
                     endLine: endLine,
-                    hiddenRange: NSRange(location: hiddenStart, length: hiddenLength)
+                    hiddenRange: NSRange(location: hiddenStart, length: hiddenLength),
+                    summary: summary
                 )
             }
         }
@@ -1236,6 +1238,59 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
 
     private struct EditorFoldRegionsPayload: Decodable {
         let foldRegions: [JavaStructurePayload.FoldRegion]
+    }
+
+    private struct StructuredInspectRequestPayload: Encodable {
+        let path: String
+        let source: String
+        let line: Int
+        let utf16Column: Int
+    }
+
+    private struct StructuredTransformRequestPayload: Encodable {
+        let path: String
+        let source: String
+        let action: String
+        let indentWidth: Int?
+    }
+
+    struct StructuredDiagnosticPayload: Decodable, Sendable {
+        let line: Int
+        let utf16Column: Int
+        let endLine: Int
+        let endUtf16Column: Int
+        let severity: String
+        let message: String
+    }
+
+    struct StructuredOutlineItemPayload: Decodable, Sendable {
+        let name: String
+        let detail: String?
+        let kind: String
+        let path: String
+        let line: Int
+        let utf16Column: Int
+        let endLine: Int
+        let children: [StructuredOutlineItemPayload]?
+    }
+
+    struct StructuredUtf16RangePayload: Decodable, Sendable, Equatable {
+        let start: Int
+        let length: Int
+    }
+
+    struct StructuredInspectPayload: Decodable, Sendable {
+        let format: String
+        let diagnostics: [StructuredDiagnosticPayload]
+        let outline: [StructuredOutlineItemPayload]
+        let pathAtCursor: String?
+        let selectionStack: [StructuredUtf16RangePayload]
+        let matchingTagRange: StructuredUtf16RangePayload?
+    }
+
+    struct StructuredTransformPayload: Decodable, Sendable {
+        let text: String
+        let targetExtension: String?
     }
 
     private struct BuiltinSignatureHelpPayload: Decodable {
@@ -2847,6 +2902,40 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
             payload: EditorFoldRegionsRequest(path: path, source: source)
         )
         return response?.foldRegions.compactMap { $0.makeModel() } ?? []
+    }
+
+    func structuredInspect(
+        path: String,
+        source: String,
+        line: Int,
+        utf16Column: Int
+    ) -> StructuredInspectPayload? {
+        execute(
+            command: "editor.structuredInspect",
+            payload: StructuredInspectRequestPayload(
+                path: path,
+                source: source,
+                line: max(0, line),
+                utf16Column: max(0, utf16Column)
+            )
+        )
+    }
+
+    func structuredTransform(
+        path: String,
+        source: String,
+        action: String,
+        indentWidth: Int? = 2
+    ) -> Result<StructuredTransformPayload, CoreCallError> {
+        executeResult(
+            command: "editor.structuredTransform",
+            payload: StructuredTransformRequestPayload(
+                path: path,
+                source: source,
+                action: action,
+                indentWidth: indentWidth
+            )
+        )
     }
 
     package func builtinLanguageCompletions(

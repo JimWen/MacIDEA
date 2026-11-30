@@ -62,3 +62,48 @@ __attribute__((weak)) int32_t macidea_core_git_askpass(const char *prompt) {
 int32_t macidea_bridge_git_askpass(const char *prompt) {
     return macidea_core_git_askpass(prompt);
 }
+
+__attribute__((weak)) char *macidea_vdoc_open(const char *path) {
+    (void)path;
+    return NULL;
+}
+
+__attribute__((weak)) char *macidea_vdoc_read_lines(uint64_t handle, uint64_t start_line, uint64_t line_count, uint64_t max_chars_per_line) {
+    (void)handle; (void)start_line; (void)line_count; (void)max_chars_per_line;
+    return NULL;
+}
+
+__attribute__((weak)) char *macidea_vdoc_find(uint64_t handle, const char *query, int32_t case_sensitive, uint64_t max_matches, uint64_t start_offset) {
+    (void)handle; (void)query; (void)case_sensitive; (void)max_matches; (void)start_offset;
+    return NULL;
+}
+
+__attribute__((weak)) char *macidea_vdoc_edit(uint64_t handle, uint64_t start_byte, uint64_t end_byte, const char *replacement) {
+    (void)handle; (void)start_byte; (void)end_byte; (void)replacement;
+    return NULL;
+}
+
+__attribute__((weak)) int32_t macidea_vdoc_close(uint64_t handle) {
+    (void)handle;
+    return 0;
+}
+
+char *macidea_bridge_vdoc_open(const char *path) {
+    return macidea_vdoc_open(path);
+}
+
+char *macidea_bridge_vdoc_read_lines(uint64_t handle, uint64_t start_line, uint64_t line_count, uint64_t max_chars_per_line) {
+    return macidea_vdoc_read_lines(handle, start_line, line_count, max_chars_per_line);
+}
+
+char *macidea_bridge_vdoc_find(uint64_t handle, const char *query, int32_t case_sensitive, uint64_t max_matches, uint64_t start_offset) {
+    return macidea_vdoc_find(handle, query, case_sensitive, max_matches, start_offset);
+}
+
+char *macidea_bridge_vdoc_edit(uint64_t handle, uint64_t start_byte, uint64_t end_byte, const char *replacement) {
+    return macidea_vdoc_edit(handle, start_byte, end_byte, replacement);
+}
+
+int32_t macidea_bridge_vdoc_close(uint64_t handle) {
+    return macidea_vdoc_close(handle);
+}

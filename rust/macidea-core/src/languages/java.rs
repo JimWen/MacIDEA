@@ -311,6 +311,7 @@ fn import_region(source: &str) -> Option<JavaFoldRegionResponse> {
         hidden_start: utf16_offset(source, line_end(source, first.start())),
         hidden_length: utf16_offset(source, line_end(source, last.start()))
             .saturating_sub(utf16_offset(source, line_end(source, first.start()))),
+        summary: None,
     })
 }
 
@@ -330,6 +331,7 @@ fn comment_regions(source: &str) -> Vec<JavaFoldRegionResponse> {
                 hidden_start: utf16_offset(source, line_end(source, matched.start())),
                 hidden_length: utf16_offset(source, matched.end())
                     .saturating_sub(utf16_offset(source, line_end(source, matched.start()))),
+                summary: None,
             })
         })
         .collect()
@@ -374,6 +376,7 @@ fn brace_regions(source: &str) -> Vec<JavaFoldRegionResponse> {
                                 hidden_start: utf16_offset(source, hidden_start),
                                 hidden_length: utf16_offset(source, hidden_end)
                                     .saturating_sub(utf16_offset(source, hidden_start)),
+                                summary: None,
                             });
                         }
                     }

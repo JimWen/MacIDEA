@@ -100,6 +100,7 @@ impl<'a> LineTable<'a> {
             end_line,
             hidden_start,
             hidden_length: hidden_end - hidden_start,
+            summary: None,
         })
     }
 
@@ -123,6 +124,7 @@ impl<'a> LineTable<'a> {
             end_line,
             hidden_start,
             hidden_length: hidden_end - hidden_start,
+            summary: None,
         })
     }
 }
@@ -140,6 +142,11 @@ pub(crate) fn fold_regions(request: EditorFoldRegionsRequest) -> EditorFoldRegio
     if request.source.is_empty() {
         return EditorFoldRegionsResponse {
             fold_regions: Vec::new(),
+        };
+    }
+    if let Some(structured) = super::structured_data::fold_regions(&request.path, &request.source) {
+        return EditorFoldRegionsResponse {
+            fold_regions: finalize_regions(structured),
         };
     }
     let Some(language) = fold_language_for_path(&request.path) else {

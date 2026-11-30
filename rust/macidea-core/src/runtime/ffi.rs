@@ -164,5 +164,147 @@ pub unsafe extern "C" fn macidea_core_git_askpass(prompt: *const c_char) -> i32 
     if prompt.is_null() {
         return 1;
     }
-    crate::git_askpass_main(&CStr::from_ptr(prompt).to_string_lossy())
+    catch_unwind(AssertUnwindSafe(|| {
+        crate::git_askpass_main(&CStr::from_ptr(prompt).to_string_lossy())
+    }))
+    .unwrap_or(1)
+}
+
+/// Opens a regular file in the virtualized large-file engine and returns a JSON
+/// payload with `{ok, data | error}`.
+///
+/// The returned string must be released once with [`macidea_core_free_string`].
+///
+/// # Safety
+/// `path` must be null or a readable NUL-terminated UTF-8 path string.
+#[no_mangle]
+pub unsafe extern "C" fn macidea_vdoc_open(path: *const c_char) -> *mut c_char {
+    if path.is_null() {
+        return response_pointer(r#"{"ok":false,"error":"Path pointer is null"}"#);
+    }
+    let response = match catch_unwind(AssertUnwindSafe(|| {
+        let raw = CStr::from_ptr(path).to_string_lossy();
+        match crate::editor::virtual_document::open_document(std::path::Path::new(raw.as_ref())) {
+            Ok(info) => serde_json::json!({ "ok": true, "data": info }).to_string(),
+            Err(message) => serde_json::json!({ "ok": false, "error": message }).to_string(),
+        }
+    })) {
+        Ok(value) => value,
+        Err(_) => r#"{"ok":false,"error":"Internal panic in macidea_vdoc_open"}"#.to_string(),
+    };
+    response_pointer(&response)
+}
+
+/// Reads a bounded range of lines from an open virtualized document handle.
+///
+/// The returned string must be released once with [`macidea_core_free_string`].
+///
+/// # Safety
+/// Safe to invoke with any `u64` handle; unknown handles return an error JSON.
+#[no_mangle]
+pub extern "C" fn macidea_vdoc_read_lines(
+    handle: u64,
+    start_line: u64,
+    line_count: u64,
+    max_chars_per_line: u64,
+) -> *mut c_char {
+    let response =
+        match catch_unwind(AssertUnwindSafe(
+            || match crate::editor::virtual_document::read_lines(
+                handle,
+                start_line,
+                line_count,
+                max_chars_per_line,
+            ) {
+                Ok(page) => serde_json::json!({ "ok": true, "data": page }).to_string(),
+                Err(message) => serde_json::json!({ "ok": false, "error": message }).to_string(),
+            },
+        )) {
+            Ok(value) => value,
+            Err(_) => {
+                r#"{"ok":false,"error":"Internal panic in macidea_vdoc_read_lines"}"#.to_string()
+            }
+        };
+    response_pointer(&response)
+}
+
+/// Runs a streaming `memchr` search over an open virtualized document handle.
+///
+/// The returned string must be released once with [`macidea_core_free_string`].
+///
+/// # Safety
+/// `query` must be null or a readable NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn macidea_vdoc_find(
+    handle: u64,
+    query: *const c_char,
+    case_sensitive: i32,
+    max_matches: u64,
+    start_offset: u64,
+) -> *mut c_char {
+    if query.is_null() {
+        return response_pointer(r#"{"ok":false,"error":"Query pointer is null"}"#);
+    }
+    let response = match catch_unwind(AssertUnwindSafe(|| {
+        let query_str = CStr::from_ptr(query).to_string_lossy();
+        match crate::editor::virtual_document::find_in_document(
+            handle,
+            &query_str,
+            case_sensitive != 0,
+            max_matches,
+            start_offset,
+        ) {
+            Ok(result) => serde_json::json!({ "ok": true, "data": result }).to_string(),
+            Err(message) => serde_json::json!({ "ok": false, "error": message }).to_string(),
+        }
+    })) {
+        Ok(value) => value,
+        Err(_) => r#"{"ok":false,"error":"Internal panic in macidea_vdoc_find"}"#.to_string(),
+    };
+    response_pointer(&response)
+}
+
+/// Applies a byte-range edit on an open virtualized document handle, upgrading
+/// the mapping lazily into a `ropey::Rope`.
+///
+/// The returned string must be released once with [`macidea_core_free_string`].
+///
+/// # Safety
+/// `replacement` must be null or a readable NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn macidea_vdoc_edit(
+    handle: u64,
+    start_byte: u64,
+    end_byte: u64,
+    replacement: *const c_char,
+) -> *mut c_char {
+    if replacement.is_null() {
+        return response_pointer(r#"{"ok":false,"error":"Replacement pointer is null"}"#);
+    }
+    let response = match catch_unwind(AssertUnwindSafe(|| {
+        let text = CStr::from_ptr(replacement).to_string_lossy();
+        match crate::editor::virtual_document::edit_byte_range(handle, start_byte, end_byte, &text)
+        {
+            Ok(line_count) => {
+                serde_json::json!({ "ok": true, "data": { "lineCount": line_count } }).to_string()
+            }
+            Err(message) => serde_json::json!({ "ok": false, "error": message }).to_string(),
+        }
+    })) {
+        Ok(value) => value,
+        Err(_) => r#"{"ok":false,"error":"Internal panic in macidea_vdoc_edit"}"#.to_string(),
+    };
+    response_pointer(&response)
+}
+
+/// Closes an open virtualized document handle, releasing its memory map.
+///
+/// # Safety
+/// Safe to invoke with any `u64` handle; returns 1 if removed, 0 otherwise.
+#[no_mangle]
+pub extern "C" fn macidea_vdoc_close(handle: u64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        crate::editor::virtual_document::close_document(handle) as i32
+    }))
+    .unwrap_or(0)
 }
