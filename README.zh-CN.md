@@ -53,14 +53,14 @@
 
 ### 已交付核心能力
 
-| 能力域 | MacIDEA `v0.1.0` 已落地能力 |
+| 能力域 | MacIDEA 已落地核心能力 |
 | --- | --- |
-| **原生编辑器与性能** | 原生 `NSTextView` + Warm Tab Pool（最多缓存 8 个 ≤512 KiB 代码文档）、UTF-16 代理对与 IME 组字安全、单趟词法 + LSP `semanticTokens` 高亮、代码折叠、括号匹配、Markdown/HTML/SVG 实时预览 |
+| **原生编辑器、Markdown 与大文件** | 原生 `NSTextView` + 内存预算 Warm Tab Pool（16 标签 / 128 MiB）、三级大文件引擎（标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB Rust `memmap2`+`ropey`+`memchr` 虚拟化视图）、UTF-16 代理对与 IME 组字安全、单趟词法 + LSP `semanticTokens`、`comrak` + `syntect`/`two-face` 可拖拽 Markdown 预览，以及 JSON/JSONC/JSONL/YAML/XML/TOML 离线折叠/校验/格式化/路径复制/格式转换 |
 | **AI Agent 协作工作台** | 按需模块 `MacIDEAAIAgentModule`（`⌘⇧L`），支持 Antigravity CLI ACP / Codex / Claude Code / Direct HTTP、原生流式 Markdown、Plan 提案、Worktree 隔离、检查点回滚、内联 Diff 审查与 AI Commit |
-| **Go / Rust / Python 插件包** | 独立签名原生包 `GoSupport` / `RustSupport` / `PythonSupport` + Go Tools / Cargo 右侧工具窗、`.venv`/Go SDK/Rustup 自动发现、External Libraries 外部库浏览，以及声明式 JSON 零代码扩展 |
-| **智能导航与重构** | 默认轻量模式 + 按需 Precision LSP、非阻塞补全弹窗与 Snippet 展开、`inlayHint`、`signatureHelp`、`documentHighlight`、`documentSymbol`（`⌘7` Structure）、内联重命名（`⇧F6`）、`Refactor This`（`⌃T`）、有序 `WorkspaceEdit` 与跨文件单次 `⌘Z` |
+| **官方插件生态（18 个官方包）** | 4 个独立签名原生包（`GoSupport` / `RustSupport` / `PythonSupport` 及 Postman 级 `HTTPSupport` + `macidea-http-sidecar`）+ 14 个零代码声明式包（13 个拆分后的独立语言语法包 + 简体中文语言包 `dev.macidea.plugin.langpack-zh-hans` 零重启热切换；宿主纯英文默认） |
+| **GoLand 级导航、重构与停靠布局** | 默认轻量模式 + 按需 Precision LSP、对齐 GoLand 空编辑器 6 项高频入口与弹窗（`⌘O` 转到类型、`⇧⌘O` 转到文件、`⌘E` 最近文件、``⌃` `` 快捷切换、`⇧ ⇧` 随处搜索、`⌘F12` 文件结构）、非阻塞补全弹窗、内联重命名（`⇧F6`）、`Refactor This`（`⌃T`）及底部/右侧可拖拽停靠工具窗口 |
 | **运行与断点调试** | `.macidea/` 自动识别项目运行配置、main/单测/基准测试行级运行 Gutter、Go/Rust/Python 多语言断点调试（`dlv` / `lldb-dap` / `debugpy`）及子进程组完整回收 |
-| **搜索、Git、终端与数据库** | Rust 多语言符号与 Trigram 索引、安全事务替换、50,000 提交后端流式 Git 历史过滤 + 分支图 + 双栏 Diff/Blame/Worktree、SwiftTerm 原生终端与同步焦点交接、多数据库工作台 + `macidea-db-mcp` |
+| **搜索、Git、终端与数据库** | Rust 多语言符号与 `roaring`/Trigram/`nucleo-matcher` 索引、安全事务替换、50,000 提交后端流式 Git 历史过滤 + 分支图 + 文件级 Git/Blame/Diff/Worktree、SwiftTerm 原生终端与同步焦点交接、多数据库工作台（`sqlparser` AST 只读强校验）+ `macidea-db-mcp` |
 
 ### 实测性能基线
 
@@ -78,10 +78,11 @@
 
 ## 演进路线图
 
-- [x] **v0.1.0 首个公开版**：原生 macOS 工作台、Warm Tab Pool、默认轻量智能 + 按需 Precision LSP、Go / Rust / Python 独立原生插件包 + 声明式 JSON 语法扩展、T3 Code 风格 AI Agent 侧边栏（Antigravity ACP / Codex / Claude / Direct HTTP）、Git / 终端 / 数据库工作台，以及 macOS GitHub CI + 双架构 Tag 自动 Release 流水线。
-- [ ] **下一阶段 · 安全与数据可靠性批次**：数据库 sidecar/MCP 只读事务强保证、项目替换 Apply 前原文新鲜度强校验、重复打开路径保护（详见 [performance-optimization.md](./docs/architecture/performance-optimization.md)）。
-- [ ] **下一阶段 · 深度性能批次**：普通保存免全量重载 Git Log、Rust 轻量符号单趟 O(n) 扫描、LSP 空闲线程事件化降唤醒。
-- [ ] **规划中 · 第二梯队 Web 栈**：模块化 TypeScript / JavaScript / HTML / CSS 语言插件支持。
+- [x] **v0.1.0 首个公开版**：原生 macOS 工作台、Warm Tab Pool、默认轻量智能 + 按需 Precision LSP、Go / Rust / Python 独立原生插件包、T3 Code 风格 AI Agent 侧边栏、Git / 终端 / 数据库工作台，以及 macOS GitHub CI + 双架构 Tag 自动 Release 流水线。
+- [x] **安全加固、成熟 Rust 组件化与大文件虚拟化引擎**：`sqlparser` AST 与数据库层只读事务强保证、恢复外键连接池安全、项目替换 Apply 原文新鲜度校验；接入 `roaring`/`rayon`/`nucleo-matcher`/`memchr`/`syntect`/`jsonc-parser`/`saphyr-parser`/`roxmltree`/`toml_edit` 与 `Condvar`/`libc::poll` 消除空闲轮询；落地三级大文件引擎与 Rust `memmap2`+`ropey` 虚拟化视图（支持 20 MiB–2 GiB）。
+- [x] **工作台体验对齐、HTTP Client 与插件化多语言**：新增 Postman 级 Rust `HTTPSupport.bundle` 插件、13 个拆分后的独立声明式语言包、`comrak`+`syntect` 可拖拽 Markdown 预览与 JSON/JSONL/YAML/XML/TOML 离线引擎、GoLand 空编辑器 6 项快捷键/弹窗（`⌘O`/`⇧⌘O`/`⌘E`/``⌃` ``/`⇧ ⇧`/`⌘F12`）与可拖拽停靠工具窗口、纯英文宿主 + 零代码简体中文语言包插件（`dev.macidea.plugin.langpack-zh-hans`）。
+- [ ] **规划中 · 第二梯队 Web 栈与 Rust 深水区**：模块化 TypeScript / JavaScript / HTML / CSS 原生插件包、常驻 DB Sidecar 守护进程与 `imara-diff` 统一。
+- [ ] **暂缓 · 内联 AI 扩展能力**：编辑器内联 `⌘K` 流式编辑、`@symbol/@git` 上下文芯片、Ghost Text / NES 与 MCP Client。
 - [ ] **明确不做**：Windows 端构建、内置 JDK / JDTLS / Maven / Spring / MyBatis 框架集成，以及将原生 `NSTextView` 替换为 Monaco/Electron。
 
 ## 下载与安装
@@ -111,15 +112,15 @@ xattr -dr com.apple.quarantine /Applications/MacIDEA.app
 ```mermaid
 flowchart TB
     subgraph UI["macOS 原生工作台层 (SwiftUI / AppKit)"]
-        Editor["原生 NSTextView 编辑器 · Warm Tab Pool · 单趟词法高亮 · 折叠"]
-        Panels["工作台面板 · Project · Structure · Search · Git/Diff · Run/Debug · SwiftTerm · Go/Cargo · Database"]
+        Editor["原生 NSTextView + VirtualizedCodeView · Warm Pool · 单趟词法高亮 · 折叠"]
+        Panels["可拖拽停靠工具窗 · Project · Structure · Search · Git/Diff · Run/Debug · SwiftTerm · Go/Cargo · HTTP · Database"]
         AgentUI["右侧 AI Agent 工作台 · 原生流式 Markdown · Plan · Worktree · Diff 审查"]
     end
 
     subgraph Kernel["Swift 6 模块化应用内核"]
         AppModel["AppModel + Services + WorkspaceTextEditCoordinator (租约/新鲜度/共享 Undo)"]
         Modules["按需模块 · Workspace · LanguageIntelligence · Execution · Debug · Git · Search · LocalHistory · Terminal · Database · AIAgent · AIAssistance"]
-        Plugins["语言插件 · 官方原生 Bundle (Go / Rust / Python) + 声明式 JSON 语法扩展"]
+        Plugins["官方插件 (18) · 4 个原生 Bundle (Go / Rust / Python / HTTP) + 14 个声明式包 (13 语言语法 + 简体中文语言包)"]
     end
 
     subgraph Platform["macOS 平台适配层 (Platform/MacOS)"]
@@ -127,8 +128,8 @@ flowchart TB
     end
 
     subgraph Rust["Rust 确定性核心与独立 Helper"]
-        Core["macidea-core (静态库 · JSON C ABI) · 轻量智能引擎 · LSP 引擎 · Trigram 搜索 · Git 图谱/Diff · 本地历史"]
-        Helpers["独立子进程 · macidea-git-host · macidea-db-sidecar · macidea-db-mcp"]
+        Core["macidea-core (静态库 · JSON + 句柄 C ABI) · 轻量 LSP · memmap2/ropey · 结构化数据 · comrak+syntect · Roaring/Nucleo 搜索 · Git 图谱"]
+        Helpers["独立子进程 · macidea-git-host · macidea-db-sidecar · macidea-db-mcp · macidea-http-sidecar"]
     end
 
     UI --> AppModel
@@ -159,6 +160,7 @@ open dist/MacIDEA-arm64.app
 ./scripts/verify-service-boundaries.sh
 ./scripts/verify-module-boundaries.sh
 ./scripts/verify-shared-contracts.sh
+./scripts/verify-localization-usage.sh
 ./scripts/verify-official-plugins.sh
 ./scripts/verify-rust-core.sh
 ```

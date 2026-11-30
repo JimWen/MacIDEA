@@ -5,7 +5,7 @@ download and installation workflows.
 
 ## Normalized state
 
-Both products expose one logical state machine:
+The update coordinator exposes one logical state machine:
 
 `idle` → `checking` → `available` → `downloading` → `installing`
 
@@ -14,10 +14,9 @@ version enters `upToDate`. The normalized update information contains the
 current version, target version, release date, release notes, and release URL.
 
 The complete JSON shape is defined by
-[`update-v1.schema.json`](update-v1.schema.json). The platform feeds may keep
-their native wire formats: macOS needs architecture-specific DMG checksums and
-Windows needs the Tauri updater signature. Each platform adapter maps its feed
-to this normalized model.
+[`update-v1.schema.json`](update-v1.schema.json). The macOS feed carries
+architecture-specific DMG checksums (`arm64` and `x86_64`) mapped into this
+normalized model.
 
 ## Preferences
 

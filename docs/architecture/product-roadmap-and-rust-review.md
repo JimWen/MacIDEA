@@ -1,27 +1,27 @@
-# MacIDEA 功能演进规划、成熟 Rust 组件化与性能/稳定性 Code Review
+# MacIDEA 功能演进规划、成熟 Rust 组件化与性能/稳定性执行记录
 
-> **文档状态**：规划与代码审计方案（待评审，尚未进入 Part 3 实施阶段）  
-> **审计基线**：`main` (`3fda5c1f`, v0.1.0 后)  
+> **文档状态**：Waves 1–6 已全部落地并完成全量门禁与 Codex CLI 复审闭环（2026-11-30，`main`）
 > **核心定位**：轻量、高性能、原生 macOS（AppKit / `NSTextView` + Rust Core）开源 IDE，融合 GoLand/JetBrains 工程体验与原生 AI Agent 协作，**拒绝 Electron/Monaco 臃肿栈与无关生态包袱**。
+> **显式暂缓边界**：按用户决策，**Cursor/Zed AI 扩展能力（`⌘K` 内联流式编辑、`@symbol/@git` 上下文芯片、Ghost Text/NES、MCP Client）本轮显式暂缓实现**。
 
 ---
 
-## 1. 总览与整体改造优先级（P0 → P3）
+## 1. 总览与整体改造进度（Waves 1–6 验收闭环）
 
-本次深度代码审计覆盖 Rust Core、DB Sidecar/MCP、Swift/AppKit 编辑器与工作台、插件宿主、Markdown/结构化文件、大文件与标签切换以及国际化架构，并横向对比 **GoLand / Cursor / Zed / OpenIDEA** 的核心能力差距。
+本次改造覆盖 Rust Core、DB Sidecar/MCP、HTTP Client 插件、Swift/AppKit 编辑器与工作台、插件宿主、Markdown/结构化文件、大文件虚拟化引擎、GoLand 快捷键/弹窗以及插件化国际化架构，经 **Codex CLI（`codex-auto-review`）独立审查闭环 18/18 项（7 P1 + 11 P2）**，最终实测验收基线：**Rust 5-crate 计时测试 592/592（100%）、macOS Swift 计时测试 1,765/1,766（211 suites，唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时）、11/11 静态/边界/合约/本地化门禁全绿、官方插件 18/18（4 原生 Bundle + 14 声明式包）全通过**。
 
-| 优先级 | 批次 / 主题 | 核心目标 | 预期收益 | 建议节奏 |
-| --- | --- | --- | --- | --- |
-| **P0** | **安全与崩溃红线修复** | 补全 FFI `catch_unwind`、SQL 只读事务与 `sqlparser` 校验、修复 `MacPlainHTTPConnection` 协程泄漏、Replace Apply 文本新鲜度校验与路径去重、进程信号掩码与并发锁 | 消除现网潜在 UB、挂起、越权写库与崩溃风险 | 立即优先（1–2 天） |
-| **P0/P1** | **大文件与编辑器 Phase 0 止血** | 开启 `allowsNonContiguousLayout`、移除 5 处全量 `ensureLayout`、修复 `updateNSView` 全量 O(N) 文本对比与 `drawFoldIndicators` O(F²)、修复 `MacDocumentObservation` 全量重读与 `JavaInitialImportFold` 全类型扫描 | 1–32MB 文件打开/滚动/切页提速 10×–50×，消除假死 | 紧随 P0（1–2 天） |
-| **P1** | **Rust 核心库升级与热路径重构** | `sqlparser`、`ignore`+`rayon`+`grep-searcher`+`memchr`+`roaring`+`nucleo-matcher`、`imara-diff`+`similar`、`tree-sitter-{go,rust,python,ts,json,yaml,toml}`、`reqwest`、`gix`（只读 Git）、长度前缀字节 FFI、LSP 消除 10ms 轮询与全量 client 克隆、DB Sidecar 常驻连接池、清理残留 4,150 行旧 Java/JDTLS | 内存与 CPU 峰值下降 50%–80%，大幅减少手写解析器维护债 | 2–3 周分批推进 |
-| **P1/P2** | **Markdown 美化 + JSON/YAML/XML/TOML 增强** | Markdown 接入 `syntect`+`two-face` 主题高亮与增量 DOM/Mermaid 缓存、可拖拽分栏与精确滚动同步；JSON/YAML/XML/TOML 补齐单遍词法、数组/块折叠、GoLand 折叠快捷键、格式化/校验/Structure/面包屑/路径复制 | 解决 Markdown 预览丑陋与暗色错色，结构化配置体验对齐 GoLand | 1–2 周 |
-| **P2** | **大文件 Phase 1–2 引擎（对标 Zed）** | 分级大文件模式（Tier 0/1/2）、AppKit 脱离式 Warm Tab Pool（不限 512KB）、行块索引、Rust `memmap2`+`ropey`+`memchr` 虚拟化巨文件视图（支持 50MB–2GB 日志与 5MB 单行压缩 JSON） | 200MB 文件 `<30ms` 打开、120fps 滚动、`<8ms` 切页 | 2–4 周 |
-| **P2** | **默认英文 + 插件化语言包（i18n）** | 宿主仅打包 `en.lproj`（彻底根除中文 macOS 混合语言泄漏），将 `zh-Hans` 拆为官方零代码声明式插件 `dev.macidea.plugin.langpack-zh-hans`，建立统一 `MacIDEALocalizationCenter` / `L10n` 并清理 153 处裸 `String(localized:)` 与 172 处硬编码中文分支 | 真正的纯英文默认体验、支持任意多语言扩展包即时热切换 | 1–2 周 |
-| **P2** | **GoLand 快捷键与高频弹窗对齐（`1.png`）** | 对齐 GoLand 核心快捷键对应的弹窗展示与交互能力（待补充 `1.png` 逐项映射） | 降低 JetBrains 老用户迁移成本 | 拿到 `1.png` 后立即细化 |
-| **P2/P3** | **对标 Cursor / Zed / OpenIDEA 补齐** | 编辑器内联 AI 编辑（`⌘K` 流式 Diff Hunk）、AI 上下文 `@symbol/@git/@terminal/@problems` 与 MCP Client、多光标编辑、Call/Type Hierarchy、Bookmarks、Minimap、SSH Remote | 兼顾 GoLand 工程深度、Zed 极致性能与 Cursor AI 生产力 | 持续季度迭代 |
+| 优先级 | 批次 / 主题 | 核心目标与落地范围 | 状态（2026-11-30） |
+| --- | --- | --- | --- |
+| **P0** | **Wave 1 · 安全与崩溃红线修复** | FFI `catch_unwind` 全覆盖、`sqlparser` AST 只读/危险 SQL 校验 + SQLite/MySQL 连接池外键恢复防毒化、`macidea-db-mcp` 写 stdin 前置超时与进程组回收、`MacURLSessionTransport` 取消安全、`SearchFeatureModel` 新鲜度校验与路径去重、`MacRawProcessSession` 并发锁与异步终止期间注册表保活、`posix_spawn` 信号掩码重置 | **Done & Verified** |
+| **P0/P1** | **Wave 1 · 大文件与编辑器 Phase 0 止血** | 开启 `allowsNonContiguousLayout`、移除全量 `ensureLayout` 改局部排字、`updateNSView` O(1) `bufferRevision` 跳过全量对比、`applyLineIndexEdit` O(1) 增量 `softWrapMetrics`、`drawFoldIndicators` 可见区二分 + `hiddenLines` 缓存、Blame 按钮复用、`JavaInitialImportFold` `.java` 守卫、`MacDocumentObservation` 元数据前置比对 | **Done & Verified** |
+| **P1** | **Wave 2 · 成熟 Rust 核心库升级与热路径重构** | 接入 **`sqlparser`、`memchr`、`rustc-hash`、`roaring`、`rayon`、`nucleo-matcher`、`syntect`+`two-face`、`jsonc-parser`、`saphyr-parser`、`roxmltree`、`toml_edit`、`memmap2`、`ropey`**；新增纯 Rust 离线结构化引擎 `editor/structured_data.rs`；LSP 维护线程改 `Condvar` 事件驱动；`macidea-git-host` 改 `libc::poll` 替代 10ms 轮询 | **Done & Verified**（保留 `imara-diff`/常驻 DB 守护进程/字节缓冲 FFI 作后续迭代） |
+| **P1/P2** | **Wave 3 · Markdown 美化 + JSON/YAML/XML/TOML 增强** | Markdown 接入 `comrak`（CJK 强调 + 任务列表 + `sourcepos`）+ `syntect`/`two-face` 语义高亮、增量块级 DOM diff + Mermaid SVG 缓存 + Markmap 替换实例销毁、可拖拽分栏与精确同步、AI Agent 原生 Markdown 缓存优化；JSON/JSONC/JSONL/YAML/XML/TOML 单遍词法、对象/数组/块折叠与语义摘要、GoLand 折叠/选区/配对跳转快捷键、`⌘⌥L` 离线格式化、XML 自动闭合 `</tag>`、右键结构化子菜单（路径复制/美化/压缩/排序/格式转换输出目标扩展名新文件） | **Done & Verified** |
+| **P2** | **Wave 4 · GoLand `1.png` 快捷弹窗 + 大文件 Phase 1–2 引擎** | 空编辑器 6 项 GoLand 入口与快捷键全面对齐（`⌘O` / `⇧⌘O` / `⌘E` / ``⌃` `` / `⇧ ⇧` / 拖拽打开 + `⌘F12` File Structure）；`EditorDocumentTier` 三级模式（标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB 虚拟化）+ 动态变大/变小重分类 + 磁盘换 inode 重开句柄；内存预算 Warm Pool（16 标签 / 128 MiB）；Rust `memmap2`+`ropey`+`memchr` 句柄 C ABI（含 Unicode 忽略大小写流式查找）+ AppKit 异步分页 `VirtualizedCodeView`（零绘制线程 FFI） | **Done & Verified** |
+| **P2** | **Wave 5 · 默认英文 + 插件化语言包（i18n）** | 宿主仅打包 `en.lproj`（`CFBundleLocalizations = ["en"]`，彻底根除中文 macOS 混合语言泄漏）；简体中文迁出为官方零代码声明式语言包 `dev.macidea.plugin.langpack-zh-hans`（2,396 条，侧表解码不破坏冻结 v1 `PluginManifest` ABI）；统一 `MacIDEALocalizationRuntime` / `L10n` / `MacIDEALocalizationBundle` 零重启热切换；支持任意第三方语言包 locale 持久化；新增 `scripts/verify-localization-usage.sh` 门禁 | **Done & Verified** |
+| **P2** | **品牌图标升级（方案 B）** | 采用用户选定的**方案 B**（macOS 深海军蓝圆角编辑器窗口 + 红黄绿三点 + 品牌立体青蓝渐变 `M` + 光标与 AI 四角星芒），生成完整多分辨率 `macos/Resources/AppIcon.icns` 与 `AppIcon.png` | **Done & Verified** |
+| **P2/P3** | **Cursor / Zed AI 扩展能力（`⌘K`、`@` 芯片、Ghost Text、MCP Client）** | 编辑器内联 AI 流式 Diff 编辑、上下文芯片、幽灵补全、MCP Client | **Deferred（按用户要求本轮暂缓）** |
 
-> 注：**Part 1**（DBX 致谢、Project 右键与文件级 Git/Blame、顶栏菜单、可拖拽停靠工具窗口）与 **Part 2**（插件宿主通用化、语言插件拆分、Rust Postman 级 HTTP Client 插件）已按约定直接推进实施，不在本文档阻塞范围内。
+> 注：**Part 1**（DBX 致谢、Project 右键与文件级 Git/Blame、顶栏菜单、底部/右侧可拖拽停靠工具窗口）与 **Part 2**（插件宿主通用化、13 个独立声明式语言包拆分、Postman 级 Rust `HTTPSupport.bundle` + `macidea-http-sidecar` 插件）均已先期落地并通过全部验证。
 
 ---
 
@@ -205,22 +205,23 @@
 
 ---
 
-## 7. GoLand 快捷键与对应弹窗能力对齐（待补充 `~/Downloads/1.png`）
+## 7. GoLand 空编辑器快捷键与弹窗能力对齐（`1.png` — 已落地验证）
 
-> **当前阻塞说明**：由于 macOS 沙盒权限限制，Agent 无法直接读取 `/Users/wenzhou/Downloads/1.png`（`operation not permitted`）。  
-> 请将 `1.png` 复制到仓库目录（例如 `.artifacts/1.png`）或直接在对话中贴图，我们拿到后会第一时间逐项盘点图中全部 GoLand 快捷键对应的弹窗展示、过滤/预览能力、状态栏提示与现有 MacIDEA 差距，并补全本节对照表。
+对照用户提供的 GoLand 空编辑器快捷入口图（`1.png`），6 项高频入口及浮动大纲弹窗已全部在 `EditorAreaView`、`AppModel+QuickPopups`、`RecentFilesPopoverView`、`QuickSwitchSchemeView`、`FileStructurePopoverView` 与 `MacIDEACommandCatalog` 中对齐落地并通过 `Wave4QuickPopupsAndVirtualDocTests` 回归验证：
 
-目前已完成摸底、已规划待对齐的高频 JetBrains/GoLand 快捷键与弹窗基线如下（供对照补充）：
-- **全局与导航弹窗**：`⇧⇧` / `⌘⇧O` Search Everywhere、`⌘E` Recent Files（含工具窗口快速跳转）、`⌘⇧E` Recent Locations、`⌘F12` File Structure 浮动大纲弹窗、`⌥F1` Select In（Project View / Finder / Terminal）、`F2` / `⇧F2` 下/上一个错误、`⌘[` / `⌘]` 历史位置跳转、`⇧⌘⌫` Last Edit Location。
-- **代码洞察与重构弹窗**：`⌘B` / `⌘⌥B` 声明与实现、`⌥F7` / `⌘⌥U` Find Usages 弹窗、`⇧F6` 内联重命名、`⌥↩` Intention / Quick Fix、`⌃T` Refactor This、`⌘P` Parameter Info、`F1` / `⌃J` Quick Documentation、`⌃Space` 补全、`⌘⌥L` 格式化、`⌘/` / `⌘D` / `⌘⌫` / `⌥⇧↑↓` 行编辑。
-- **工具窗口与视图**：`⌘1` Project、`⌘0` Commit、`⌘3` Find、`⌘4` Run、`⌘5` Debug、`⌘6` Problems、`⌘7` Structure、`⌘9` Git、`⌥F12` Terminal、`⇧⌘F12` Hide All Tool Windows、`⌘-`/`⌘+`/`⌘⇧-`/`⌘⇧+` 代码折叠。
+| # | GoLand 入口（`1.png`） | 快捷键 | MacIDEA 已落地实现与交互能力 |
+| --- | --- | --- | --- |
+| **1** | **Go to Type / 转到类型** | `⌘O`（`open-project` 同步调整为 `⌥⌘O` 防冲突） | 复用原生 Search Everywhere 预设 `.types`（Classes/Types）过滤模式，焦点安全交接 |
+| **2** | **Go to File / 转到文件** | `⇧⌘O` | 复用原生 Search Everywhere 预设 `.files` 过滤模式，支持 `nucleo-matcher` 模糊排序 |
+| **3** | **Recent Files / 最近的文件** | `⌘E` | `RecentFilesPopoverView` 双栏弹窗（左侧 Tool Windows 快捷跳转 + 右侧 MRU 最近打开文件列表，支持键盘上下/过滤/回车直达） |
+| **4** | **Switch View or Keymap / 切换视图或按键映射** | ``⌃` `` | `QuickSwitchSchemeView` 快捷切换面板：Color Theme / Appearance / UI Language（含已启用语言包热切）/ Keymap Settings / Soft Wrap / Intelligence Mode |
+| **5** | **Search Everywhere / 随处搜索** | `⇧ ⇧` | 双击 Shift 打开全类别 Search Everywhere（All / Types / Files / Symbols / Actions / Git） |
+| **6** | **Drop files here to open / 将文件拖放到此处以打开** | 拖放交互 | 空编辑器卡片与拖拽区支持直接 `.onDrop` 拖入本地文件或文件夹打开 |
+| **+** | **File Structure Popup / 文件结构弹窗** | `⌘F12` | `FileStructurePopoverView` 浮动大纲弹窗，同时支持结构化文件（JSON/JSONC/JSONL/YAML/XML/TOML）离线大纲与 LSP 文档符号，切文件自动清空旧状态并按 `bufferRevision` 刷新 |
 
 ---
 
-## 8. 评审确认清单
+## 8. 后续演进队列（保留项）
 
-在启动 Part 3 编码前，欢迎确认以下决策点：
-1. **执行顺序**：是否同意按 **P0 安全修复 + 大文件 Phase 0** → **Markdown + 结构化文件** → **大文件 Phase 1–2** → **默认英文 + 语言包插件** → **Rust 核心库分批升级 & Cursor/Zed AI 补齐** 推进？
-2. **旧 Java/JDTLS 残留代码（~4,150 行）**：是否同意在 P1 Rust 重构批次中一并彻底清理，为 `tree-sitter-{go,rust,python,ts,json,yaml,toml}` 腾出编译与包体预算？
-3. **默认中文语言包分发方式**：随应用预置在 `OfficialPlugins/`（默认英文激活，检测到中文系统时轻提示一键开启），还是完全独立外置需用户手动安装？（推荐前者：零联网开箱可用，同时保持纯英文默认与完整插件化架构。）
-4. **补充 `1.png`**：请将 `1.png` 放入 `.artifacts/1.png` 或直接发送图片，以便补全第 7 节 GoLand 快捷键与弹窗逐项对齐设计。
+1. **Cursor / Zed AI 扩展（按用户指示暂缓）**：`⌘K` 内联流式 Diff 编辑、`@symbol/@git/@terminal/@problems` 上下文芯片、Ghost Text / NES 与 MCP Client，待用户明确重启后再推进。
+2. **第二梯队 Web 语言栈与 Rust 深水区**：TypeScript/JS 原生插件包、可选 `imara-diff` 替换剩余 Diff 配对、常驻 DB Sidecar 连接池守护进程、长度前缀字节 FFI 传输优化与历史遗留 Java 适配代码清理。

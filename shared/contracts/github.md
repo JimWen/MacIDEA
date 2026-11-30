@@ -1,8 +1,8 @@
 # GitHub Integration Contract
 
 MacIDEA connects a GitHub identity directly; it does not require or create a
-MacIDEA account. macOS currently implements the platform adapters. A future
-Windows implementation consumes the same Rust Core JSON commands.
+MacIDEA account. macOS implements the platform adapters consuming the shared
+Rust Core JSON commands.
 
 ## Ownership
 

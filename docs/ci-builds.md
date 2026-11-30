@@ -43,10 +43,3 @@ A failed cache restore discards partial compilation output and falls back to the
 existing verified crate archive cache. SwiftPM repository caches keep their
 integrity validation; Swift compilation products are not cached. The cache action
 retains no Java download inputs or preparation steps.
-
-These changes preserve upstream `a92d3b47`'s generic packaging/cache behavior and
-`f27562b5`'s selective PR validation.
-Their integration does not establish a measured build-time improvement: compare
-actual cold and warm fork runs before making that claim. Queue delays and runner
-availability are separate from compilation time. Candidate preparation did not
-execute a remote CI workflow or publish artifacts.

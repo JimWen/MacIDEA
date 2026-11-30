@@ -8,7 +8,7 @@
 - [Product Roadmap & Rust Core Review](architecture/product-roadmap-and-rust-review.md) — Prioritized P0–P3 evolution plan, mature Rust crate upgrade review, Markdown & structured format enhancements, large-file engine design, and pluggable i18n language packs.
 - [macOS Service Boundaries](architecture/mac-service-boundaries.md) — Layer separation between `Core/`, `Services/`, `Platform/MacOS/`, and SwiftUI/AppKit views.
 - [Module Runtime](architecture/module-runtime.md) — On-demand feature module lifecycle (`activate` / `sleep` / `shutdown`).
-- [Plugin Architecture](architecture/plugin-architecture.md) — Official native `.bundle` language plugins (`GoSupport`, `RustSupport`, `PythonSupport`) and zero-code declarative JSON syntax extensions.
+- [Plugin Architecture](architecture/plugin-architecture.md) — Official signed native `.bundle` plugins (`GoSupport`, `RustSupport`, `PythonSupport`, `HTTPSupport` + `macidea-http-sidecar`) and zero-code declarative JSON syntax & localization language packs (`14` packs including `dev.macidea.plugin.langpack-zh-hans`).
 - [macOS Rust Core Linking](architecture/macos-rust-linking.md) — Strong static linking (`libmacidea_core.a`) and verification contract.
 
 ## Feature Architecture & Design

@@ -56,13 +56,21 @@ MacIDEA 的语言支持遵循严格的**三层解耦边界**，确保 Go、Rust�
 | **配置边界（Declarative Config）** | `plugin.json`（含 `metadata` 与 `languageSupports[].syntaxProfilePath`）+ `Resources/syntax.json`（声明式 `LanguageSyntaxProfile`）；支持 `entrypoint.kind = "declarative"`（`modules: []`，零 Swift 代码、零 Bundle 编译、无需重启即生效） | `PluginManifestValidator` 与 `rust/macidea-core/src/plugins/mod.rs` 双向校验相对路径与 schema；启动与开关同步刷新 `LanguageSyntaxProfileRegistry`，禁用官方语言插件后回退至通用词法 |
 | **渲染边界（Rendering）** | 宿主 UI（`PluginManagementView`、`WorkbenchModuleUIRegistry`、`SettingsView`、`ExternalLibrariesSidebarSection`、`RunnableGutterMenu`）仅读取 `PluginManifest.metadata`、`ModuleContribution` 与 `isLanguageSupportEnabled(languageID:)` 门控，不在宿主写具体语言实现 | 官方独立 Bundle 与声明式语言包在 Plugins 面板顶层 **Official Language Bundles** 分组直接展示（带 `Bundle` / `Config` 徽标与能力清单），不再折叠隐藏；禁用后对应语言设置页、外部库与 Gutter 运行图标同步隐藏 |
 
-### 官方独立语言 Bundle 对标矩阵
+### 官方原生 Bundle 与声明式扩展矩阵（共 18 个官方包）
 
-| 独立 Bundle | `plugin.json` ID | 导出模块与能力 | 声明式语法配置 | 右侧工具窗 Contribution |
+#### 1. 官方签名原生 Bundle（4 个，`entrypoint.kind = "nativeBundle"`）
+
+| 独立 Bundle | `plugin.json` ID | 导出模块与能力 | 声明式资源 / Helper | 右侧工具窗 Contribution |
 | --- | --- | --- | --- | --- |
 | `GoSupport.bundle` | `dev.macidea.plugin.go-support` | `LSP (gopls + ui.semanticTokens)` · `Run (go run)` · `Test (go test)` · `Debug (dlv)` · `Project Tools (go list/mod)` | `Resources/syntax.json` | `Go Tools` (`go.project`) |
 | `RustSupport.bundle` | `dev.macidea.plugin.rust-support` | `LSP (rust-analyzer)` · `Run (cargo run)` · `Test (cargo test)` · `Debug (lldb-dap)` · `Project Tools (cargo metadata)` | `Resources/syntax.json` | `Cargo` (`cargo.project`) |
 | `PythonSupport.bundle` | `dev.macidea.plugin.python-support` | `LSP (basedpyright/pyright)` · `Run (python)` · `Test (pytest)` · `Debug (debugpy)` | `Resources/syntax.json` | — |
+| `HTTPSupport.bundle` | `dev.macidea.plugin.http-client` | `HTTP Client`（集合 / 环境 / 鉴权 / Headers / Body / 响应检查） | `bin/macidea-http-sidecar` | `HTTP Client` (`http.client`) |
+
+#### 2. 官方零代码声明式扩展包（14 个，`entrypoint.kind = "declarative"`，`modules: []`）
+
+- **13 个独立语言语法包**（各自独立展示与按需开关）：`css-support`、`dockerfile-support`、`graphql-support`、`html-support`、`json-support`、`markdown-support`、`protobuf-support`、`sql-support`、`svelte-support`、`terraform-support`、`toml-support`、`vue-support`、`xml-support`。
+- **1 个官方国际化语言包**（`metadata.category = "language-pack"`）：`ChineseSimplifiedLanguagePack`（ID：`dev.macidea.plugin.langpack-zh-hans`，2,396 条 `Resources/messages.json` 译文），支持在 **Plugins → Language Packs** 与 **Settings → Appearance → Language** 中零重启热切换；为保护冻结的 v1 `.bundle` ABI，语言包扩展元数据通过侧表结构 `PluginLanguagePackEnvelope` 独立解码，**禁止向 `PluginManifest` 结构追加存储属性**。
 
 > TypeScript / Node.js 暂保持内置轻量配置，待后续单独评估是否抽离为独立 Bundle。
 

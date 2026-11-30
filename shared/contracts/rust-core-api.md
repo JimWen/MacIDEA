@@ -1708,3 +1708,36 @@ existing shared edit transaction owns disk rollback and undo. Menu Save All,
 window close, run/debug preparation, and application/update termination await
 persistence and recheck their current owners before proceeding. Native editor
 buffers require no remote-editor synchronization barrier.
+
+## Offline structured-data engine (`editor.structuredInspect` / `editor.structuredTransform`)
+
+`editor.structuredInspect` accepts `{ path, source, line, utf16Column }` for
+JSON / JSONC / JSON5 / JSONL (NDJSON), YAML, XML, and TOML buffers. Powered by
+`jsonc-parser`, `saphyr-parser`, `roxmltree`, and `toml_edit`, it returns
+`{ format, diagnostics, outline, pathAtCursor, selectionStack, matchingTagRange }`
+offline without starting an LSP server. JSONL/NDJSON is inspected per
+non-empty line record (`$[i]`). `editor.foldRegions` delegates structured files
+to the same parser layer and populates optional semantic `summary` labels
+(such as `{ 6 keys }`, `[ 18 items ]`, or `<tag … N lines>`).
+
+`editor.structuredTransform` accepts `{ path, source, action, indentWidth? }`
+where `action` is `format`, `minify`, `sortKeys`, `toJson`, `toYaml`, or
+`toToml`. It returns `{ text, targetExtension? }`. When a conversion returns a
+different `targetExtension`, the host writes a non-colliding sibling file with
+that extension rather than overwriting the source buffer with mismatched syntax.
+
+## Virtualized large-file handle C ABI (`macidea_vdoc_*`)
+
+Files exceeding the native editor threshold (> 20 MiB up to 2 GiB) bypass
+JSON-encoded full-buffer reads via handle-based `extern "C"` functions wrapped
+in `std::panic::catch_unwind` and backed by `memmap2` + `memchr` + lazy
+`ropey::Rope`:
+
+- `macidea_vdoc_open(path)` → `{ ok, data: { handle, byteLength, lineCount, maxSampledLineBytes, isReadOnly, isBinary } }`
+- `macidea_vdoc_read_lines(handle, start_line, line_count, max_chars_per_line)` → bounded UTF-8 clipped lines page (`text`, `fullByteLength`, `truncated`)
+- `macidea_vdoc_find(handle, query, case_sensitive, max_matches, start_offset)` → streaming matches (`byteOffset`, `line`, `column`, `matchByteLength`, `preview`, `truncated`) with SIMD ASCII and full Unicode case-insensitive search
+- `macidea_vdoc_edit(handle, start_byte, end_byte, replacement)` → lazy promotion to `ropey::Rope` with updated `lineCount`
+- `macidea_vdoc_close(handle)` → releases mapping/rope handle and returns `1` when closed, `0` otherwise.
+
+Callers free returned JSON strings via `macidea_core_free_string` and must keep
+page reads off the UI drawing thread.

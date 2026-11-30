@@ -29,19 +29,30 @@ lightweight high-performance open-source IDE with native AI Agent collaboration.
 - Ship macOS only. Do not add Windows targets, plugins, resources, build
   dependencies, or Windows CI jobs. Keep Rust Core contracts deterministic and
   cleanly separated from platform adapters.
-- Prioritize **Go, Rust, and Python** as Tier-1 languages via separate signed
-  official native bundles (`GoSupport`, `RustSupport`, `PythonSupport`) plus
-  zero-code declarative JSON syntax plugins, with Web stack (TS/JS/HTML/CSS)
-  planned as Tier 2. Exclude Java framework/JDK/JDTLS/Maven/Spring/MyBatis
-  packaging and unrelated external integrations.
-- Retain the native AppKit/`NSTextView` editor with Warm Tab Pool and
-  single-pass syntax lexing; do not migrate the editor to Monaco or Electron.
+- Prioritize **Go, Rust, and Python** as Tier-1 languages plus Postman-grade
+  **HTTP Client** via separate signed official native bundles (`GoSupport`,
+  `RustSupport`, `PythonSupport`, `HTTPSupport`), paired with zero-code
+  declarative JSON syntax & localization packs (`13` syntax packs +
+  `ChineseSimplifiedLanguagePack`), with Web stack (TS/JS/HTML/CSS) planned as
+  Tier 2. Exclude Java framework/JDK/JDTLS/Maven/Spring/MyBatis packaging and
+  unrelated external integrations.
+- Ship **English (`en.lproj`) as the sole built-in host localization**
+  (`CFBundleLocalizations = ["en"]`). Deliver additional UI languages exclusively
+  as declarative Language Pack plugins (`category: "language-pack"`) loaded at
+  runtime through `MacIDEALocalizationRuntime` / `L10n` with zero-restart hot
+  switching.
+- Retain the native AppKit/`NSTextView` editor with memory-budgeted Warm Tab
+  Pool (16 tabs / 128 MiB), 3-tier large-file engine (`EditorDocumentTier`:
+  standard / fast-native / Rust `memmap2`+`ropey`+`memchr` virtualized viewer),
+  and single-pass syntax lexing; do not migrate the editor to Monaco or
+  Electron.
 - Preserve module ownership, mutation leases, document freshness checks,
   transactional project-wide replacement Apply with exclusions, shared
   Undo/Redo, disk compensation, and native AI Agent workflows.
-- Always run affected and full verification gates before releasing or replacing
-  the local `/Applications/MacIDEA.app`, verifying build identity, codesign,
-  rollback safety, and clean process teardown.
+- Always run affected and full verification gates plus independent Codex CLI
+  review (`codex review --uncommitted -c model="codex-auto-review"`) before
+  releasing or replacing `/Applications/MacIDEA.app`, verifying build identity,
+  codesign, rollback safety, and clean process teardown.
 
 `CLAUDE.md` summarizes the same scope and points here for the full rules.
 
@@ -102,13 +113,16 @@ these rules to every non-trivial fix, refactor, or feature batch:
 ### 1. Architecture, Performance & Concurrency Guardrails
 
 - **Enforce strict layer ownership**: keep SwiftUI/AppKit out of `Core/`,
-  `Services/`, `Application/`, `MacIDEACoreContracts`, and `MacIDEA*Module`; keep
-  macOS platform adapters in `macos/Sources/MacIDEA/Platform/MacOS/`; keep
-  deterministic cross-platform logic in `rust/macidea-core/`; keep DB sidecar
-  runtime logic in `rust/macidea-db-sidecar/` & `rust/macidea-db-mcp/`; keep
-  official external language bundles in `Plugins/mac/Official/`. Validate with
-  `./scripts/verify-service-boundaries.sh` and
-  `./scripts/verify-module-boundaries.sh`.
+  `Services/`, `Application/`, `MacIDEACoreContracts`, and `MacIDEA*Module`;
+  keep `FileManager.default` out of `Models/` (use `services.fileOperations` /
+  `services.fileStorage`); keep macOS platform adapters in
+  `macos/Sources/MacIDEA/Platform/MacOS/`; keep deterministic cross-platform
+  logic in `rust/macidea-core/`; keep helper sidecars in
+  `rust/macidea-db-sidecar/`, `rust/macidea-db-mcp/`, `rust/macidea-git-host/`,
+  and `rust/macidea-http-sidecar/`; keep official external plugins in
+  `Plugins/mac/Official/`. Validate with `./scripts/verify-service-boundaries.sh`,
+  `./scripts/verify-module-boundaries.sh`, and
+  `./scripts/verify-localization-usage.sh`.
 - **Zero hot-path O(N²), redundant redraw, or unbounded work debt**:
   - Prefer single-pass lexing/scanning over overlapping multi-pass regexes for
     syntax highlighting and SQL analysis.
@@ -188,64 +202,86 @@ its regression tests intact:
    before reporting auto-stash conflicts; propagate non-zero `git diff` exit
    codes; inject `GIT_EDITOR=true` on `--continue`; parse `git blame --porcelain`
    content after the leading `\t` with 40/64-char hex OID validation.
-9. **Database sidecar correctness & tunnel safety**: decode SQLite/`AnyRow`
-   cells by runtime value type (never `<unsupported>` on expression columns);
-   escape MySQL backslashes and format decimals verbatim in SQL exports; emit
-   `IS NULL` for null mutation keys; strip comments/strings before dangerous-SQL
-   checks; roll back SQL Server transactions on error; reap `SshTunnel` in
-   `Drop`.
-10. **Native `NSTextView`, UTF-16 & localization invariants**: preserve native
-    `UndoManager` across editor lifetimes (call `breakUndoCoalescing()` +
-    `breakNativeEditCoalescing` on pooled tab deactivation), never split UTF-16
-    surrogate pairs in caret/selection/edit offsets, keep `EditorChromeModel`
-    silent on no-op resets, defer IME marked text in `MacReturnKeyMonitor`, and
-    add both `en.lproj` and `zh-Hans.lproj` `Localizable.strings` entries for
-    every command added to `MacIDEACommandCatalog` (enforced by
-    `AppLocalizationTests`).
-11. **Rust FFI safety, SIGPIPE, symlink walks & frozen v1 plugin ABI**: wrap
-    every `extern "C"` FFI entry in `std::panic::catch_unwind`; set
-    `F_SETNOSIGPIPE` on macOS LSP child `stdin` pipes; use `entry.file_type()`
+9. **Database sidecar correctness, SQL AST & tunnel safety**: decode
+   SQLite/`AnyRow` cells by runtime value type (never `<unsupported>` on
+   expression columns); validate SQL statements via `sqlparser` AST (not
+   fragile hand-rolled regexes) and enforce DB-level read-only transactions on
+   query endpoints; restore SQLite `PRAGMA foreign_keys=ON` and MySQL
+   `SET FOREIGN_KEY_CHECKS=1` on every restore exit path (closing poisoned
+   pooled connections if restoration fails); start `macidea-db-mcp` sidecar
+   deadlines before writing `stdin` payloads; escape MySQL backslashes and
+   format decimals verbatim in SQL exports; emit `IS NULL` for null mutation
+   keys; roll back SQL Server transactions on error; reap `SshTunnel` in `Drop`.
+10. **Native `NSTextView`, large-file tiering, UTF-16 & pluggable i18n
+    invariants**: preserve native `UndoManager` across editor lifetimes (call
+    `breakUndoCoalescing()` + `breakNativeEditCoalescing` on pooled tab
+    deactivation); never split UTF-16 surrogate pairs; keep `EditorChromeModel`
+    silent on no-op resets; defer IME marked text in `MacReturnKeyMonitor`;
+    update `softWrapMetrics` incrementally on single-line edits without full
+    buffer rescans; keep `VirtualizedCodeView` Rust FFI page reads off
+    AppKit `draw(_:)` and reclassify `EditorDocument.documentTier` on mutations
+    and disk inode swaps; keep host `en.lproj` only (`zh-Hans` lives in
+    `Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json`),
+    preserve arbitrary BCP-47 locales in `AppSettings.selectedLanguageID`, and
+    add both English (`en.lproj`) and official Chinese pack entries for every
+    `MacIDEACommandCatalog` command (enforced by `AppLocalizationTests` &
+    `./scripts/verify-localization-usage.sh`).
+11. **Rust FFI safety, SIGPIPE, symlink walks, process registry & frozen v1
+    plugin ABI**: wrap every `extern "C"` FFI entry (including
+    `macidea_core_git_askpass` and `macidea_vdoc_*`) in
+    `std::panic::catch_unwind`; set `F_SETNOSIGPIPE` on macOS child `stdin`
+    pipes and reset child signals via `POSIX_SPAWN_SETSIGMASK | SETSIGDEF`; keep
+    stopped `MacRawProcessSession` tokens registered in `ManagedProcessRegistry`
+    until asynchronous termination cleanup finishes; use `entry.file_type()`
     (never `path.is_dir()`) and skip unreadable dirs in recursive Rust walks;
-    never add stored properties to frozen v1 structs returned by value across
-    `.bundle` boundaries (`LanguageServerExtensionConfiguration`,
-    `LanguageSyntaxProfile`—extend via opt-in protocols or side tables). See
+    **never add stored properties to frozen v1 structs crossing `.bundle`
+    boundaries (`PluginManifest`, `LanguageServerExtensionConfiguration`,
+    `LanguageSyntaxProfile`)**—extend exclusively via opt-in protocols or
+    side-table decoders (`PluginLanguagePackEnvelope`,
+    `LanguageSyntaxEnrichment`). See
     `docs/architecture/engineering-principles.md` for full Rust/Swift rules.
 
 ### 3. Multi-Dimensional Verification Gates & Acceptance Baseline
 
 For any significant functional, concurrency, protocol, search, Git, debug, or
 database change, do not declare completion from a narrow unit filter alone. Run
-the full applicable verification matrix and iterate red → green until all gates
-pass:
+independent Codex CLI review (`codex review --uncommitted -c model="codex-auto-review"`)
+plus the full applicable verification matrix and iterate red → green until all
+gates pass:
 
-1. **Static, contract & boundary gates (must be 0 errors/warnings)**:
+1. **Static, contract, boundary & localization gates (11 gates, must be 0 errors)**:
    - `cargo fmt --manifest-path rust/Cargo.toml --all --check`
    - `./scripts/verify-rust-core-comments.sh` & `./scripts/verify-rust-core-layout.sh`
    - `./scripts/verify-service-boundaries.sh` & `./scripts/verify-module-boundaries.sh`
-   - `./scripts/verify-shared-contracts.sh`
+   - `./scripts/verify-shared-contracts.sh` & `./scripts/verify-localization-usage.sh`
    - `./.agents/skills/write-stable-tests/scripts/verify-test-stability.sh`
    - `./scripts/verify-core.sh`, `./scripts/verify-git-graph.sh`,
      `./scripts/verify-official-plugins.sh`
    - `git diff --check`
-2. **Full timed test suites (baseline as of 2026-11-27, branch `feat/t3code-ai-agent`)**:
-   - **Rust workspace timed suites** (`run-rust-tests-with-timing.mjs`):
-     **577/577** (`macidea-core` 548, `macidea-db-sidecar` 19, `macidea-db-mcp` 4,
-     `macidea-git-host` 6).
+2. **Full timed test suites (verified baseline as of 2026-11-30, branch `main`)**:
+   - **Rust workspace timed suites** (`run-rust-tests-with-timing.mjs` across all
+     5 workspace crates): **592/592** (`macidea-core` 556, `macidea-db-sidecar`
+     20, `macidea-db-mcp` 5, `macidea-git-host` 6, `macidea-http-sidecar` 5).
    - **macOS full Swift timed suite** (`test-stability-macos.sh` with
-     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,741/1,742** across 207
+     `SDKROOT=MacOSX26.5.sdk`, `MACIDEA_SWIFT_BUILD_SYSTEM=native`,
+     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,765/1,766** across **211**
      suites (sole failure: pre-existing macOS 27.0 beta `hdiutil` >10s fixture
      timeout in `StableRollbackTests`).
-   - **Official native plugins** (`./scripts/verify-official-plugins.sh`):
-     **3/3** (`GoSupport.bundle`, `RustSupport.bundle`, `PythonSupport.bundle`
-     Run/LSP/Debug/Syntax + shutdown isolation).
+   - **Official plugins** (`./scripts/verify-official-plugins.sh`): **18/18**
+     (**4** signed native bundles: `GoSupport.bundle`, `RustSupport.bundle`,
+     `PythonSupport.bundle`, `HTTPSupport.bundle` + `macidea-http-sidecar`; plus
+     **14** zero-code declarative packs: 13 language syntax packs and
+     `dev.macidea.plugin.langpack-zh-hans` with 2,396 messages).
    - **Rust Core & C-bridge integration** (`./scripts/verify-rust-core.sh`):
      Swift C-bridge, strong linked symbols, `ProjectMetadataOperationsTests`,
      `test-git-execution.py`, and Git/LSP/Run bridge integration suites.
 3. **Release packaging, real toolchain smoke & installed-app verification**:
    - Build Release from clean committed `HEAD` (`MACIDEA_ARCH=arm64 ./scripts/package-app.sh`)
      and verify `MacIDEABuildGitRevision == HEAD`, `MacIDEABuildGitDirty == false`,
-     `codesign --verify --deep --strict`, `arm64` slices, strong Rust symbols,
-     packaged `GoSupport.bundle`, and absence of retired JDK/JDTLS/Linux.do
+     `codesign --verify --deep --strict`, `arm64` slices, strong Rust symbols
+     (`macidea_core_execute_json`, `macidea_vdoc_open`), `en.lproj`-only host
+     (no `zh-Hans.lproj`), packaged `AppIcon.icns`, all 18 official plugins
+     (4 native + 14 declarative), and absence of retired JDK/JDTLS/Linux.do
      resources.
    - Run bounded real-tool smoke checks matching the change (e.g., real `gopls`
      protocol negotiation/`prepareRename`/`rename`, real `cargo + lldb-dap`

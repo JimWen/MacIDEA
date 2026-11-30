@@ -53,14 +53,14 @@ Keeping a multi-gigabyte JVM IDE or an Electron shell open all day just for thos
 
 ### Delivered Capabilities
 
-| Area | Highlights in MacIDEA `v0.1.0` |
+| Area | Highlights in MacIDEA |
 | --- | --- |
-| **Editor & performance** | Native `NSTextView` with Warm Tab Pool (up to 8 cached code editors ≤512 KiB), UTF-16 surrogate & IME safety, single-pass lexers + LSP `semanticTokens`, code folding, bracket matching, and Markdown/HTML/SVG live preview |
+| **Editor, Markdown & Large Files** | Native `NSTextView` with memory-budgeted Warm Tab Pool (16 tabs / 128 MiB), 3-tier large-file engine (`standard` / 2–20 MiB `fast-native` / >20 MiB–2 GiB Rust `memmap2`+`ropey`+`memchr` virtualized viewer), UTF-16 & IME safety, single-pass lexers + LSP `semanticTokens`, `comrak` + `syntect`/`two-face` Markdown split preview, and offline JSON/JSONC/JSONL/YAML/XML/TOML folding/formatting/validation/conversion |
 | **AI Agent workbench** | On-demand `MacIDEAAIAgentModule` (`⌘⇧L`), Antigravity CLI ACP + Codex + Claude Code + Direct HTTP, native streaming Markdown, Plan mode, Git worktree isolation, checkpoint rollback, inline Diff review & AI Commit |
-| **Go / Rust / Python bundles** | Independent signed `GoSupport`, `RustSupport`, and `PythonSupport` bundles + Go Tools / Cargo sidebars, `.venv` / Go SDK / Rustup auto-discovery, External Libraries view, and declarative JSON syntax plugins |
-| **Intelligence & refactoring** | Default Lightweight Mode + on-demand Precision LSP, non-blocking completion popup with snippet expansion, `inlayHint`, `signatureHelp`, `documentHighlight`, `documentSymbol` (`⌘7`), inline rename (`⇧F6`), `Refactor This` (`⌃T`), ordered `WorkspaceEdit` with single-step cross-file `⌘Z` |
+| **Official plugin ecosystem (18 packs)** | 4 signed native bundles (`GoSupport`, `RustSupport`, `PythonSupport`, and Postman-grade `HTTPSupport` + `macidea-http-sidecar`) + 14 zero-code declarative packs (13 split language syntax packs + Simplified Chinese language pack `dev.macidea.plugin.langpack-zh-hans` with zero-restart hot switching; English-default host) |
+| **GoLand-grade navigation & refactoring** | Default Lightweight Mode + on-demand Precision LSP, GoLand empty-editor shortcuts & popups (`⌘O` Go to Type, `⇧⌘O` Go to File, `⌘E` Recent Files, ``⌃` `` Quick Switch Scheme, `⇧ ⇧` Search Everywhere, `⌘F12` File Structure), non-blocking completion popup, inline rename (`⇧F6`), `Refactor This` (`⌃T`), and draggable docked tool windows |
 | **Run & breakpoint debugging** | Auto-detected project run configs (`.macidea/`), runnable gutters for main/test/benchmark targets, and multi-language breakpoint debugging (`dlv` / `lldb-dap` / `debugpy`) with process-group cleanup |
-| **Search, Git, Terminal & DB** | Multi-language Rust symbol & trigram search, safe transactional replace, Rust streaming Git log (50k commits) + branch graph + side-by-side Diff/Blame/Worktree, native SwiftTerm terminal with synchronous focus handoff, and multi-DB SQL workspace + `macidea-db-mcp` |
+| **Search, Git, Terminal & DB** | Multi-language Rust symbol & `roaring`/Trigram/`nucleo-matcher` search, safe transactional replace, Rust streaming Git log (50k commits) + branch graph + file-level Git/Blame/Diff/Worktree, native SwiftTerm terminal with synchronous focus handoff, and multi-DB SQL workspace (`sqlparser` AST read-only guards) + `macidea-db-mcp` |
 
 ### Measured Performance Baseline
 
@@ -78,10 +78,11 @@ Keeping a multi-gigabyte JVM IDE or an Electron shell open all day just for thos
 
 ## Roadmap
 
-- [x] **v0.1.0 Foundation:** Native macOS workbench, Warm Tab Pool, default Lightweight Mode + on-demand Precision LSP, independent Go / Rust / Python native bundles + declarative JSON syntax plugins, T3 Code–style AI Agent sidebar (Antigravity ACP / Codex / Claude / Direct HTTP), Git / Terminal / Database workspaces, and automated macOS CI + dual-arch Tag Release pipeline.
-- [ ] **Next — Security & Reliability Batch:** Enforce read-only DB transactions in `macidea-db-sidecar` / `macidea-db-mcp`, strict source-freshness checks before project replace Apply, and duplicate open-path guards (see [performance-optimization.md](./docs/architecture/performance-optimization.md)).
-- [ ] **Next — Deep Performance Batch:** Incremental Git metadata watching (avoid full log reloads on normal edits), O(n) Rust lightweight symbol scanning, and event-driven idle LSP threads.
-- [ ] **Planned — Tier-2 Web Stack:** Modular TypeScript / JavaScript / HTML / CSS language plugin support.
+- [x] **v0.1.0 Foundation:** Native macOS workbench, Warm Tab Pool, default Lightweight Mode + on-demand Precision LSP, Go / Rust / Python signed native bundles, T3 Code–style AI Agent sidebar, Git / Terminal / Database workspaces, and automated macOS CI + dual-arch Release pipeline.
+- [x] **Security, Rust Core Upgrade & Large-File Virtualization:** `sqlparser` AST & DB-level read-only guards, transactional restore FK safety, replace Apply source-freshness checks, `roaring`/`rayon`/`nucleo-matcher`/`memchr`/`syntect`/`jsonc-parser`/`saphyr-parser`/`roxmltree`/`toml_edit` integration, `Condvar`/`poll` idle wakeups, and 3-tier `memmap2`+`ropey` virtualized large-file engine (20 MiB–2 GiB).
+- [x] **Workbench Ergonomics, HTTP Client & Pluggable i18n:** Postman-grade Rust `HTTPSupport.bundle` plugin, 13 split declarative language syntax packs, `comrak`+`syntect` Markdown split preview & JSON/JSONL/YAML/XML/TOML offline engine, GoLand empty-editor shortcuts/popups (`⌘O`, `⇧⌘O`, `⌘E`, ``⌃` ``, `⇧ ⇧`, `⌘F12`) & draggable docked tool windows, English-default host + zero-code Chinese Language Pack (`dev.macidea.plugin.langpack-zh-hans`).
+- [ ] **Planned — Tier-2 Web Stack & Deep Rust Refinements:** Modular TypeScript / JavaScript / HTML / CSS native plugin support, persistent DB sidecar daemon, and `imara-diff` unification.
+- [ ] **Deferred — Inline AI Extensions:** Editor inline `⌘K` streaming edit, `@symbol/@git` context chips, Ghost Text / NES, and MCP Client.
 - [ ] **Explicitly Out of Scope:** Windows builds, bundled JDK / JDTLS / Maven / Spring / MyBatis frameworks, and replacing native `NSTextView` with Monaco/Electron.
 
 ## Download and Install
@@ -111,15 +112,15 @@ xattr -dr com.apple.quarantine /Applications/MacIDEA.app
 ```mermaid
 flowchart TB
     subgraph UI["Native macOS Workbench (SwiftUI / AppKit)"]
-        Editor["Native NSTextView Editor · Warm Tab Pool · Single-pass Lexer · Folding"]
-        Panels["Workbench Panels · Project · Structure · Search · Git/Diff · Run/Debug · SwiftTerm · Go/Cargo · Database"]
+        Editor["Native NSTextView + VirtualizedCodeView · Warm Pool · Single-pass Lexer · Folding"]
+        Panels["Draggable Docked Panels · Project · Structure · Search · Git/Diff · Run/Debug · SwiftTerm · Go/Cargo · HTTP · Database"]
         AgentUI["Right Sidebar AI Agent · Native Streaming Markdown · Plan · Worktree · Diff Review"]
     end
 
     subgraph Kernel["Swift 6 Modular Application Kernel"]
         AppModel["AppModel + Services + WorkspaceTextEditCoordinator (Leases / Freshness / Shared Undo)"]
         Modules["On-demand Modules · Workspace · LanguageIntelligence · Execution · Debug · Git · Search · LocalHistory · Terminal · Database · AIAgent · AIAssistance"]
-        Plugins["Language Plugins · Official Bundles (Go / Rust / Python) + Declarative JSON Syntax"]
+        Plugins["Official Plugins (18) · 4 Signed Bundles (Go / Rust / Python / HTTP) + 14 Declarative Packs (13 Syntax + zh-Hans i18n)"]
     end
 
     subgraph Platform["macOS Platform Adapters (Platform/MacOS)"]
@@ -127,8 +128,8 @@ flowchart TB
     end
 
     subgraph Rust["Deterministic Rust Core & Standalone Helpers"]
-        Core["macidea-core (Static Lib · JSON C ABI) · Lightweight Intelligence · LSP Engine · Trigram Search · Git Graph/Diff · Local History"]
-        Helpers["Standalone Helpers · macidea-git-host · macidea-db-sidecar · macidea-db-mcp"]
+        Core["macidea-core (Static Lib · JSON + Handle C ABI) · Lightweight LSP · memmap2/ropey · Structured Data · comrak+syntect · Roaring/Nucleo Search · Git Graph"]
+        Helpers["Standalone Helpers · macidea-git-host · macidea-db-sidecar · macidea-db-mcp · macidea-http-sidecar"]
     end
 
     UI --> AppModel
@@ -159,6 +160,7 @@ open dist/MacIDEA-arm64.app
 ./scripts/verify-service-boundaries.sh
 ./scripts/verify-module-boundaries.sh
 ./scripts/verify-shared-contracts.sh
+./scripts/verify-localization-usage.sh
 ./scripts/verify-official-plugins.sh
 ./scripts/verify-rust-core.sh
 ```
