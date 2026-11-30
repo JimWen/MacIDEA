@@ -115,7 +115,7 @@ public struct ValidatedPluginCatalog: Sendable {
                       plugin.modules.isEmpty else {
                     throw PluginCatalogError.invalidEntrypoint(plugin.id)
                 }
-                guard plugin.languageSupports?.isEmpty == false else {
+                guard plugin.languageSupports?.isEmpty == false || plugin.isLanguagePackPlugin else {
                     throw PluginCatalogError.emptyPlugin(plugin.id)
                 }
             }

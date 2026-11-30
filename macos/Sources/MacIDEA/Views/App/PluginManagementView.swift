@@ -110,6 +110,15 @@ struct PluginManagementView: View {
                     ForEach(listContent.standalonePlugins) { plugin in
                         pluginRow(plugin)
                     }
+                    if !listContent.languagePacks.isEmpty {
+                        sectionHeader(
+                            title: "Language Packs",
+                            count: listContent.languagePacks.count
+                        )
+                        ForEach(listContent.languagePacks) { plugin in
+                            pluginRow(plugin)
+                        }
+                    }
                     if !listContent.officialLanguageBundles.isEmpty {
                         sectionHeader(
                             title: "Official Language Bundles",
@@ -519,14 +528,16 @@ struct PluginManagementCategorySection: Identifiable {
 
 struct PluginManagementListContent {
     let standalonePlugins: [PluginManagementSnapshot]
+    let languagePacks: [PluginManagementSnapshot]
     let installedLanguagePlugins: [PluginManagementSnapshot]
     let officialLanguageBundles: [PluginManagementSnapshot]
     let declarativeLanguageSections: [PluginManagementCategorySection]
     let languageExtensions: [PluginManagementSnapshot]
 
     init(plugins: [PluginManagementSnapshot]) {
+        languagePacks = plugins.filter { $0.manifest.isLanguagePackPlugin }
         standalonePlugins = plugins.filter { plugin in
-            plugin.manifest.languageSupports?.isEmpty != false
+            plugin.manifest.languageSupports?.isEmpty != false && !plugin.manifest.isLanguagePackPlugin
         }
         installedLanguagePlugins = plugins.filter { plugin in
             plugin.manifest.languageSupports?.isEmpty == false

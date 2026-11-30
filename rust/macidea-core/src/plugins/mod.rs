@@ -130,6 +130,26 @@ pub struct PluginPackageManifest {
     /// Language capabilities contributed by the package.
     #[serde(default)]
     pub language_supports: Vec<LanguageSupportManifest>,
+    /// Optional UI localization pack declared by a declarative plugin.
+    #[serde(default)]
+    pub language_pack: Option<LocalizationPackManifest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+/// Declarative UI localization pack metadata contributed by a plugin.
+pub struct LocalizationPackManifest {
+    /// Target BCP-47 locale identifier (for example `zh-Hans`, `ja`, `ko`).
+    pub locale: String,
+    /// Display name presented in language pickers and plugin lists.
+    pub display_name: String,
+    /// Native endonym displayed in the target language.
+    pub native_name: String,
+    /// Optional fallback locale identifier when a key is missing.
+    #[serde(default)]
+    pub fallback_locale: Option<String>,
+    /// Package-relative JSON message catalog path (for example `Resources/messages.json`).
+    pub messages_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,8 +297,17 @@ pub fn validate_plugin_catalog_json(
             if !plugin.module_ids.is_empty() {
                 return Err(PluginValidationError::InvalidEntrypoint { plugin: plugin.id });
             }
-            if plugin.language_supports.is_empty() {
+            if plugin.language_supports.is_empty() && plugin.language_pack.is_none() {
                 return Err(PluginValidationError::EmptyPlugin(plugin.id));
+            }
+            if let Some(pack) = &plugin.language_pack {
+                if pack.locale.trim().is_empty()
+                    || pack.display_name.trim().is_empty()
+                    || pack.native_name.trim().is_empty()
+                    || !valid_relative_path(&pack.messages_path)
+                {
+                    return Err(PluginValidationError::InvalidEntrypoint { plugin: plugin.id });
+                }
             }
         } else if plugin.module_ids.is_empty() {
             return Err(PluginValidationError::EmptyPlugin(plugin.id));

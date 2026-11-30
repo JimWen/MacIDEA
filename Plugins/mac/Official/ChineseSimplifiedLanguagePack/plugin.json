@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.macidea.plugin.langpack-zh-hans",
+  "displayName": "Chinese (Simplified) Language Pack / 简体中文语言包",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "hostCompatibility": {
+    "minimum": "0.3.1",
+    "maximumExclusive": "0.4.0"
+  },
+  "vendor": {
+    "id": "dev.macidea",
+    "displayName": "MacIDEA",
+    "signatureRequirement": "sameTeamAsHost"
+  },
+  "entrypoint": {
+    "kind": "declarative"
+  },
+  "modules": [],
+  "languagePack": {
+    "locale": "zh-Hans",
+    "displayName": "简体中文 (Simplified Chinese)",
+    "nativeName": "简体中文",
+    "fallbackLocale": "en",
+    "messagesPath": "Resources/messages.json"
+  },
+  "metadata": {
+    "summary": "Official zero-code Simplified Chinese UI localization pack for MacIDEA. Enable or disable at any time with instant zero-restart language switching.",
+    "iconSystemName": "globe",
+    "category": "language-pack"
+  }
+}

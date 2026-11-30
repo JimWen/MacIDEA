@@ -527,14 +527,69 @@ final class MacPluginPackageStore {
     ) throws -> [LanguageSyntaxProfile] {
         try loadSyntaxDefinitions(at: packageURL, manifest: manifest).map(\.profile)
     }
+
+    struct LoadedLocalizationPack: Sendable {
+        let declaration: LocalizationPackDeclaration
+        let messages: [String: String]
+    }
+
+    static func loadLocalizationPack(
+        at packageURL: URL,
+        manifest: PluginManifest
+    ) throws -> LoadedLocalizationPack? {
+        guard manifest.isLanguagePackPlugin else { return nil }
+        let manifestURL = packageURL.appendingPathComponent("plugin.json")
+        let manifestData: Data
+        do {
+            manifestData = try Data(contentsOf: manifestURL)
+        } catch {
+            throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, error.localizedDescription)
+        }
+        let envelope = try JSONDecoder().decode(PluginLanguagePackEnvelope.self, from: manifestData)
+        guard let pack = envelope.languagePack,
+              !pack.locale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !pack.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !pack.nativeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, "Missing or invalid languagePack metadata")
+        }
+        let relativePath = pack.messagesPath
+        guard !relativePath.isEmpty,
+              !relativePath.hasPrefix("/"),
+              !relativePath.split(separator: "/", omittingEmptySubsequences: false).contains("..") else {
+            throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, relativePath)
+        }
+        let canonicalPackageRoot = packageURL.resolvingSymlinksInPath().standardizedFileURL
+        let packageRoot = canonicalPackageRoot.path + "/"
+        let fileURL = canonicalPackageRoot
+            .appendingPathComponent(relativePath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        guard fileURL.path.hasPrefix(packageRoot) else {
+            throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, relativePath)
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, error.localizedDescription)
+        }
+        let messages: [String: String]
+        do {
+            messages = try JSONDecoder().decode([String: String].self, from: data)
+        } catch {
+            throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, error.localizedDescription)
+        }
+        return LoadedLocalizationPack(declaration: pack, messages: messages)
+    }
 }
 
 struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
     func verify(packageAt packageURL: URL, manifest: PluginManifest) throws {
         _ = try MacPluginPackageStore.loadSyntaxProfiles(at: packageURL, manifest: manifest)
         if manifest.entrypoint.kind == .declarative {
+            let loadedPack = try MacPluginPackageStore.loadLocalizationPack(at: packageURL, manifest: manifest)
             guard manifest.modules.isEmpty,
-                  manifest.languageSupports?.isEmpty == false else {
+                  manifest.languageSupports?.isEmpty == false || loadedPack != nil else {
                 throw PluginPackageStoreError.unsupportedEntrypoint(manifest.id)
             }
             return

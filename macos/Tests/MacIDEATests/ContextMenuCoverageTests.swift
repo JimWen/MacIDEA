@@ -1,4 +1,5 @@
 import AppKit
+import MacIDEACoreContracts
 import Testing
 import MacIDEAGitModule
 @testable import MacIDEA
@@ -172,10 +173,24 @@ struct ContextMenuCoverageTests {
 
     @Test
     func dynamicBranchTitleUsesExistingChineseFormat() throws {
-        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
-        let bundle = try #require(Bundle(url: resources.appendingPathComponent("zh-Hans.lproj")))
-        #expect(gitNewBranchMenuTitle("feature-demo", locale: Locale(identifier: "zh-Hans"), bundle: bundle)
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let messagesURL = repoRoot.appendingPathComponent(
+            "Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json"
+        )
+        let messages = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: messagesURL))
+        MacIDEALocalizationRuntime.shared.registerPack(
+            pluginID: "dev.macidea.plugin.langpack-zh-hans",
+            locale: "zh-Hans",
+            displayName: "简体中文 (Simplified Chinese)",
+            nativeName: "简体中文",
+            messages: messages
+        )
+        defer { MacIDEALocalizationRuntime.shared.unregisterPack(pluginID: "dev.macidea.plugin.langpack-zh-hans") }
+        #expect(gitNewBranchMenuTitle("feature-demo", locale: Locale(identifier: "zh-Hans"))
                 == "从“feature-demo”新建分支…")
     }
 

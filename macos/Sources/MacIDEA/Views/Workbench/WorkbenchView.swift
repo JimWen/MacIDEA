@@ -263,6 +263,14 @@ struct WorkbenchView: View {
                     .environmentObject(model)
             }
         }
+        .overlay {
+            WorkbenchQuickPopupsOverlay(
+                quickPopups: model.quickPopups,
+                chrome: model.editorChrome
+            )
+            .environmentObject(model)
+            .environmentObject(settings)
+        }
         // Replace in Files 挂在工作台层：搜索侧栏未打开时快捷键也能直接弹出。
         .sheet(isPresented: $model.isProjectSearchPresented) {
             ProjectSearchView().environmentObject(model)
@@ -305,6 +313,8 @@ struct WorkbenchView: View {
             if projectSessions.openProjects.count > 1 {
                 projectTabBar
             }
+
+            ChineseLanguagePackPromptBanner(settings: settings)
 
             GeometryReader { geometry in
                 // Keep the project tree and editor usable at the minimum window
@@ -2078,6 +2088,84 @@ struct WorkbenchBackgroundPresetArtwork: View {
             Image(nsImage: image)
                 .resizable()
                 .scaledToFill()
+        }
+    }
+}
+
+/// Isolated overlay observing `QuickPopupsState` directly so opening/closing
+/// `Recent Files (⌘E)`, `Switch View or Keymap (⌃\`)`, or `File Structure (⌘F12)`
+/// never recomputes `WorkbenchView`.
+private struct WorkbenchQuickPopupsOverlay: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var settings: AppSettings
+    @ObservedObject var quickPopups: QuickPopupsState
+    @ObservedObject var chrome: EditorChromeModel
+
+    var body: some View {
+        ZStack {
+            if quickPopups.isRecentFilesVisible {
+                RecentFilesPopoverView(quickPopups: quickPopups)
+                    .environmentObject(model)
+            }
+            if quickPopups.isQuickSwitchSchemeVisible {
+                QuickSwitchSchemeView()
+                    .environmentObject(model)
+                    .environmentObject(settings)
+            }
+            if quickPopups.isFileStructurePopupVisible {
+                FileStructurePopoverView(chrome: chrome)
+                    .environmentObject(model)
+            }
+        }
+    }
+}
+
+/// One-time, non-intrusive banner shown on Chinese-locale macOS hosts when the
+/// English-default host starts with the official Simplified Chinese Language Pack
+/// plugin available, letting users switch to 简体中文 in one click or dismiss.
+private struct ChineseLanguagePackPromptBanner: View {
+    @ObservedObject var settings: AppSettings
+    @ObservedObject private var localizationCenter = MacIDEALocalizationCenter.shared
+
+    private var shouldShow: Bool {
+        guard !settings.hasDismissedChinesePackPrompt,
+              settings.selectedLanguageID == "en",
+              Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true,
+              localizationCenter.availableLanguages.contains(where: { $0.locale == "zh-Hans" }) else {
+            return false
+        }
+        return true
+    }
+
+    var body: some View {
+        if shouldShow {
+            HStack(spacing: 10) {
+                Image(systemName: "globe")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(MacIDEATheme.accent)
+                Text("Chinese (Simplified) language pack is available. Switch interface to 简体中文?")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.primaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Switch to 简体中文") {
+                    settings.hasDismissedChinesePackPrompt = true
+                    settings.selectedLanguageID = "zh-Hans"
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                Button("Keep English") {
+                    settings.hasDismissedChinesePackPrompt = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(MacIDEATheme.accent.opacity(0.10))
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+            }
         }
     }
 }

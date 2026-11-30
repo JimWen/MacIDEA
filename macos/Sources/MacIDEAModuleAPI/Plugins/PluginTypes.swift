@@ -365,6 +365,38 @@ public struct LanguageSupportDeclaration: Equatable, Codable, Sendable {
     }
 }
 
+public struct LocalizationPackDeclaration: Equatable, Codable, Sendable {
+    public let locale: String
+    public let displayName: String
+    public let nativeName: String
+    public let fallbackLocale: String?
+    public let messagesPath: String
+
+    public init(
+        locale: String,
+        displayName: String,
+        nativeName: String,
+        fallbackLocale: String? = "en",
+        messagesPath: String = "Resources/messages.json"
+    ) {
+        self.locale = locale
+        self.displayName = displayName
+        self.nativeName = nativeName
+        self.fallbackLocale = fallbackLocale
+        self.messagesPath = messagesPath
+    }
+}
+
+/// Side-table envelope decoded from `plugin.json` for declarative Language Pack
+/// plugins without mutating the frozen v1 `PluginManifest` ABI struct layout.
+public struct PluginLanguagePackEnvelope: Equatable, Codable, Sendable {
+    public let languagePack: LocalizationPackDeclaration?
+
+    public init(languagePack: LocalizationPackDeclaration?) {
+        self.languagePack = languagePack
+    }
+}
+
 public struct PluginManifest: Equatable, Codable, Sendable {
     public static let currentSchemaVersion = 1
     public static let currentAPIVersion = 1
@@ -406,6 +438,12 @@ public struct PluginManifest: Equatable, Codable, Sendable {
         let sortedLanguageSupports = languageSupports.sorted { $0.id < $1.id }
         self.languageSupports = sortedLanguageSupports.isEmpty ? nil : sortedLanguageSupports
         self.metadata = metadata
+    }
+
+    /// True when this declarative plugin ships a UI localization pack (decoded
+    /// via `PluginLanguagePackEnvelope` so v1 `PluginManifest` layout stays frozen).
+    public var isLanguagePackPlugin: Bool {
+        entrypoint.kind == .declarative && metadata?.category == "language-pack"
     }
 }
 

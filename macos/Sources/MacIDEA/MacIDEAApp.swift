@@ -1,4 +1,5 @@
 import AppKit
+import MacIDEACoreContracts
 import SwiftUI
 
 private let macideaProcessLaunchDate = Date()
@@ -284,10 +285,12 @@ struct MacIDEAApp: App {
     @State private var frameRateMonitor = FrameRateMonitor()
     @StateObject private var updateChecker: UpdateChecker
     @StateObject private var menuPresentation: MenuPresentationCoordinator
+    @ObservedObject private var localizationCenter = MacIDEALocalizationCenter.shared
     private let commandEnvironmentObserver: MacCommandEnvironmentObserver
     private let applicationLogWriter: MacApplicationLogWriter
 
     init() {
+        MacIDEALocalizationCenter.installMainBundleLocalizationOverride()
         MacLoginShellEnvironmentCache.shared.warmUpIfNeeded()
         let store = MacUserDefaultsStore()
         if MacIDEAPerformanceBaseline.isEnabled {
@@ -462,12 +465,12 @@ struct MacIDEAApp: App {
                 .environmentObject(frameRateMonitor)
                 .environmentObject(updateChecker)
                 .environment(\.commandInputEnvironment, commandEnvironmentObserver.feature)
-                .environment(\.locale, settings.language.locale)
+                .environment(\.locale, Locale(identifier: localizationCenter.activeLocaleID))
                 // SwiftUI does not consistently re-resolve every existing
                 // LocalizedStringKey when only the locale environment value
-                // changes. Re-identify the root so a language selection takes
-                // effect immediately across every workspace, including sheets.
-                .id(settings.language)
+                // changes. Re-identify the root so a language selection or
+                // hot-toggled Language Pack plugin takes effect immediately.
+                .id(localizationCenter.viewIdentity)
                 .preferredColorScheme(settings.themePreference.preferredColorScheme)
                 .task {
                     memoryUsageMonitor.start()
@@ -499,7 +502,8 @@ struct MacIDEAApp: App {
             ProjectSettingsWindow(windows: projectWindows, settings: settings)
             .environmentObject(settings)
             .environmentObject(updateChecker)
-            .environment(\.locale, settings.language.locale)
+            .environment(\.locale, Locale(identifier: localizationCenter.activeLocaleID))
+            .id(localizationCenter.viewIdentity)
             .environment(\.commandInputEnvironment, commandEnvironmentObserver.feature)
         }
         .defaultSize(width: 980, height: 720)
@@ -735,11 +739,7 @@ private struct SettingsWindowAccessor: NSViewRepresentable {
 }
 
 private func settingsWindowTitle(for language: AppLanguage) -> String {
-    String(
-        localized: "Settings",
-        bundle: .main,
-        locale: language.locale
-    )
+    MacIDEALocalizationRuntime.shared.translate("Settings", locale: language.rawValue)
 }
 
 extension AppThemePreference {

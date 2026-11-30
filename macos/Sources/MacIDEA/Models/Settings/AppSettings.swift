@@ -10,6 +10,7 @@ final class AppSettings: ObservableObject {
         static let colorTheme = "settings.colorTheme"
         static let themePreference = "settings.themePreference"
         static let language = "settings.language"
+        static let dismissedChinesePackPrompt = "settings.dismissedChinesePackPrompt"
         static let editorFontSize = "settings.editorFontSize"
         static let editorSoftWrap = "settings.editorSoftWrap"
         static let projectTreeRowHeight = "settings.projectTreeRowHeight"
@@ -58,6 +59,8 @@ final class AppSettings: ObservableObject {
     private let defaults: any KeyValueStore
     private let logDirectoryProvider: any LogDirectoryProviding
     private let terminalFontCatalog: (any TerminalFontCatalogProviding)?
+    private var localizationObserver: NSObjectProtocol?
+    private var isSyncingLanguageSelection = false
     private var terminalFontsLoaded = false
     @Published private(set) var terminalFonts: [TerminalFontChoice] = []
 
@@ -70,7 +73,36 @@ final class AppSettings: ObservableObject {
     @Published var themePreference: AppThemePreference {
         didSet { defaults.set(themePreference.rawValue, forKey: Key.themePreference) }
     }
-    @Published var language: AppLanguage { didSet { defaults.set(language.rawValue, forKey: Key.language) } }
+    @Published var language: AppLanguage {
+        didSet {
+            guard !isSyncingLanguageSelection else { return }
+            isSyncingLanguageSelection = true
+            defer { isSyncingLanguageSelection = false }
+            defaults.set(language.rawValue, forKey: Key.language)
+            if selectedLanguageID != language.rawValue {
+                selectedLanguageID = language.rawValue
+            }
+            MacIDEALocalizationRuntime.shared.setActiveLocale(language.rawValue)
+        }
+    }
+    /// Dynamic BCP-47 locale identifier supporting English (`en`) and any
+    /// installed declarative Language Pack plugin (e.g., `zh-Hans`, `ja`, `ko`).
+    @Published var selectedLanguageID: String {
+        didSet {
+            guard !isSyncingLanguageSelection else { return }
+            isSyncingLanguageSelection = true
+            defer { isSyncingLanguageSelection = false }
+            defaults.set(selectedLanguageID, forKey: Key.language)
+            let mapped = AppLanguage(rawValue: selectedLanguageID) ?? .english
+            if language != mapped {
+                language = mapped
+            }
+            MacIDEALocalizationRuntime.shared.setActiveLocale(selectedLanguageID)
+        }
+    }
+    @Published var hasDismissedChinesePackPrompt: Bool {
+        didSet { defaults.set(hasDismissedChinesePackPrompt, forKey: Key.dismissedChinesePackPrompt) }
+    }
     @Published var editorFontSize: Double { didSet { defaults.set(editorFontSize, forKey: Key.editorFontSize) } }
     /// 主编辑器软换行开关。默认关闭，与 IDEA 代码编辑器一致；
     /// 折行布局对超大文件有行数阈值兜底，见 `MacIDEATextViewportLayout`。
@@ -177,7 +209,12 @@ final class AppSettings: ObservableObject {
         themePreference = AppThemePreference(
             rawValue: defaults.string(forKey: Key.themePreference) ?? ""
         ) ?? .dark
-        language = AppLanguage(rawValue: defaults.string(forKey: Key.language) ?? "") ?? .english
+        let savedLanguageRaw = defaults.string(forKey: Key.language) ?? AppLanguage.english.rawValue
+        let normalizedLanguageID = savedLanguageRaw.isEmpty ? AppLanguage.english.rawValue : savedLanguageRaw
+        language = AppLanguage(rawValue: normalizedLanguageID) ?? .english
+        selectedLanguageID = normalizedLanguageID
+        hasDismissedChinesePackPrompt = defaults.object(forKey: Key.dismissedChinesePackPrompt) as? Bool ?? false
+        MacIDEALocalizationRuntime.shared.restorePersistedLocale(normalizedLanguageID)
         editorFontSize = defaults.object(forKey: Key.editorFontSize) as? Double ?? 13
         editorSoftWrapEnabled = defaults.object(forKey: Key.editorSoftWrap) as? Bool ?? false
         projectTreeRowHeight = defaults.object(forKey: Key.projectTreeRowHeight) as? Double ?? 24
@@ -237,6 +274,26 @@ final class AppSettings: ObservableObject {
         }
         AppThemeRuntime.shared.activate(colorTheme)
         updateGitExecutionPreferences()
+        localizationObserver = NotificationCenter.default.addObserver(
+            forName: MacIDEALocalizationRuntime.didChangeNotification,
+            object: MacIDEALocalizationRuntime.shared,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let runtimeLocale = MacIDEALocalizationRuntime.shared.activeLocaleID
+                if self.selectedLanguageID != runtimeLocale,
+                   !MacIDEALocalizationRuntime.shared.hasPack(for: self.selectedLanguageID) {
+                    self.selectedLanguageID = runtimeLocale
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let localizationObserver {
+            NotificationCenter.default.removeObserver(localizationObserver)
+        }
     }
 
     var terminalShell: TerminalShell {

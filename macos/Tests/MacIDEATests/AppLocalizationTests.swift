@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import MacIDEACoreContracts
 import MacIDEAGitModule
 import Testing
 @testable import MacIDEA
@@ -248,20 +249,52 @@ struct AppLocalizationTests {
         }
     }
 
+    @Test
+    func hostResourcesShipEnglishOnlyAndLanguagePackHotSwitchesCleanly() throws {
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let hostEnglish = macosRoot.appendingPathComponent("Resources/en.lproj/Localizable.strings")
+        let hostChinese = macosRoot.appendingPathComponent("Resources/zh-Hans.lproj")
+        #expect(FileManager.default.fileExists(atPath: hostEnglish.path))
+        #expect(!FileManager.default.fileExists(atPath: hostChinese.path))
+
+        let runtime = MacIDEALocalizationRuntime()
+        #expect(runtime.activeLocaleID == "en")
+        #expect(runtime.availableLanguages().map(\.locale) == ["en"])
+        #expect(runtime.translate("Settings") == "Settings")
+
+        let messages = try simplifiedChineseTranslations()
+        runtime.registerPack(
+            pluginID: "dev.macidea.plugin.langpack-zh-hans",
+            locale: "zh-Hans",
+            displayName: "简体中文 (Simplified Chinese)",
+            nativeName: "简体中文",
+            messages: messages
+        )
+        #expect(runtime.availableLanguages().map(\.locale) == ["en", "zh-Hans"])
+        runtime.setActiveLocale("zh-Hans")
+        #expect(runtime.translate("Settings") == "设置")
+        #expect(runtime.translate("Go to Type") == "转到类型")
+        #expect(runtime.translate("Recent Files") == "最近的文件")
+
+        // Disabling / unregistering the active language pack falls back to English immediately.
+        runtime.unregisterPack(pluginID: "dev.macidea.plugin.langpack-zh-hans")
+        #expect(runtime.activeLocaleID == "en")
+        #expect(runtime.translate("Settings") == "Settings")
+    }
+
     private func simplifiedChineseTranslations() throws -> [String: String] {
         let repositoryRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
+            .deletingLastPathComponent()
         let resourceURL = repositoryRoot
-            .appendingPathComponent("Resources/zh-Hans.lproj/Localizable.strings")
+            .appendingPathComponent("Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json")
         let data = try Data(contentsOf: resourceURL)
-        let propertyList = try PropertyListSerialization.propertyList(
-            from: data,
-            options: [],
-            format: nil
-        )
-        return try #require(propertyList as? [String: String])
+        return try JSONDecoder().decode([String: String].self, from: data)
     }
 }
 
@@ -279,7 +312,7 @@ private final class LocalizationTestKeyValueStore: KeyValueStore, @unchecked Sen
 struct GitLocalizationTests {
     @Test(arguments: ["en", "zh-Hans"])
     func gitControlsHaveTranslationsWithMatchingPlaceholders(language: String) throws {
-        let bundle = try resourceBundle(language)
+        let table = try translationTable(for: language)
         let keys = [
             "Revert this commit?", "Revert", "Create a new commit that reverses %@.",
             "Cherry-pick this commit?", "Apply %@ to the current branch.",
@@ -297,7 +330,7 @@ struct GitLocalizationTests {
         ]
         let pattern = try NSRegularExpression(pattern: #"%(?:\d+\$)?(?:lld|ld|d|@)"#)
         for key in keys {
-            let value = bundle.localizedString(forKey: key, value: "MISSING", table: nil)
+            let value = table[key] ?? "MISSING"
             #expect(value != "MISSING", "Missing \(language) translation for \(key)")
             if language == "zh-Hans" {
                 #expect(value != key, "Untranslated Git control: \(key)")
@@ -313,7 +346,9 @@ struct GitLocalizationTests {
 
     @Test(arguments: ["en", "zh-Hans"])
     func formattedMenusPreserveReferenceNamesAndExplicitLanguage(language: String) throws {
-        let bundle = try resourceBundle(language)
+        let bundle = try englishResourceBundle()
+        let unregister = try registerChinesePackIfNeeded(for: language)
+        defer { unregister() }
         let locale = Locale(identifier: language)
         // Reference names that resemble translation keys, contain Unicode, or
         // include percent signs must remain data when formatting translated UI.
@@ -331,7 +366,9 @@ struct GitLocalizationTests {
 
     @Test(arguments: ["en", "zh-Hans"])
     func pushDestinationUsesTheRequestedLanguage(language: String) throws {
-        let bundle = try resourceBundle(language)
+        let bundle = try englishResourceBundle()
+        let unregister = try registerChinesePackIfNeeded(for: language)
+        defer { unregister() }
         for upstream in [nil, "origin/Today"] as [String?] {
             let reference = GitReference(fullName: "refs/heads/Today", shortName: "Today", kind: .local,
                                          isCurrent: true, upstreamShortName: upstream)
@@ -371,9 +408,40 @@ struct GitLocalizationTests {
         #expect(!update("zh-Hans"))
     }
 
-    private func resourceBundle(_ language: String) throws -> Bundle {
+    private func englishResourceBundle() throws -> Bundle {
         let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
-        return try #require(Bundle(url: resources.appendingPathComponent("\(language).lproj")))
+        return try #require(Bundle(url: resources.appendingPathComponent("en.lproj")))
+    }
+
+    private func translationTable(for language: String) throws -> [String: String] {
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        if language == "en" {
+            let url = macosRoot.appendingPathComponent("Resources/en.lproj/Localizable.strings")
+            let data = try Data(contentsOf: url)
+            let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+            return try #require(plist as? [String: String])
+        }
+        let repoRoot = macosRoot.deletingLastPathComponent()
+        let url = repoRoot.appendingPathComponent("Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json")
+        return try JSONDecoder().decode([String: String].self, from: Data(contentsOf: url))
+    }
+
+    private func registerChinesePackIfNeeded(for language: String) throws -> () -> Void {
+        guard language == "zh-Hans" else { return {} }
+        let messages = try translationTable(for: "zh-Hans")
+        MacIDEALocalizationRuntime.shared.registerPack(
+            pluginID: "dev.macidea.plugin.langpack-zh-hans",
+            locale: "zh-Hans",
+            displayName: "简体中文 (Simplified Chinese)",
+            nativeName: "简体中文",
+            messages: messages
+        )
+        return {
+            MacIDEALocalizationRuntime.shared.unregisterPack(pluginID: "dev.macidea.plugin.langpack-zh-hans")
+        }
     }
 }

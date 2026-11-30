@@ -8,8 +8,6 @@ struct LanguageIntelligenceStatusView: View {
     @EnvironmentObject private var settings: AppSettings
     @State private var isPopoverPresented = false
 
-    private var usesChinese: Bool { settings.language == .simplifiedChinese }
-
     var body: some View {
         Button {
             isPopoverPresented.toggle()
@@ -52,7 +50,7 @@ struct LanguageIntelligenceStatusView: View {
             HStack(spacing: 8) {
                 Image(systemName: model.isLightweightIntelligenceMode ? "bolt.fill" : "sparkles")
                     .foregroundStyle(statusAccentColor)
-                Text(usesChinese ? "代码智能引擎" : "Code Intelligence")
+                Text("Code Intelligence")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(MacIDEATheme.primaryText)
                 Spacer(minLength: 8)
@@ -75,18 +73,14 @@ struct LanguageIntelligenceStatusView: View {
             VStack(alignment: .leading, spacing: 8) {
                 modeOptionButton(
                     mode: .lightweight,
-                    title: usesChinese ? "轻量模式（默认）" : "Lightweight Mode (Default)",
-                    subtitle: usesChinese
-                        ? "零 LSP 进程，极低内存，毫秒级高亮、折叠与跨文件符号跳转"
-                        : "Zero LSP processes, low memory, instant folding & cross-file symbols",
+                    title: L10n.string("Lightweight Mode (Default)"),
+                    subtitle: L10n.string("Zero LSP processes, low memory, instant folding & cross-file symbols"),
                     icon: "bolt.fill"
                 )
                 modeOptionButton(
                     mode: .lsp,
-                    title: usesChinese ? "精确 LSP 模式" : "Precision LSP Mode",
-                    subtitle: usesChinese
-                        ? "按需启动 gopls / rust-analyzer / basedpyright 提供类型检查与安全重构"
-                        : "On-demand gopls / rust-analyzer / basedpyright for type checks & safe rename",
+                    title: L10n.string("Precision LSP Mode"),
+                    subtitle: L10n.string("On-demand gopls / rust-analyzer / basedpyright for type checks & safe rename"),
                     icon: "sparkles"
                 )
             }
@@ -98,7 +92,7 @@ struct LanguageIntelligenceStatusView: View {
 
             HStack(spacing: 10) {
                 if !model.isLightweightIntelligenceMode {
-                    Button(usesChinese ? "重启 LSP" : "Restart LSP") {
+                    Button("Restart LSP") {
                         isPopoverPresented = false
                         model.restartLanguageServers()
                     }
@@ -106,7 +100,7 @@ struct LanguageIntelligenceStatusView: View {
                     .font(.system(size: 11.5))
                 }
                 Spacer(minLength: 8)
-                Button(usesChinese ? "语言设置…" : "Language Settings…") {
+                Button("Language Settings…") {
                     isPopoverPresented = false
                     model.showSettings(category: .lsp)
                 }

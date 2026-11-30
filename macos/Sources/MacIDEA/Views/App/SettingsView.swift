@@ -25,6 +25,7 @@ struct SettingsView: View {
     @EnvironmentObject private var updateChecker: UpdateChecker
     @ObservedObject var settings: AppSettings
     @ObservedObject var viewState: SettingsViewState
+    @ObservedObject private var localizationCenter = MacIDEALocalizationCenter.shared
     let initialCategory: SettingsCategory
     private let onDismiss: (() -> Void)?
     private static let footerActionLabelWidth: CGFloat = 40
@@ -98,7 +99,7 @@ struct SettingsView: View {
 
                     if !projectLanguageCategories.isEmpty {
                         HStack(spacing: 6) {
-                            Text(settings.language == .simplifiedChinese ? "项目语言环境" : "Project Languages")
+                            Text("Project Languages")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(MacIDEATheme.tertiaryText)
                             Rectangle()
@@ -210,11 +211,7 @@ struct SettingsView: View {
     }
 
     private func localizedSearchValue(_ key: String) -> String {
-        String(
-            localized: String.LocalizationValue(key),
-            bundle: .main,
-            locale: settings.language.locale
-        )
+        MacIDEALocalizationRuntime.shared.translate(key, locale: settings.selectedLanguageID)
     }
 
     @ViewBuilder
@@ -373,19 +370,45 @@ struct SettingsView: View {
             }
 
             group("Language") {
+                let packs = localizationCenter.availableLanguages
+                let effectiveSelection = Binding<String>(
+                    get: {
+                        if packs.contains(where: { $0.locale == settings.selectedLanguageID }) {
+                            return settings.selectedLanguageID
+                        }
+                        return AvailableLanguagePack.builtInEnglish.locale
+                    },
+                    set: { newValue in
+                        settings.selectedLanguageID = newValue
+                    }
+                )
                 row("Language") {
                     MacIDEASettingsSelect(
-                        selection: $settings.language,
-                        options: AppLanguage.allCases,
-                        width: 180,
+                        selection: effectiveSelection,
+                        options: packs.map(\.locale),
+                        width: 240,
                         accessibilityLabel: "Language",
-                        title: \AppLanguage.title
+                        title: { locale in
+                            packs.first(where: { $0.locale == locale })?.displayName ?? locale
+                        }
                     )
+                    Button("Manage Language Packs…") {
+                        dismiss()
+                        model.togglePluginPanel()
+                    }
+                    .buttonStyle(.link)
+                    .font(MacIDEATheme.smallFont)
                 }
 
                 Text("The interface language changes immediately. English is the default.")
                     .font(MacIDEATheme.smallFont)
                     .foregroundStyle(MacIDEATheme.secondaryText)
+
+                if packs.count <= 1 {
+                    Text("No language pack plugins enabled. Install or enable a language pack in Plugins to switch UI language.")
+                        .font(MacIDEATheme.smallFont)
+                        .foregroundStyle(MacIDEATheme.tertiaryText)
+                }
             }
 
             group("Projects") {

@@ -29,16 +29,21 @@ struct LocalizationPackagingTests {
         }
         #expect(try fixture.tables(in: source) == originalTables)
 
-        // Both languages, Unicode and format placeholders must survive the
-        // compiled representation, including a return to the first language.
-        for language in ["zh-Hans", "en", "zh-Hans"] {
-            let bundle = try #require(Bundle(url: destination.appendingPathComponent("\(language).lproj")))
-            #expect(bundle.localizedString(forKey: "Terminal", value: nil, table: nil)
-                == (language == "en" ? "Terminal" : "终端"))
-            let template = bundle.localizedString(forKey: "Conflicts with %@", value: nil, table: nil)
-            #expect(String(format: template, "feature/中文-100%")
-                == (language == "en" ? "Conflicts with feature/中文-100%" : "与 feature/中文-100% 冲突"))
-        }
+        // Host packages English (`en.lproj`) as binary plist and keeps Chinese in
+        // the official declarative Language Pack plugin.
+        let englishBundle = try #require(Bundle(url: destination.appendingPathComponent("en.lproj")))
+        #expect(englishBundle.localizedString(forKey: "Terminal", value: nil, table: nil) == "Terminal")
+        let englishTemplate = englishBundle.localizedString(forKey: "Conflicts with %@", value: nil, table: nil)
+        #expect(String(format: englishTemplate, "feature/中文-100%") == "Conflicts with feature/中文-100%")
+        #expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("zh-Hans.lproj").path))
+
+        let chinesePackURL = fixture.repository.appendingPathComponent(
+            "Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json"
+        )
+        let chineseMessages = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: chinesePackURL))
+        #expect(chineseMessages["Terminal"] == "终端")
+        let chineseTemplate = try #require(chineseMessages["Conflicts with %@"])
+        #expect(String(format: chineseTemplate, "feature/中文-100%") == "与 feature/中文-100% 冲突")
     }
 
     @Test
@@ -64,7 +69,7 @@ private struct LocalizationPackagingFixture {
     let root: URL
     let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let languages = ["en", "zh-Hans"]
+    let languages = ["en"]
 
     init() throws {
         root = FileManager.default.temporaryDirectory

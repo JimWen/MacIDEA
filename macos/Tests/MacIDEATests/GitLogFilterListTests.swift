@@ -280,16 +280,16 @@ struct GitLogFilterListTests {
 
     @Test
     func zhHansTableKeepsFixedFilterLabelsTranslated() throws {
-        // Pin the zh-Hans table against copy edits that drop or rename the
-        // fixed filter labels: search matching relies on these keys resolving
-        // to localized text in the app.
+        // Pin the official Chinese Simplified language pack against copy edits
+        // that drop or rename the fixed filter labels.
         let testFile = URL(fileURLWithPath: #filePath)
-        let stringsURL = testFile
+        let messagesURL = testFile
             .deletingLastPathComponent()   // MacIDEATests
             .deletingLastPathComponent()   // Tests
             .deletingLastPathComponent()   // macos
-            .appendingPathComponent("Resources/zh-Hans.lproj/Localizable.strings")
-        let table = try #require(NSDictionary(contentsOf: stringsURL) as? [String: String])
+            .deletingLastPathComponent()   // repo root
+            .appendingPathComponent("Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json")
+        let table = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: messagesURL))
 
         for key in ["All Branches", "All Users", "Me", "Search users", "No matching users"] {
             #expect(table[key]?.isEmpty == false, "missing zh-Hans translation for \(key)")

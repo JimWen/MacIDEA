@@ -1,4 +1,5 @@
 import AppKit
+import MacIDEACoreContracts
 import SwiftUI
 
 /// JetBrains-aligned "External Libraries" root rendered beneath the workspace folder tree
@@ -17,7 +18,6 @@ struct ExternalLibrariesSidebarSection: View {
     @State private var cachedChildrenByPath: [String: [ExternalLibraryFileEntry]] = [:]
     @State private var loadingPaths: Set<String> = []
 
-    private var usesChinese: Bool { settings.language == .simplifiedChinese }
     private var snapshot: ProjectEnvironmentSnapshot { model.projectEnvironmentSnapshot }
 
     private var hasAnyLibraries: Bool {
@@ -63,7 +63,7 @@ struct ExternalLibrariesSidebarSection: View {
             showChevron: true,
             icon: "books.vertical",
             iconColor: MacIDEATheme.secondaryText,
-            title: usesChinese ? "外部库 (External Libraries)" : "External Libraries",
+            title: L10n.string("External Libraries"),
             subtitle: libraryCountBadge,
             isBold: true
         ) {
@@ -71,22 +71,22 @@ struct ExternalLibrariesSidebarSection: View {
         }
         .macideaContextMenu {
             var items: [MacIDEAContextMenuItem] = [
-                .action(usesChinese ? "刷新外部库" : "Refresh External Libraries", systemImage: "arrow.clockwise") {
+                .action(L10n.string("Refresh External Libraries"), systemImage: "arrow.clockwise") {
                     refreshLibrariesAndReloadExpanded()
                 }
             ]
             if snapshot.go != nil {
-                items.append(.action(usesChinese ? "配置 Go 环境…" : "Configure Go…", systemImage: "gearshape") {
+                items.append(.action(L10n.string("Configure Go…"), systemImage: "gearshape") {
                     model.showSettings(category: .go)
                 })
             }
             if snapshot.rust != nil {
-                items.append(.action(usesChinese ? "配置 Rust 环境…" : "Configure Rust…", systemImage: "gearshape") {
+                items.append(.action(L10n.string("Configure Rust…"), systemImage: "gearshape") {
                     model.showSettings(category: .rust)
                 })
             }
             if snapshot.python != nil {
-                items.append(.action(usesChinese ? "配置 Python 环境…" : "Configure Python…", systemImage: "gearshape") {
+                items.append(.action(L10n.string("Configure Python…"), systemImage: "gearshape") {
                     model.showSettings(category: .python)
                 })
             }
@@ -135,7 +135,7 @@ struct ExternalLibrariesSidebarSection: View {
             iconColor: MacIDEATheme.accent,
             title: moduleTitle,
             subtitle: go.dependencies.isEmpty
-                ? (usesChinese ? "无外部依赖" : "No dependencies")
+                ? L10n.string("No dependencies")
                 : "\(go.directDependencies.count) direct / \(go.dependencies.count) total"
         ) {
             toggleGroup(modulesGroupID)
@@ -143,23 +143,23 @@ struct ExternalLibrariesSidebarSection: View {
         .macideaContextMenu {
             var items: [MacIDEAContextMenuItem] = []
             if let manifestURL = go.manifestURL {
-                items.append(.action(usesChinese ? "打开 go.mod" : "Open go.mod", systemImage: "doc.text") {
+                items.append(.action(L10n.string("Open go.mod"), systemImage: "doc.text") {
                     model.openFile(manifestURL)
                 })
             }
             if let modCache = go.goModCache {
-                items.append(.action(usesChinese ? "在 Finder 中显示 GOMODCACHE" : "Reveal GOMODCACHE in Finder", systemImage: "folder") {
+                items.append(.action(L10n.string("Reveal GOMODCACHE in Finder"), systemImage: "folder") {
                     model.revealProjectItemInFinder(URL(fileURLWithPath: modCache))
                 })
-                items.append(.action(usesChinese ? "复制 GOMODCACHE 路径" : "Copy GOMODCACHE Path", systemImage: "doc.on.doc") {
+                items.append(.action(L10n.string("Copy GOMODCACHE Path"), systemImage: "doc.on.doc") {
                     copyToPasteboard(modCache)
                 })
             }
             if !items.isEmpty { items.append(.separator) }
-            items.append(.action(usesChinese ? "配置 Go 环境…" : "Configure Go…", systemImage: "gearshape") {
+            items.append(.action(L10n.string("Configure Go…"), systemImage: "gearshape") {
                 model.showSettings(category: .go)
             })
-            items.append(.action(usesChinese ? "刷新外部库" : "Refresh External Libraries", systemImage: "arrow.clockwise") {
+            items.append(.action(L10n.string("Refresh External Libraries"), systemImage: "arrow.clockwise") {
                 refreshLibrariesAndReloadExpanded()
             })
             return items
@@ -178,9 +178,7 @@ struct ExternalLibrariesSidebarSection: View {
                     showChevron: true,
                     icon: "tray.2",
                     iconColor: MacIDEATheme.tertiaryText,
-                    title: usesChinese
-                        ? "间接依赖 (\(go.indirectDependencies.count))"
-                        : "Indirect Dependencies (\(go.indirectDependencies.count))",
+                    title: "\(L10n.string("Indirect Dependencies")) (\(go.indirectDependencies.count))",
                     subtitle: nil
                 ) {
                     toggleGroup(indirectGroupID)
@@ -221,7 +219,7 @@ struct ExternalLibrariesSidebarSection: View {
             iconColor: MacIDEATheme.accent,
             title: title,
             subtitle: rust.dependencies.isEmpty
-                ? (usesChinese ? "无外部依赖" : "No dependencies")
+                ? L10n.string("No dependencies")
                 : "\(rust.dependencies.count) crates"
         ) {
             toggleGroup(cargoGroupID)
@@ -229,17 +227,17 @@ struct ExternalLibrariesSidebarSection: View {
         .macideaContextMenu {
             var items: [MacIDEAContextMenuItem] = []
             if let manifestURL = rust.manifestURL {
-                items.append(.action(usesChinese ? "打开 Cargo.toml" : "Open Cargo.toml", systemImage: "doc.text") {
+                items.append(.action(L10n.string("Open Cargo.toml"), systemImage: "doc.text") {
                     model.openFile(manifestURL)
                 })
             }
             if let cargoHome = rust.cargoHome {
-                items.append(.action(usesChinese ? "在 Finder 中显示 CARGO_HOME" : "Reveal CARGO_HOME in Finder", systemImage: "folder") {
+                items.append(.action(L10n.string("Reveal CARGO_HOME in Finder"), systemImage: "folder") {
                     model.revealProjectItemInFinder(URL(fileURLWithPath: cargoHome))
                 })
             }
             if !items.isEmpty { items.append(.separator) }
-            items.append(.action(usesChinese ? "配置 Rust 环境…" : "Configure Rust…", systemImage: "gearshape") {
+            items.append(.action(L10n.string("Configure Rust…"), systemImage: "gearshape") {
                 model.showSettings(category: .rust)
             })
             return items
@@ -277,17 +275,17 @@ struct ExternalLibrariesSidebarSection: View {
         .macideaContextMenu {
             var items: [MacIDEAContextMenuItem] = []
             if let manifestURL = python.manifestURL {
-                items.append(.action(usesChinese ? "打开依赖清单" : "Open Manifest", systemImage: "doc.text") {
+                items.append(.action(L10n.string("Open Manifest"), systemImage: "doc.text") {
                     model.openFile(manifestURL)
                 })
             }
             if let prefix = python.prefixPath {
-                items.append(.action(usesChinese ? "在 Finder 中显示环境目录" : "Reveal Environment in Finder", systemImage: "folder") {
+                items.append(.action(L10n.string("Reveal Environment in Finder"), systemImage: "folder") {
                     model.revealProjectItemInFinder(URL(fileURLWithPath: prefix))
                 })
             }
             if !items.isEmpty { items.append(.separator) }
-            items.append(.action(usesChinese ? "配置 Python 环境…" : "Configure Python…", systemImage: "gearshape") {
+            items.append(.action(L10n.string("Configure Python…"), systemImage: "gearshape") {
                 model.showSettings(category: .python)
             })
             return items
@@ -303,9 +301,7 @@ struct ExternalLibrariesSidebarSection: View {
                     showChevron: true,
                     icon: "shippingbox",
                     iconColor: MacIDEATheme.secondaryText,
-                    title: usesChinese
-                        ? "声明依赖 (\(python.dependencies.count))"
-                        : "Declared Dependencies (\(python.dependencies.count))",
+                    title: "\(L10n.string("Declared Dependencies")) (\(python.dependencies.count))",
                     subtitle: nil
                 ) {
                     toggleGroup(depsID)
@@ -362,8 +358,8 @@ struct ExternalLibrariesSidebarSection: View {
                 iconColor: MacIDEATheme.tertiaryText,
                 title: dep.name,
                 subtitle: dep.displaySubtitle.isEmpty
-                    ? (usesChinese ? "未缓存" : "Not cached")
-                    : "\(dep.displaySubtitle) · \(usesChinese ? "未缓存" : "not cached")"
+                    ? L10n.string("Not cached")
+                    : "\(dep.displaySubtitle) · \(L10n.string("not cached"))"
             ) {
                 if let manifestURL = dep.manifestURL {
                     model.openFile(manifestURL)
@@ -372,11 +368,11 @@ struct ExternalLibrariesSidebarSection: View {
             .macideaContextMenu {
                 var items: [MacIDEAContextMenuItem] = []
                 if let manifestURL = dep.manifestURL {
-                    items.append(.action(usesChinese ? "打开清单文件" : "Open Manifest", systemImage: "doc.text") {
+                    items.append(.action(L10n.string("Open Manifest"), systemImage: "doc.text") {
                         model.openFile(manifestURL)
                     })
                 }
-                items.append(.action(usesChinese ? "复制模块名称" : "Copy Module Name", systemImage: "doc.on.doc") {
+                items.append(.action(L10n.string("Copy Module Name"), systemImage: "doc.on.doc") {
                     copyToPasteboard("\(dep.name) \(dep.version)".trimmingCharacters(in: .whitespaces))
                 })
                 return items
@@ -407,7 +403,7 @@ struct ExternalLibrariesSidebarSection: View {
                     icon: icon,
                     iconColor: MacIDEATheme.secondaryText,
                     title: title,
-                    subtitle: isLoading ? (usesChinese ? "加载中…" : "Loading…") : subtitle
+                    subtitle: isLoading ? L10n.string("Loading…") : subtitle
                 ) {
                     toggleDirectory(url)
                 }
@@ -415,14 +411,14 @@ struct ExternalLibrariesSidebarSection: View {
                 .macideaContextMenu {
                     var items: [MacIDEAContextMenuItem] = []
                     if let manifestURL {
-                        items.append(.action(usesChinese ? "打开清单文件" : "Open Manifest", systemImage: "doc.text") {
+                        items.append(.action(L10n.string("Open Manifest"), systemImage: "doc.text") {
                             model.openFile(manifestURL)
                         })
                     }
-                    items.append(.action(usesChinese ? "在 Finder 中显示" : "Reveal in Finder", systemImage: "folder") {
+                    items.append(.action(L10n.string("Reveal in Finder"), systemImage: "folder") {
                         model.revealProjectItemInFinder(url)
                     })
-                    items.append(.action(usesChinese ? "复制路径" : "Copy Path", systemImage: "doc.on.doc") {
+                    items.append(.action(L10n.string("Copy Path"), systemImage: "doc.on.doc") {
                         copyToPasteboard(path)
                     })
                     return items
@@ -453,16 +449,16 @@ struct ExternalLibrariesSidebarSection: View {
                             ) {
                                 model.openExternalLibraryFile(entry.url, displayPrefix: displayPrefix)
                             }
-                            .help("\(entry.url.path) (\(usesChinese ? "只读" : "Read-only"))")
+                            .help("\(entry.url.path) (\(L10n.string("Read-only")))")
                             .macideaContextMenu {
                                 [
-                                    .action(usesChinese ? "以只读方式打开" : "Open Read-Only", systemImage: "doc.text") {
+                                    .action(L10n.string("Open Read-Only"), systemImage: "doc.text") {
                                         model.openExternalLibraryFile(entry.url, displayPrefix: displayPrefix)
                                     },
-                                    .action(usesChinese ? "在 Finder 中显示" : "Reveal in Finder", systemImage: "folder") {
+                                    .action(L10n.string("Reveal in Finder"), systemImage: "folder") {
                                         model.revealProjectItemInFinder(entry.url)
                                     },
-                                    .action(usesChinese ? "复制路径" : "Copy Path", systemImage: "doc.on.doc") {
+                                    .action(L10n.string("Copy Path"), systemImage: "doc.on.doc") {
                                         copyToPasteboard(entry.url.path)
                                     }
                                 ]

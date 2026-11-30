@@ -94,6 +94,7 @@ final class MacPluginManager: PluginManaging {
             }
             configurationStore.setEnabledState(enabled, for: toggleID)
             applySyntaxProfileState(enabled: enabled && !isSuppressedBySafeMode, for: manifest)
+            applyLocalizationPackState(enabled: enabled && !isSuppressedBySafeMode, for: manifest)
             return
         }
 
@@ -222,6 +223,9 @@ final class MacPluginManager: PluginManaging {
             for support in installed.manifest.languageSupports ?? [] {
                 syntaxProfileRegistry?.setPluginDisabled(false, forLanguageID: support.id)
                 syntaxProfileRegistry?.unregister(languageID: support.id)
+            }
+            if installed.manifest.isLanguagePackPlugin {
+                MacIDEALocalizationRuntime.shared.unregisterPack(pluginID: pluginID.rawValue)
             }
             syntaxProfilesByPlugin.removeValue(forKey: pluginID)
             syntaxEnrichmentsByPlugin.removeValue(forKey: pluginID)
@@ -360,7 +364,32 @@ final class MacPluginManager: PluginManaging {
                 enabled: snap.isEnabled && !snap.isSuppressedBySafeMode,
                 for: installed.manifest
             )
+            applyLocalizationPackState(
+                enabled: snap.isEnabled && !snap.isSuppressedBySafeMode,
+                for: installed.manifest
+            )
         }
+    }
+
+    private func applyLocalizationPackState(enabled: Bool, for manifest: PluginManifest) {
+        guard manifest.isLanguagePackPlugin else { return }
+        if !enabled {
+            MacIDEALocalizationRuntime.shared.unregisterPack(pluginID: manifest.id.rawValue)
+            return
+        }
+        guard let installed = installedPlugins[manifest.id],
+              let loaded = try? MacPluginPackageStore.loadLocalizationPack(
+                  at: installed.packageURL,
+                  manifest: installed.manifest
+              ) else { return }
+        MacIDEALocalizationRuntime.shared.registerPack(
+            pluginID: manifest.id.rawValue,
+            locale: loaded.declaration.locale,
+            displayName: loaded.declaration.displayName,
+            nativeName: loaded.declaration.nativeName,
+            fallbackLocale: loaded.declaration.fallbackLocale,
+            messages: loaded.messages
+        )
     }
 
     private func applySyntaxProfileState(enabled: Bool, for manifest: PluginManifest) {

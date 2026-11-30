@@ -140,11 +140,26 @@ final class MacPluginStartupLoader {
                         at: installed.packageURL,
                         manifest: installed.manifest
                     )
-                    syntaxProfilesByPlugin[installed.manifest.id] = definitions.map(\.profile)
-                    syntaxEnrichmentsByPlugin[installed.manifest.id] = Dictionary(
-                        definitions.map { ($0.profile.languageID, $0.enrichment) },
-                        uniquingKeysWith: { _, latest in latest }
-                    )
+                    if !definitions.isEmpty {
+                        syntaxProfilesByPlugin[installed.manifest.id] = definitions.map(\.profile)
+                        syntaxEnrichmentsByPlugin[installed.manifest.id] = Dictionary(
+                            definitions.map { ($0.profile.languageID, $0.enrichment) },
+                            uniquingKeysWith: { _, latest in latest }
+                        )
+                    }
+                    if let pack = try MacPluginPackageStore.loadLocalizationPack(
+                        at: installed.packageURL,
+                        manifest: installed.manifest
+                    ) {
+                        MacIDEALocalizationRuntime.shared.registerPack(
+                            pluginID: installed.manifest.id.rawValue,
+                            locale: pack.declaration.locale,
+                            displayName: pack.declaration.displayName,
+                            nativeName: pack.declaration.nativeName,
+                            fallbackLocale: pack.declaration.fallbackLocale,
+                            messages: pack.messages
+                        )
+                    }
                 } catch {
                     issues.append(PluginStartupIssue(
                         pluginID: installed.manifest.id,

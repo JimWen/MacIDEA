@@ -144,10 +144,37 @@ struct OfficialPluginVerifier {
             hostVersion: BuiltInPluginCatalog.hostVersion
         )
         let profiles = try verifyPackagedSyntaxProfiles(packageURL: packageURL, manifest: manifest)
-        guard !profiles.isEmpty else {
-            throw VerificationError.behavior("Declarative plugin did not provide any syntax profiles")
+        let messageCount = try verifyPackagedLanguagePack(packageURL: packageURL, manifest: manifest)
+        guard !profiles.isEmpty || messageCount > 0 else {
+            throw VerificationError.behavior("Declarative plugin did not provide any syntax profiles or language pack messages")
         }
-        print("Verified declarative \(manifest.id): \(profiles.count) syntax profile(s), zero native code (\(started.duration(to: .now)))")
+        if messageCount > 0 {
+            print("Verified declarative \(manifest.id): \(messageCount) localized message(s), zero native code (\(started.duration(to: .now)))")
+        } else {
+            print("Verified declarative \(manifest.id): \(profiles.count) syntax profile(s), zero native code (\(started.duration(to: .now)))")
+        }
+    }
+
+    private static func verifyPackagedLanguagePack(
+        packageURL: URL,
+        manifest: PluginManifest
+    ) throws -> Int {
+        guard manifest.isLanguagePackPlugin else { return 0 }
+        let manifestData = try Data(contentsOf: packageURL.appendingPathComponent("plugin.json"))
+        let envelope = try JSONDecoder().decode(PluginLanguagePackEnvelope.self, from: manifestData)
+        guard let pack = envelope.languagePack else {
+            throw VerificationError.behavior("Language pack \(manifest.id) is missing languagePack metadata")
+        }
+        let packageRoot = packageURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let fileURL = packageURL.appendingPathComponent(pack.messagesPath).resolvingSymlinksInPath().standardizedFileURL
+        guard fileURL.path.hasPrefix(packageRoot) else {
+            throw VerificationError.behavior("Language pack path escapes package root: \(pack.messagesPath)")
+        }
+        let messages = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: fileURL))
+        guard !messages.isEmpty else {
+            throw VerificationError.behavior("Language pack \(manifest.id) has an empty message table")
+        }
+        return messages.count
     }
 
     @discardableResult
