@@ -48,6 +48,7 @@ MACIDEA_BUILD_GIT_REVISION="0123456789abcdef0123456789abcdef01234567" \
 MACIDEA_BUILD_GIT_BRANCH="test/rendering-safety" \
 MACIDEA_BUILD_GIT_DIRTY="true" \
 MACIDEA_BUILD_TIMESTAMP="2026-01-02T03:04:05Z" \
+MACIDEA_RELEASE_DATE="2026-01-02" \
     scripts/stamp-macos-app-build-info.sh "$test_plist" >/dev/null 2>&1
 
 assert_plist_value() {
@@ -65,5 +66,6 @@ assert_plist_value MacIDEABuildGitRevision "0123456789abcdef0123456789abcdef0123
 assert_plist_value MacIDEABuildGitBranch "test/rendering-safety"
 assert_plist_value MacIDEABuildGitDirty "true"
 assert_plist_value MacIDEABuildTimestamp "2026-01-02T03:04:05Z"
+assert_plist_value MacIDEAReleaseDate "2026-01-02"
 
 print -- "macOS app build safety verification passed"

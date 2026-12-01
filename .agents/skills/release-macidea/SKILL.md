@@ -41,28 +41,44 @@ keep their existing workflow unless the task explicitly includes them.
 ## Use the bilingual structure
 
 Write Simplified Chinese first and English second, separated by `---`. Keep the
-two sections equivalent in meaning. Use these literal required headings and
-this order:
+two sections equivalent in meaning. Every stable release log MUST state the
+release goal first and then clearly distinguish New Features, Enhancements, and
+Bug Fixes. Use these literal required headings and this order:
 
-1. `## 中文`, a short release summary, `### 下载`, and `### 重点更新`.
-2. A brief overview sentence under `### 重点更新`, then `#### ✨ 新功能`,
-   `#### ⚡ 改进`, and `#### 🛠 修复`; omit categories with no changes.
+1. `## 中文`, a short release summary, **`### 本版本目标`** (clearly stating
+   the release objectives and key user problems targeted), `### 下载`, and
+   `### 重点更新`.
+2. A brief overview sentence under `### 重点更新`, then **`#### ✨ 功能新增`**,
+   **`#### ⚡ 功能增强`**, and **`#### 🛠 问题修复`** in this exact order; omit a
+   category only when it genuinely has no changes.
 3. `### 升级说明` and `### 兼容性与已知问题`.
 4. A comparison link from the previous stable tag to the new tag.
-5. `## English`, a short release summary, `### Downloads`, and `### Highlights`.
-6. A matching overview under `### Highlights`, then `#### ✨ New features`,
-   `#### ⚡ Improvements`, and `#### 🛠 Fixes`; omit the same empty categories.
+5. `## English`, a short release summary, **`### Release Goal`**,
+   `### Downloads`, and `### Highlights`.
+6. A matching overview under `### Highlights`, then **`#### ✨ New Features`**,
+   **`#### ⚡ Enhancements`**, and **`#### 🛠 Bug Fixes`** in this exact order;
+   omit the exact same empty categories as the Chinese section.
 7. `### Upgrade instructions` and `### Compatibility and known issues`.
 8. The equivalent English comparison link.
 9. At the very bottom, `### 🙌 感谢贡献者` followed by `### 🙌 Contributors`, with
    equivalent contributor names or GitHub profile links in both languages.
 
-The download sections cover the project page, both macOS architectures,
-Windows x64, and the complete Release Assets page. Use versioned asset URLs
-that match the packaging workflows. Upgrade instructions cover macOS DMG,
-Homebrew, and Windows. The compatibility section must include the Gatekeeper
-note, plus platform preview or signing limitations only when they actually
-apply to that version.
+The download sections cover the project page, both macOS architectures
+(`arm64` and `x86_64`), and the complete Release Assets page (MacIDEA ships
+macOS only). Use versioned asset URLs that match the packaging workflows.
+Upgrade instructions cover macOS DMG and Homebrew. The compatibility section
+must include the Gatekeeper note, plus signing or platform limitations only
+when they actually apply to that version.
+
+## Keep version and About metadata in sync
+
+- Before tagging a stable release, update `CFBundleShortVersionString`
+  (`MAJOR.MINOR.PATCH`), increment `CFBundleVersion`, and set
+  `MacIDEAReleaseDate` (`YYYY-MM-DD`) in `macos/Resources/Info.plist` so the
+  **About MacIDEA** window displays the exact version, release date
+  (`发布时间`), build timestamp, and commit revision.
+- Keep the workspace Rust crates (`rust/*/Cargo.toml`) in sync on minor/major
+  releases (`ffi.rs` derives `macidea_core_version()` from `CARGO_PKG_VERSION`).
 
 ## User-facing writing checklist
 

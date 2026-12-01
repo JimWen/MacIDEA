@@ -61,6 +61,13 @@ set_plist_value MacIDEABuildGitBranch string "$branch"
 set_plist_value MacIDEABuildGitDirty bool "$dirty"
 set_plist_value MacIDEABuildTimestamp string "$build_timestamp"
 
+release_date="${MACIDEA_RELEASE_DATE:-}"
+if [[ -n "$release_date" ]]; then
+    set_plist_value MacIDEAReleaseDate string "$release_date"
+elif ! /usr/libexec/PlistBuddy -c "Print :MacIDEAReleaseDate" "$info_plist" >/dev/null 2>&1; then
+    set_plist_value MacIDEAReleaseDate string "${build_timestamp[1,10]}"
+fi
+
 display_revision="$revision"
 if (( ${#display_revision} > 12 )); then
     display_revision="${display_revision[1,12]}"

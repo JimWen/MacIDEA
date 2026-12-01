@@ -6,15 +6,29 @@ import { fileURLToPath } from "node:url";
 
 const REQUIRED_HEADINGS = [
   "## 中文",
+  "### 本版本目标",
   "### 下载",
   "### 重点更新",
   "### 升级说明",
   "### 兼容性与已知问题",
   "## English",
+  "### Release Goal",
   "### Downloads",
   "### Highlights",
   "### Upgrade instructions",
   "### Compatibility and known issues",
+];
+
+const CHINESE_CATEGORY_HEADINGS = [
+  "#### ✨ 功能新增",
+  "#### ⚡ 功能增强",
+  "#### 🛠 问题修复",
+];
+
+const ENGLISH_CATEGORY_HEADINGS = [
+  "#### ✨ New Features",
+  "#### ⚡ Enhancements",
+  "#### 🛠 Bug Fixes",
 ];
 
 function markdownHeadings(lines) {
@@ -55,6 +69,46 @@ function hasSectionContent(lines, start, end) {
   });
 }
 
+function validateCategoryGroup(lines, headings, parentHeading, nextSectionLine, allowedHeadings, errors) {
+  const sectionHeadings = headings.filter(
+    (heading) => heading.line > parentHeading.line && heading.line < nextSectionLine && heading.level === 4,
+  );
+  const presentIndices = [];
+  let lastAllowedIndex = -1;
+
+  for (const heading of sectionHeadings) {
+    const allowedIndex = allowedHeadings.indexOf(heading.text);
+    if (allowedIndex === -1) {
+      errors.push(
+        `unexpected category heading "${heading.text}" under "${parentHeading.text}"; expected one of ${allowedHeadings.join(", ")}`,
+      );
+      continue;
+    }
+    if (presentIndices.includes(allowedIndex)) {
+      errors.push(`category heading "${heading.text}" must not appear more than once`);
+      continue;
+    }
+    if (allowedIndex < lastAllowedIndex) {
+      errors.push(`category heading "${heading.text}" is out of order under "${parentHeading.text}"`);
+    }
+    lastAllowedIndex = allowedIndex;
+    presentIndices.push(allowedIndex);
+
+    const headingIndex = headings.indexOf(heading);
+    const nextHeadingLine = headings[headingIndex + 1]?.line ?? nextSectionLine;
+    if (!hasSectionContent(lines, heading.line + 1, Math.min(nextHeadingLine, nextSectionLine))) {
+      errors.push(`category "${heading.text}" must contain content before the next heading`);
+    }
+  }
+
+  if (presentIndices.length === 0) {
+    errors.push(
+      `section "${parentHeading.text}" must include at least one category heading (${allowedHeadings.join(", ")})`,
+    );
+  }
+  return presentIndices;
+}
+
 export function validateStableReleaseNotes(contents, source = "release notes") {
   const errors = [];
   if (contents.trim().length === 0) {
@@ -88,6 +142,35 @@ export function validateStableReleaseNotes(contents, source = "release notes") {
       if (!hasSectionContent(lines, heading.line + 1, nextHeadingLine)) {
         errors.push(`section "${heading.text}" must contain content before the next heading`);
       }
+    }
+
+    const zhHighlights = required[REQUIRED_HEADINGS.indexOf("### 重点更新")];
+    const zhUpgrade = required[REQUIRED_HEADINGS.indexOf("### 升级说明")];
+    const enHighlights = required[REQUIRED_HEADINGS.indexOf("### Highlights")];
+    const enUpgrade = required[REQUIRED_HEADINGS.indexOf("### Upgrade instructions")];
+
+    const zhCategories = validateCategoryGroup(
+      lines,
+      headings,
+      zhHighlights,
+      zhUpgrade.line,
+      CHINESE_CATEGORY_HEADINGS,
+      errors,
+    );
+    const enCategories = validateCategoryGroup(
+      lines,
+      headings,
+      enHighlights,
+      enUpgrade.line,
+      ENGLISH_CATEGORY_HEADINGS,
+      errors,
+    );
+    if (
+      zhCategories.length > 0
+      && enCategories.length > 0
+      && zhCategories.join(",") !== enCategories.join(",")
+    ) {
+      errors.push("Chinese and English highlight categories must match (New Features / Enhancements / Bug Fixes)");
     }
   }
 

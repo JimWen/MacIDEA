@@ -14,6 +14,25 @@ If a task prepares, validates, or publishes a stable MacIDEA release,
 additionally load `.agents/skills/release-macidea/SKILL.md` before changing
 release notes, version metadata, tags, or release workflows.
 
+### Release Log & About Metadata Rules
+
+- **Mandatory Release Log Structure**: Every stable release log
+  (`docs/releases/v<version>.md`, validated by
+  `node scripts/validate-stable-release-notes.mjs docs/releases/v<version>.md`)
+  MUST state the release objectives first (`### 本版本目标` / `### Release Goal`)
+  and then clearly separate user-visible changes in strict order:
+  **功能新增** (`#### ✨ 功能新增` / `#### ✨ New Features`),
+  **功能增强** (`#### ⚡ 功能增强` / `#### ⚡ Enhancements`), and
+  **问题修复** (`#### 🛠 问题修复` / `#### 🛠 Bug Fixes`).
+- **About Window & Release Date**: Clicking **MacIDEA → About MacIDEA** (or
+  running `About MacIDEA` from Search Everywhere / Welcome screen) MUST open
+  MacIDEA's dedicated About window (`AboutMacIDEAView`) displaying the version,
+  build number, explicit **Release Date (`发布时间`, `MacIDEAReleaseDate`)**,
+  build timestamp (`MacIDEABuildTimestamp`), commit revision, and runtime
+  architecture. Every stable release bump MUST update
+  `CFBundleShortVersionString`, `CFBundleVersion`, and `MacIDEAReleaseDate` in
+  `macos/Resources/Info.plist`.
+
 ## Architecture Documentation
 
 Follow the "Maintain architecture documents by feature" section of
@@ -288,7 +307,10 @@ gates pass:
      breakpoint + locals inspection, packaged `macidea-db-sidecar` SQLite query).
    - When replacing `/Applications/MacIDEA.app`, stage with `ditto`, preserve a
      rollback copy until post-install `codesign` + SHA-256 + launch/quit checks
-     succeed, and confirm zero leftover MacIDEA/LSP/DAP/sidecar processes.
+     succeed, unregister and remove any staged `dist/MacIDEA-*.app` bundles from
+     LaunchServices (`lsregister -u` + `rm -rf`) so macOS only exposes a single
+     `/Applications/MacIDEA.app`, and confirm zero leftover
+     MacIDEA/LSP/DAP/sidecar processes.
 4. **Zero-tolerance correctness vs rational engineering stop boundaries**:
    - Functional regressions, data corruption, silent wrong results, races, and
      leaks have zero tolerance: locate the root cause, add a deterministic
