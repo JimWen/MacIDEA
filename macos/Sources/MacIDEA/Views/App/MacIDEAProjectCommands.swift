@@ -20,12 +20,7 @@ struct MacIDEAProjectCommands: Commands {
             Button("Redo") { presentation.redoWorkspaceEdit() }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
         }
-        CommandGroup(replacing: .appSettings) {
-            items.button("Settings…", .settings)
-        }
-        CommandGroup(after: .appInfo) {
-            items.button("Check for Updates…", .checkUpdates)
-        }
+        MacIDEAAppMenuCommands(items: items)
         CommandGroup(after: .windowArrangement) {
             items.button("Merge All Project Windows", .mergeWindows)
             items.button("Move Project to New Window", .detachWindow)
@@ -87,6 +82,22 @@ struct MacIDEAProjectCommands: Commands {
             items.button("Source Actions…", .sourceActions)
             Divider()
             items.button("Toggle Lightweight / Precision LSP Mode", .toggleLanguageIntelligenceMode)
+        }
+    }
+}
+
+private struct MacIDEAAppMenuCommands: Commands {
+    let items: ProjectCommandMenuItems
+
+    var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            items.button("About MacIDEA", .about)
+        }
+        CommandGroup(after: .appInfo) {
+            items.button("Check for Updates…", .checkUpdates)
+        }
+        CommandGroup(replacing: .appSettings) {
+            items.button("Settings…", .settings)
         }
     }
 }

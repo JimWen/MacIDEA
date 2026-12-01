@@ -1,4 +1,5 @@
 import AppKit
+import MacIDEACoreContracts
 import SwiftUI
 
 struct WelcomeView: View {
@@ -27,9 +28,16 @@ struct WelcomeView: View {
                     Text("MacIDEA")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(MacIDEATheme.primaryText)
-                    Text("\(updateChecker.versionDescription) · macOS")
-                        .font(MacIDEATheme.smallFont)
-                        .foregroundStyle(MacIDEATheme.secondaryText)
+                    Button {
+                        model.showAboutWindow()
+                    } label: {
+                        Text("\(updateChecker.versionDescription) · macOS")
+                            .font(MacIDEATheme.smallFont)
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                    .macideaPointer()
+                    .help(L10n.string("About MacIDEA"))
                     updatePrompt
                 }
             }
@@ -52,25 +60,47 @@ struct WelcomeView: View {
 
             Spacer()
 
-            Button {
-                model.showSettings()
-            } label: {
-                HStack(spacing: 9) {
-                    MacIDEASystemIcon(systemImage: "gearshape")
-                        .font(.system(size: 14))
-                    Text("Settings")
-                        .font(.system(size: 12.5))
-                    Spacer()
+            VStack(spacing: 2) {
+                Button {
+                    model.showAboutWindow()
+                } label: {
+                    HStack(spacing: 9) {
+                        MacIDEASystemIcon(systemImage: "info.circle")
+                            .font(.system(size: 14))
+                        Text("About MacIDEA")
+                            .font(.system(size: 12.5))
+                        Spacer()
+                    }
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(MacIDEATheme.secondaryText)
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 34)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .macideaRowHover()
+
+                Button {
+                    model.showSettings()
+                } label: {
+                    HStack(spacing: 9) {
+                        MacIDEASystemIcon(systemImage: "gearshape")
+                            .font(.system(size: 14))
+                        Text("Settings")
+                            .font(.system(size: 12.5))
+                        Spacer()
+                    }
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .macideaRowHover()
             }
-            .buttonStyle(.plain)
-            .macideaPointer()
-            .macideaRowHover()
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
         }

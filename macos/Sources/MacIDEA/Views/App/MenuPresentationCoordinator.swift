@@ -33,6 +33,7 @@ final class MenuPresentationCoordinator: ObservableObject {
     private let scheduler: any CommandProjectionScheduling
     private let accessChecker: any RecentProjectAccessChecking
     private let refreshNativeFocus: () -> Void
+    var onPresentAboutWindow: (() -> Void)?
     private var observations: [AnyCancellable] = []
     private var modelObservations: [UUID: AnyCancellable] = [:]
     private var globalShortcuts: (any ShortcutDetector)?
@@ -94,6 +95,14 @@ final class MenuPresentationCoordinator: ObservableObject {
                         updates.objectWillChange].map { source in
             source.sink { [weak self] in self?.invalidate() }
         }
+        observations.append(
+            NotificationCenter.default.publisher(for: .macideaShowAboutWindow)
+                .sink { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.presentAboutWindow()
+                    }
+                }
+        )
         globalShortcuts = shortcutFactory.make { [weak self] id in
             self?.perform(id == "settings" ? .settings : .openProject, from: nil)
         }
@@ -337,10 +346,21 @@ final class MenuPresentationCoordinator: ObservableObject {
                 }
                 invalidate()
             }
+        case .about:
+            presentAboutWindow()
         case .checkUpdates:
             guard !updates.isChecking else { return }
             Task { [updates] in await updates.checkForUpdates(manual: true) }
         default: break
+        }
+    }
+
+    private func presentAboutWindow() {
+        guard !stopped else { return }
+        if let onPresentAboutWindow {
+            onPresentAboutWindow()
+        } else {
+            MacIDEAAboutWindowController.shared.present(settings: settings, updates: updates)
         }
     }
 

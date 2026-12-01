@@ -144,6 +144,52 @@ struct WorkbenchMenusAndProjectActionsTests {
         #expect(session.fileExtension == "go")
         #expect(session.rows.contains { $0.kind != DiffRowKind.context })
     }
+
+    @Test
+    func aboutInfoIncludesVersionReleaseDateBuildTimestampAndCommit() {
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let info = MacIDEAAboutInfo(
+            info: [
+                "CFBundleDisplayName": "MacIDEA",
+                "CFBundleShortVersionString": "0.2.0",
+                "CFBundleVersion": "2",
+                "MacIDEAReleaseDate": "2026-12-01",
+                "MacIDEABuildTimestamp": "2026-12-01T01:30:00Z",
+                "MacIDEABuildGitRevision": "24fea96e2da5dde63caa8dad539d75689dfa640e",
+                "MacIDEABuildGitDirty": false
+            ],
+            operatingSystemVersion: "15.4",
+            architecture: "Apple Silicon (arm64)",
+            timeZone: utc
+        )
+
+        #expect(info.version == "0.2.0")
+        #expect(info.buildNumber == "2")
+        #expect(info.releaseDate == "2026-12-01")
+        #expect(info.formattedBuildTimestamp == "2026-12-01 01:30 GMT")
+        #expect(info.commitSummary == "24fea96e2da5")
+        #expect(info.releaseNotesURL.absoluteString == "https://github.com/JimWen/MacIDEA/releases/tag/v0.2.0")
+        #expect(info.copyableSummary.contains("MacIDEA 0.2.0 (Build 2)"))
+        #expect(info.copyableSummary.contains("Release Date: 2026-12-01"))
+        #expect(info.copyableSummary.contains("Commit: 24fea96e2da5"))
+
+        // Falls back to the ISO-8601 build date when MacIDEAReleaseDate is absent.
+        let fallback = MacIDEAAboutInfo(
+            info: [
+                "CFBundleShortVersionString": "0.2.0",
+                "CFBundleVersion": "2",
+                "MacIDEABuildTimestamp": "2026-12-01T09:15:00Z"
+            ],
+            operatingSystemVersion: "15.4",
+            architecture: "Apple Silicon (arm64)",
+            timeZone: utc
+        )
+        #expect(fallback.releaseDate == "2026-12-01")
+
+        #expect(ProjectMenuCommand.about.isApplicationCommand)
+        #expect(ProjectMenuCommand.about.shortcutID == "about-macidea")
+        #expect(MacIDEACommandCatalog.command(id: "about-macidea")?.title == "About MacIDEA")
+    }
 }
 
 @MainActor

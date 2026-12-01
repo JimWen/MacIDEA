@@ -68,6 +68,7 @@ enum MacIDEAActionRegistry {
             action("open-project", model: model) { model.chooseProject() },
             action("close-project", model: model) { model.closeProject() },
             action("settings", model: model) { model.showSettings() },
+            action("about-macidea", model: model) { model.showAboutWindow() },
             action("toggle-language-intelligence-mode", model: model) { model.toggleSessionLanguageIntelligenceMode() },
             action("rebuild-java-index", model: model) { model.rebuildJavaIndex() },
             action("save", model: model) { model.saveActiveDocument() },

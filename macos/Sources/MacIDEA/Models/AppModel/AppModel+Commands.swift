@@ -76,7 +76,7 @@ extension AppModel {
             let enabled: Bool
             switch command {
             case .newProject, .openProject, .openFile, .cloneRepository, .settings,
-                 .languageSettings, .appearanceSettings, .checkUpdates: enabled = true
+                 .about, .languageSettings, .appearanceSettings, .checkUpdates: enabled = true
             case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure,
                  .database, .plugins, .hideAllToolWindows, .resetLayout,
                  .toggleSoftWrap, .zoomIn, .zoomOut, .resetZoom, .toggleLanguageIntelligenceMode:
@@ -304,9 +304,13 @@ extension AppModel {
         case .closeProject, .mergeWindows, .detachWindow, .previousProject, .nextProject:
             break // The native router owns window operations and close confirmation.
         case .newProject, .openProject, .openFile, .cloneRepository, .settings,
-             .languageSettings, .appearanceSettings, .checkUpdates:
+             .about, .languageSettings, .appearanceSettings, .checkUpdates:
             break // Application requests never inherit project execution eligibility.
         }
+    }
+
+    func showAboutWindow() {
+        NotificationCenter.default.post(name: .macideaShowAboutWindow, object: nil)
     }
 
     private func showCommitToolWindow(_ request: ProjectCommandRequest, canBegin: @escaping @MainActor () -> Bool) {

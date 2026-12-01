@@ -11,7 +11,7 @@ struct ProjectCommandContext: Equatable, Hashable, Sendable {
 
 enum ProjectMenuCommand: String, CaseIterable, Sendable {
     case newProject, newFile, newDirectory, openProject, openFile, cloneRepository
-    case closeProject, save, saveAll, closeEditor, synchronize, reloadFromDisk, settings, checkUpdates
+    case closeProject, save, saveAll, closeEditor, synchronize, reloadFromDisk, settings, about, checkUpdates
     case project, structure, commit, find, database, git, terminal, run, debug, tests, problems
     case aiAgent, httpClient, goTools, cargoTools, plugins
     case hideAllToolWindows, resetLayout, splitRight, closeSplit
@@ -39,6 +39,7 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .closeProject: "close-project"
         case .save: "save"
         case .settings: "settings"
+        case .about: "about-macidea"
         case .project: "toggle-project"
         case .structure: "toggle-structure"
         case .commit: "toggle-commit"
@@ -118,7 +119,7 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
     var isApplicationCommand: Bool {
         switch self {
         case .newProject, .openProject, .openFile, .cloneRepository, .settings,
-             .checkUpdates, .languageSettings, .appearanceSettings: true
+             .about, .checkUpdates, .languageSettings, .appearanceSettings: true
         default: false
         }
     }

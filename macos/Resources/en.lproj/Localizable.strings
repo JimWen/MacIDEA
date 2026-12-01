@@ -2136,3 +2136,17 @@
 "On-demand gopls / rust-analyzer / basedpyright for type checks & safe rename" = "On-demand gopls / rust-analyzer / basedpyright for type checks & safe rename";
 "Restart LSP" = "Restart LSP";
 "Language Settings…" = "Language Settings…";
+"About MacIDEA" = "About MacIDEA";
+"Show version, release date, and build information" = "Show version, release date, and build information";
+"Lightweight Native macOS IDE for AI Agent Collaboration" = "Lightweight Native macOS IDE for AI Agent Collaboration";
+"Version" = "Version";
+"Build" = "Build";
+"Release Date" = "Release Date";
+"Build Time" = "Build Time";
+"Build Commit" = "Build Commit";
+"Runtime" = "Runtime";
+"Open-source under Apache-2.0 · Built on native AppKit & Rust Core · Acknowledging Lithe-IDEA & DBX" = "Open-source under Apache-2.0 · Built on native AppKit & Rust Core · Acknowledging Lithe-IDEA & DBX";
+"Copy Version Info" = "Copy Version Info";
+"Copied" = "Copied";
+"Release Notes" = "Release Notes";
+"Check for Updates…" = "Check for Updates…";
