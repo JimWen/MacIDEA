@@ -101,13 +101,18 @@ final class MacPluginPackageResourceService: PluginPackageResourceProviding {
         let repoRoot = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
             .resolvingSymlinksInPath()
             .standardizedFileURL
+        #if arch(x86_64)
+        let hostRustTarget = "x86_64-apple-darwin"
+        #else
+        let hostRustTarget = "aarch64-apple-darwin"
+        #endif
         for subPath in [
+            "rust/target/\(hostRustTarget)/release/\(executableName)",
+            "rust/target/\(hostRustTarget)/debug/\(executableName)",
+            "rust/target/macos/\(hostRustTarget)/release/\(executableName)",
+            "rust/target/macos/\(hostRustTarget)/debug/\(executableName)",
             "rust/target/release/\(executableName)",
-            "rust/target/debug/\(executableName)",
-            "rust/target/aarch64-apple-darwin/release/\(executableName)",
-            "rust/target/aarch64-apple-darwin/debug/\(executableName)",
-            "rust/target/macos/aarch64-apple-darwin/release/\(executableName)",
-            "rust/target/macos/aarch64-apple-darwin/debug/\(executableName)"
+            "rust/target/debug/\(executableName)"
         ] {
             let candidate = repoRoot.appendingPathComponent(subPath).resolvingSymlinksInPath().standardizedFileURL
             if candidate.path.hasPrefix(repoRoot.path + "/"),

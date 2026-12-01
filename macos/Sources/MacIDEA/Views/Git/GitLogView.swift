@@ -2770,12 +2770,17 @@ func gitNewBranchMenuTitle(_ name: String, locale: Locale, bundle: Bundle = .mai
 /// Resolve native UI text with the app locale, independently of the system language.
 func gitLocalizedFormat(_ key: String, _ arguments: CVarArg..., locale: Locale, bundle: Bundle = .main) -> String {
     let format: String
-    if locale.identifier != "en",
-       let translated = MacIDEALocalizationRuntime.shared.translate(key, locale: locale.identifier, fallback: nil) as String?,
-       translated != key || MacIDEALocalizationRuntime.shared.hasPack(for: locale.identifier) {
-        let runtimeFormat = MacIDEALocalizationRuntime.shared.translate(key, locale: locale.identifier, fallback: "")
-        if !runtimeFormat.isEmpty {
-            format = runtimeFormat
+    if locale.identifier != "en" {
+        let translated = MacIDEALocalizationRuntime.shared.translate(key, locale: locale.identifier, fallback: nil)
+        if translated != key || MacIDEALocalizationRuntime.shared.hasPack(for: locale.identifier) {
+            let runtimeFormat = MacIDEALocalizationRuntime.shared.translate(key, locale: locale.identifier, fallback: "")
+            if !runtimeFormat.isEmpty {
+                format = runtimeFormat
+            } else {
+                let localizedBundle = bundle.url(forResource: locale.identifier, withExtension: "lproj")
+                    .flatMap(Bundle.init(url:)) ?? bundle
+                format = localizedBundle.localizedString(forKey: key, value: key, table: nil)
+            }
         } else {
             let localizedBundle = bundle.url(forResource: locale.identifier, withExtension: "lproj")
                 .flatMap(Bundle.init(url:)) ?? bundle

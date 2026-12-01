@@ -121,15 +121,16 @@ for plugin_source in "$ROOT_DIR"/Plugins/mac/Official/*(/N); do
     if [[ -f "$plugin_source/sidecars.json" ]]; then
         cp "$plugin_source/sidecars.json" "$package_dir/sidecars.json"
         rust_target=$([[ "$TRIPLE" == "arm64-apple-macosx" ]] && print "aarch64-apple-darwin" || print "x86_64-apple-darwin")
+        expected_arch=$([[ "$TRIPLE" == "arm64-apple-macosx" ]] && print "arm64" || print "x86_64")
+        cargo_target_root="${CARGO_TARGET_DIR:-$ROOT_DIR/rust/target}"
         sidecar_bins=($(/usr/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(s["executable"] for s in d.get("sidecars",[])))' "$plugin_source/sidecars.json"))
         for sidecar_bin in "${sidecar_bins[@]}"; do
             [[ -n "$sidecar_bin" ]] || continue
             sidecar_src=""
             for candidate in \
-                "$ROOT_DIR/rust/target/$rust_target/$CONFIGURATION/$sidecar_bin" \
-                "$ROOT_DIR/rust/target/macos/$rust_target/$CONFIGURATION/$sidecar_bin" \
-                "$ROOT_DIR/rust/target/$CONFIGURATION/$sidecar_bin"; do
-                if [[ -x "$candidate" ]]; then
+                "$cargo_target_root/$rust_target/$CONFIGURATION/$sidecar_bin" \
+                "$cargo_target_root/macos/$rust_target/$CONFIGURATION/$sidecar_bin"; do
+                if [[ -x "$candidate" ]] && /usr/bin/lipo "$candidate" -verify_arch "$expected_arch" >/dev/null 2>&1; then
                     sidecar_src="$candidate"
                     break
                 fi
@@ -140,7 +141,7 @@ for plugin_source in "$ROOT_DIR"/Plugins/mac/Official/*(/N); do
                 chmod +x "$package_dir/bin/$sidecar_bin"
                 /usr/bin/codesign --force --sign "$SIGNING_IDENTITY" "$package_dir/bin/$sidecar_bin"
             elif [[ "$CONFIGURATION" == "release" && "${MACIDEA_SKIP_HTTP_SIDECAR:-0}" != "1" ]]; then
-                print -u2 -- "Missing release sidecar executable $sidecar_bin for plugin $package_id ($rust_target)"
+                print -u2 -- "Missing release sidecar executable $sidecar_bin for plugin $package_id ($rust_target / $expected_arch)"
                 exit 1
             fi
         done

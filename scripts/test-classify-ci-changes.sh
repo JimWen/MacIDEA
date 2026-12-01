@@ -144,6 +144,16 @@ modify_plugin_source() { printf '%s\n' 'struct UpdatedGoSupportModule {}' > Plug
 modify_plugin_test() { printf '%s\n' 'struct UpdatedGoSupportTests {}' > Plugins/mac/Official/GoSupport/Tests/MacIDEAGoSupportModuleTests/GoSupportTests.swift; }
 modify_plugin_host_source() { printf '%s\n' 'struct UpdatedPluginManager {}' > macos/Sources/MacIDEA/Platform/MacOS/Plugins/MacPluginManager.swift; }
 modify_plugin_host_test() { printf '%s\n' 'struct UpdatedPluginManagerTests {}' > macos/Tests/MacIDEATests/PluginManagerTests.swift; }
+modify_http_plugin_test() { printf '%s\n' 'struct HTTPClientPluginTests {}' > macos/Tests/MacIDEATests/HTTPClientPluginTests.swift; }
+modify_http_sidecar_rust() {
+    mkdir -p rust/macidea-http-sidecar/src
+    printf '%s\n' 'fn main() {}' > rust/macidea-http-sidecar/src/main.rs
+}
+modify_http_sidecar_script() { printf '%s\n' '#!/bin/zsh' 'print -- http-sidecar' > scripts/build-http-sidecar.sh; }
+modify_zh_language_pack() {
+    mkdir -p Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources
+    printf '%s\n' '{"messages":{}}' > Plugins/mac/Official/ChineseSimplifiedLanguagePack/Resources/messages.json
+}
 modify_shared_swift_contract() { printf '%s\n' 'struct UpdatedCoreContracts {}' > macos/Sources/MacIDEACoreContracts/CoreContracts.swift; }
 modify_database_swift() { printf '%s\n' 'struct UpdatedDatabaseModule {}' > macos/Sources/MacIDEADatabaseModule/DatabaseModule.swift; }
 modify_database_swift_test() { printf '%s\n' 'struct UpdatedDatabaseTests {}' > macos/Tests/MacIDEADatabaseModuleTests/DatabaseTests.swift; }
@@ -239,6 +249,18 @@ assert_classification plugin-host-source \
 assert_classification plugin-host-test \
     "$(classification false true false false false false false false)" \
     modify_plugin_host_test
+assert_classification http-plugin-test \
+    "$(classification false true false false false false false false)" \
+    modify_http_plugin_test
+assert_classification http-sidecar-rust \
+    "$(classification false true false false false true false false)" \
+    modify_http_sidecar_rust
+assert_classification http-sidecar-script \
+    "$(classification false true false false false true false false)" \
+    modify_http_sidecar_script
+assert_classification zh-language-pack \
+    "$(classification true true false false false true false false)" \
+    modify_zh_language_pack
 assert_classification shared-swift-contract \
     "$(classification true true true false false true false false)" \
     modify_shared_swift_contract

@@ -173,6 +173,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app_path/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app_path/Contents/Info.plist"
           for build_key in \
+            MacIDEAReleaseDate \
             MacIDEABuildGitRevision \
             MacIDEABuildGitBranch \
             MacIDEABuildGitDirty \
@@ -183,9 +184,16 @@ jobs:
           for plugin in \
             dev.macidea.plugin.go-support/GoSupport.bundle \
             dev.macidea.plugin.rust-support/RustSupport.bundle \
-            dev.macidea.plugin.python-support/PythonSupport.bundle; do
+            dev.macidea.plugin.python-support/PythonSupport.bundle \
+            dev.macidea.plugin.http-client/HTTPSupport.bundle; do
             test -d "$app_path/Contents/Resources/OfficialPlugins/$plugin"
           done
+          http_sidecar="$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar"
+          test -x "$http_sidecar"
+          lipo "$http_sidecar" -verify_arch "$MACIDEA_ARCH"
+          test -f "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.langpack-zh-hans/Resources/messages.json"
+          test -d "$app_path/Contents/Resources/en.lproj"
+          test ! -d "$app_path/Contents/Resources/zh-Hans.lproj"
           hdiutil imageinfo "$dmg_path" > /dev/null
           test -s "$dmg_path"
           (cd dist && shasum -a 256 -c "MacIDEA-${MACIDEA_VERSION}-${MACIDEA_ARCH}.dmg.sha256")

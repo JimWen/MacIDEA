@@ -68,4 +68,92 @@ assert_plist_value MacIDEABuildGitDirty "true"
 assert_plist_value MacIDEABuildTimestamp "2026-01-02T03:04:05Z"
 assert_plist_value MacIDEAReleaseDate "2026-01-02"
 
+# Guard against Swift 6.4-only ternary leading-dot Color inference inside generic
+# `.foregroundStyle<S: ShapeStyle>(...)`, which breaks Swift 6.2 on macos-15 CI.
+/usr/bin/python3 - <<'PY'
+import pathlib, re, sys
+
+call_start = re.compile(r'\.foregroundStyle\(')
+ternary_bare_color = re.compile(
+    r'(?:(?<![\w\)])\?\s*|:\s*)\.(white|black|clear|red|green|blue|orange|yellow|gray|purple|pink|cyan|indigo|mint|teal|brown|primary|secondary|accentColor)\b'
+)
+
+def extract_balanced(text: str, start: int) -> str:
+    depth = 1
+    i = start
+    n = len(text)
+    in_string = False
+    while i < n and depth > 0:
+        ch = text[i]
+        if in_string:
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+        i += 1
+    return text[start:i - 1] if depth == 0 else text[start:]
+
+def find_violations(text: str):
+    hits = []
+    for match in call_start.finditer(text):
+        inner = extract_balanced(text, match.end())
+        if '?' in inner and ':' in inner and ternary_bare_color.search(inner):
+            line = text.count('\n', 0, match.start()) + 1
+            hits.append((line, ' '.join(inner.split())))
+    return hits
+
+# Self-test detector so regressions in the check itself fail closed.
+assert find_violations('Text("a").foregroundStyle(isSelected ? .white.opacity(0.8) : MacIDEATheme.primaryText)'), \
+    "Swift 6.2 foregroundStyle detector failed to catch known violation"
+assert not find_violations('Text("a").foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.primaryText)'), \
+    "Swift 6.2 foregroundStyle detector produced a false positive on Color.white"
+
+violations = []
+for root in ('macos/Sources', 'macos/Tests', 'Plugins/mac/Official'):
+    root_path = pathlib.Path(root)
+    if not root_path.exists():
+        continue
+    for swift_file in sorted(root_path.rglob('*.swift')):
+        content = swift_file.read_text(encoding='utf-8', errors='ignore')
+        for line, snippet in find_violations(content):
+            violations.append(f"{swift_file}:{line}: .foregroundStyle({snippet})")
+
+if violations:
+    sys.stderr.write(
+        "Swift 6.2 foregroundStyle compatibility violation:\n"
+        "Use explicit Color.<name> (e.g., Color.white) instead of leading-dot colors inside ternary .foregroundStyle(...) calls.\n"
+        + "\n".join(violations) + "\n"
+    )
+    sys.exit(1)
+PY
+
+/usr/bin/ruby -ryaml -e '
+  workflow = YAML.load_file(".github/workflows/ci-plugins.yml")
+  steps = workflow.dig("jobs", "plugin-tests", "steps") || []
+  sidecar_idx = steps.index do |step|
+    run_script = step["run"].to_s
+    run_script.lines.any? { |l| !l.lstrip.start_with?("#") && l.include?("./scripts/build-http-sidecar.sh") }
+  end
+  test_idx = steps.index do |step|
+    run_script = step["run"].to_s
+    run_script.lines.any? { |l| !l.lstrip.start_with?("#") && l.include?("test-stability-macos.sh") }
+  end
+  if sidecar_idx.nil? || test_idx.nil? || sidecar_idx >= test_idx
+    abort "macOS Plugin CI (.github/workflows/ci-plugins.yml) must execute ./scripts/build-http-sidecar.sh in a step before test-stability-macos.sh"
+  end
+'
+
+if ! /usr/bin/grep -Fq -- '-verify_arch "$expected_arch"' scripts/build-official-plugins.sh; then
+    print -u2 -- "scripts/build-official-plugins.sh must verify sidecar architecture slices with lipo -verify_arch"
+    exit 1
+fi
+
 print -- "macOS app build safety verification passed"

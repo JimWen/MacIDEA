@@ -76,6 +76,9 @@ Established as MacIDEA's closed-loop engineering standards and refined from MacI
    - Guard every async subprocess/network/search/refresh callback with an `operationID` or `generation` token (`RunService`, `LanguageTestService`, `GitFeatureModel`, `SearchFeatureModel`, `AIAgentFeatureModel`, `VirtualizedCodeView`, `FileStructurePopoverView`) so late callbacks from restarted or cancelled work can never clear or pollute active state.
    - Keep stopped `MacRawProcessSession` tokens registered in `ManagedProcessRegistry` until async termination cleanup completes.
    - Provide `contentIdentity: { featureIdentity(...) }` on every optional module renderer in `WorkbenchModuleUIComposition` wrapped in `.equatable()`.
+5. **Swift 6.2 (`macos-15`) CI Compatibility & Cross-Arch Packaging Discipline**:
+   - Local development may run Swift 6.4 + macOS 26.5 SDK while GitHub Actions `macos-15` runs **Swift 6.2 + macOS 15 SDK**. Never rely on Swift 6.4-only type inference such as bare leading-dot `.white` / `.white.opacity(...)` inside ternary expressions passed to generic `.foregroundStyle<S: ShapeStyle>(...)` (always use explicit `Color.white`), never call `@MainActor`-isolated helpers from `NSView`/`NSTextField` `deinit`, always keep `CommandMenu`/`Menu`/`@CommandsBuilder` blocks at ≤10 direct children using `Group { ... }`, and write explicit `import Combine` when declaring `ObservableObject`/`@Published`.
+   - Every CI lane whose test filter runs sidecar-backed plugin tests (`HTTPClientPluginTests`) MUST build `macidea-http-sidecar` first; `build-official-plugins.sh` MUST check `lipo -verify_arch` for the requested triple instead of falling back to untargeted host binaries; `package-app.sh` MUST fail loudly if an `x86_64` sidecar slice is missing in universal mode. Enforced statically by `scripts/verify-macos-app-build-safety.sh`.
 
 ---
 

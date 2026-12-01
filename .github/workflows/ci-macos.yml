@@ -328,10 +328,14 @@ jobs:
             "$app_path/Contents/MacOS/MacIDEA" \
             "$app_path/Contents/Frameworks/Sparkle.framework/Sparkle" \
             "$app_path/Contents/Helpers/macidea-db-sidecar" \
-            "$app_path/Contents/Helpers/macidea-db-mcp"; do
+            "$app_path/Contents/Helpers/macidea-db-mcp" \
+            "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar"; do
             test -x "$executable"
             lipo "$executable" -verify_arch "${architectures[@]}"
           done
+          test -f "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.langpack-zh-hans/Resources/messages.json"
+          test -d "$app_path/Contents/Resources/en.lproj"
+          test ! -d "$app_path/Contents/Resources/zh-Hans.lproj"
           hdiutil imageinfo "dist/$dmg_name" > /dev/null
           test -s "dist/$dmg_name"
           (cd dist && shasum -a 256 "$dmg_name" > "$dmg_name.sha256" && shasum -a 256 -c "$dmg_name.sha256")

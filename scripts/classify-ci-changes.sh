@@ -126,10 +126,15 @@ while IFS=$'\t' read -r status first_path _; do
             macos_release=true
             git_validation=true
             ;;
+        plugins/mac/official/chinesesimplifiedlanguagepack/*)
+            swift=true
+            plugins=true
+            macos_release=true
+            ;;
         plugins/mac/*|macos/tests/macideaofficialpluginverifier/*)
             plugins=true
             ;;
-        macos/tests/macideatests/nativepluginloadertests.swift|macos/tests/macideatests/pluginmanagementpresentationtests.swift|macos/tests/macideatests/pluginmanagertests.swift|macos/tests/macideatests/pluginpackagestoretests.swift)
+        macos/tests/macideatests/httpclientplugintests.swift|macos/tests/macideatests/nativepluginloadertests.swift|macos/tests/macideatests/pluginmanagementpresentationtests.swift|macos/tests/macideatests/pluginmanagertests.swift|macos/tests/macideatests/pluginpackagestoretests.swift)
             plugins=true
             ;;
         macos/sources/macidea/macideaapp.swift|macos/sources/macidea/application/features/pluginmanagement.swift|macos/sources/macidea/core/language/pluginlanguageprovidercatalogsource.swift|macos/sources/macidea/models/appmodel/appmodel+pluginmanagement.swift|macos/sources/macidea/platform/macos/plugins/*|macos/sources/macidea/views/app/pluginmanagementview.swift|macos/sources/macidea/views/workbench/workbenchmoduleuicomposition.swift|macos/sources/macideaapplicationkernel/plugins/*|macos/sources/macideamoduleapi/catalog/bundledlanguageplugincatalog.swift|macos/sources/macideamoduleapi/plugins/*)
@@ -294,6 +299,10 @@ while IFS=$'\t' read -r status first_path _; do
             # tests are not sufficient to validate their production target.
             macos_release=true
             ;;
+        rust/macidea-http-sidecar/*)
+            plugins=true
+            macos_release=true
+            ;;
         rust/*)
             # Unknown Rust workspace paths fail closed across all Rust-backed
             # products because workspace configuration can affect every crate.
@@ -327,6 +336,10 @@ while IFS=$'\t' read -r status first_path _; do
             ;;
         scripts/verify-official-plugins.sh|scripts/build-official-plugins.sh)
             plugins=true
+            ;;
+        scripts/build-http-sidecar.sh)
+            plugins=true
+            macos_release=true
             ;;
         scripts/prepare-rust-core-link.sh|scripts/test-rust-core-link.mjs)
             swift=true

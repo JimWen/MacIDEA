@@ -222,28 +222,28 @@ struct QuickSwitchSchemeView: View {
                         HStack(spacing: 8) {
                             Text("\(row.number).")
                                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(isSelected ? .white.opacity(0.85) : MacIDEATheme.tertiaryText)
+                                .foregroundStyle(isSelected ? Color.white.opacity(0.85) : MacIDEATheme.tertiaryText)
                                 .frame(width: 18, alignment: .trailing)
 
                             Text(row.title)
                                 .font(.system(size: 12.5, weight: row.isActive ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? .white : MacIDEATheme.primaryText)
+                                .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
 
                             Spacer(minLength: 8)
 
                             if let subtitle = row.subtitle {
                                 Text(subtitle)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(isSelected ? .white.opacity(0.82) : MacIDEATheme.secondaryText)
+                                    .foregroundStyle(isSelected ? Color.white.opacity(0.82) : MacIDEATheme.secondaryText)
                             }
                             if row.isActive {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(isSelected ? .white : MacIDEATheme.accent)
+                                    .foregroundStyle(isSelected ? Color.white : MacIDEATheme.accent)
                             } else if row.hasSubmenu {
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(isSelected ? .white.opacity(0.8) : MacIDEATheme.tertiaryText)
+                                    .foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.tertiaryText)
                             }
                         }
                         .padding(.horizontal, 10)

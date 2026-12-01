@@ -6,6 +6,7 @@ ROOT_DIR="${0:A:h:h}"
 ARCH="${MACIDEA_ARCH:-$(uname -m)}"
 CONFIGURATION="${MACIDEA_RUST_CONFIGURATION:-release}"
 MANIFEST="$ROOT_DIR/rust/Cargo.toml"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT_DIR/rust/target}"
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
@@ -25,10 +26,10 @@ build_arch() {
     fi
     if [[ "$CONFIGURATION" == "release" ]]; then
         cargo build --manifest-path "$MANIFEST" --release --target "$target" -p macidea-http-sidecar >&2
-        print -r -- "$ROOT_DIR/rust/target/$target/release/macidea-http-sidecar"
+        print -r -- "$TARGET_ROOT/$target/release/macidea-http-sidecar"
     else
         cargo build --manifest-path "$MANIFEST" --target "$target" -p macidea-http-sidecar >&2
-        print -r -- "$ROOT_DIR/rust/target/$target/debug/macidea-http-sidecar"
+        print -r -- "$TARGET_ROOT/$target/debug/macidea-http-sidecar"
     fi
 }
 
@@ -39,7 +40,7 @@ case "$ARCH" in
     universal)
         build_arch arm64 >/dev/null
         build_arch x86_64 >/dev/null
-        print -r -- "$ROOT_DIR/rust/target/aarch64-apple-darwin/$CONFIGURATION/macidea-http-sidecar"
+        print -r -- "$TARGET_ROOT/aarch64-apple-darwin/$CONFIGURATION/macidea-http-sidecar"
         ;;
     *)
         print -u2 -- "Unsupported HTTP sidecar architecture: $ARCH"

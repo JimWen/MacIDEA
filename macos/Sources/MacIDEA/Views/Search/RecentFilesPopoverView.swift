@@ -111,7 +111,9 @@ final class QuickPopupFilterTextField: NSTextField {
     }
 
     deinit {
-        removeMonitor()
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
     }
 }
 
@@ -280,17 +282,17 @@ struct RecentFilesPopoverView: View {
                     HStack(spacing: 8) {
                         Image(systemName: entry.systemImage)
                             .font(.system(size: 12))
-                            .foregroundStyle(isSelected ? .white : MacIDEATheme.secondaryText)
+                            .foregroundStyle(isSelected ? Color.white : MacIDEATheme.secondaryText)
                             .frame(width: 16)
                         Text(entry.title)
                             .font(.system(size: 12.5))
-                            .foregroundStyle(isSelected ? .white : MacIDEATheme.primaryText)
+                            .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         if let shortcut = model.keyboardShortcutFeature.displayText(for: entry.commandID) {
                             Text(shortcut)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(isSelected ? .white.opacity(0.85) : MacIDEATheme.tertiaryText)
+                                .foregroundStyle(isSelected ? Color.white.opacity(0.85) : MacIDEATheme.tertiaryText)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -338,12 +340,12 @@ struct RecentFilesPopoverView: View {
                             )
                             Text(url.lastPathComponent)
                                 .font(.system(size: 12.5, weight: isOpen ? .medium : .regular))
-                                .foregroundStyle(isSelected ? .white : MacIDEATheme.primaryText)
+                                .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
                                 .lineLimit(1)
                             Spacer(minLength: 8)
                             Text(relativeDisplayPath(for: url))
                                 .font(.system(size: 11))
-                                .foregroundStyle(isSelected ? .white.opacity(0.8) : MacIDEATheme.tertiaryText)
+                                .foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.tertiaryText)
                                 .lineLimit(1)
                                 .truncationMode(.head)
                         }

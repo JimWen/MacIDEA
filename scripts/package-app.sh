@@ -127,17 +127,26 @@ if [[ "$ARCH" == "universal" ]]; then
             "$x86_64_plugin/$plugin_executable" \
             -output "$universal_plugin"
         mv "$universal_plugin" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/$plugin_executable"
-        if [[ -d "$arm64_plugin/bin" ]]; then
+        if [[ -d "$arm64_plugin/bin" || -d "$x86_64_plugin/bin" ]]; then
+            for x86_64_sidecar in "$x86_64_plugin/bin"/*(.N); do
+                sidecar_name="${x86_64_sidecar:t}"
+                if [[ ! -x "$arm64_plugin/bin/$sidecar_name" ]]; then
+                    print -u2 -- "Missing arm64 plugin sidecar for universal packaging: $plugin_id/bin/$sidecar_name"
+                    exit 1
+                fi
+            done
             for arm64_sidecar in "$arm64_plugin/bin"/*(.N); do
                 sidecar_name="${arm64_sidecar:t}"
                 x86_64_sidecar="$x86_64_plugin/bin/$sidecar_name"
-                if [[ -x "$x86_64_sidecar" ]]; then
-                    universal_sidecar=$(mktemp "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/.sidecar.XXXXXX")
-                    lipo -create "$arm64_sidecar" "$x86_64_sidecar" -output "$universal_sidecar"
-                    mv "$universal_sidecar" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
-                    chmod +x "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
-                    codesign --force --sign "$SIGNING_IDENTITY" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
+                if [[ ! -x "$x86_64_sidecar" ]]; then
+                    print -u2 -- "Missing x86_64 plugin sidecar for universal packaging: $plugin_id/bin/$sidecar_name"
+                    exit 1
                 fi
+                universal_sidecar=$(mktemp "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/.sidecar.XXXXXX")
+                lipo -create "$arm64_sidecar" "$x86_64_sidecar" -output "$universal_sidecar"
+                mv "$universal_sidecar" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
+                chmod +x "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
+                codesign --force --sign "$SIGNING_IDENTITY" "$OFFICIAL_PLUGIN_DESTINATION/$plugin_id/bin/$sidecar_name"
             done
         fi
         codesign --force --sign "$SIGNING_IDENTITY" \

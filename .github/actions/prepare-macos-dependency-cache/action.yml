@@ -146,7 +146,7 @@ runs:
           rust/target/**/.fingerprint
           rust/target/**/build
           rust/target/**/deps
-        key: macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-${{ inputs.cargo-build-architecture }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'rust/.cargo/**', 'scripts/build-rust-core.sh', 'scripts/build-database-*.sh') }}
+        key: macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-${{ inputs.cargo-build-architecture }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'rust/.cargo/**', 'scripts/build-rust-core.sh', 'scripts/build-database-*.sh', 'scripts/build-http-sidecar.sh') }}
         restore-keys: |
           macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-${{ inputs.cargo-build-architecture }}-
           macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-universal-
@@ -161,7 +161,7 @@ runs:
           rust/target/**/.fingerprint
           rust/target/**/build
           rust/target/**/deps
-        key: macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-${{ inputs.cargo-build-architecture }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'rust/.cargo/**', 'scripts/build-rust-core.sh', 'scripts/build-database-*.sh') }}
+        key: macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-${{ inputs.cargo-build-architecture }}-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml', 'rust/.cargo/**', 'scripts/build-rust-core.sh', 'scripts/build-database-*.sh', 'scripts/build-http-sidecar.sh') }}
         restore-keys: |
           macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-${{ inputs.cargo-build-architecture }}-
           macos-cargo-build-v1-${{ runner.arch }}-${{ steps.cargo_build_identity.outputs.identity }}-universal-

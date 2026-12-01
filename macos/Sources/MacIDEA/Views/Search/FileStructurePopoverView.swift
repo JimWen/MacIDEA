@@ -86,7 +86,7 @@ struct FileStructurePopoverView: View {
                                 HStack(spacing: 8) {
                                     Text(item.kindBadge.letter)
                                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(isSelected ? .white : item.kindBadge.color)
+                                        .foregroundStyle(isSelected ? Color.white : item.kindBadge.color)
                                         .frame(width: 16, height: 16)
                                         .background(
                                             RoundedRectangle(cornerRadius: 3)
@@ -98,18 +98,18 @@ struct FileStructurePopoverView: View {
                                         )
                                     Text(item.name)
                                         .font(.system(size: 12.5))
-                                        .foregroundStyle(isSelected ? .white : MacIDEATheme.primaryText)
+                                        .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
                                         .lineLimit(1)
                                     if let detail = item.detail, !detail.isEmpty {
                                         Text(detail)
                                             .font(.system(size: 11))
-                                            .foregroundStyle(isSelected ? .white.opacity(0.8) : MacIDEATheme.tertiaryText)
+                                            .foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.tertiaryText)
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 8)
                                     Text(":\(item.line + 1)")
                                         .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(isSelected ? .white.opacity(0.8) : MacIDEATheme.tertiaryText)
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.tertiaryText)
                                 }
                                 .padding(.leading, CGFloat(min(item.depth, 6)) * 14 + 10)
                                 .padding(.trailing, 10)

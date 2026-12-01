@@ -29,6 +29,7 @@ required_executables=(
     "$app_path/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater"
     "$app_path/Contents/Helpers/macidea-db-sidecar"
     "$app_path/Contents/Helpers/macidea-db-mcp"
+    "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar"
 )
 for executable in "${required_executables[@]}"; do
     if [[ ! -x "$executable" ]]; then
@@ -61,7 +62,16 @@ for retired_resource in "$app_path/Contents/Resources/LanguageServers"/jdk*(N) \
     fi
 done
 /usr/bin/lipo "$app_path/Contents/Frameworks/Sparkle.framework/Sparkle" -verify_arch arm64 x86_64
+/usr/bin/lipo "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar" -verify_arch arm64 x86_64
 /usr/bin/otool -l "$app_path/Contents/MacOS/MacIDEA" | /usr/bin/grep -F '@executable_path/../Frameworks' >/dev/null
+if [[ ! -d "$app_path/Contents/Resources/en.lproj" || -d "$app_path/Contents/Resources/zh-Hans.lproj" ]]; then
+    print -u2 -- "Packaged host app must ship en.lproj only (without zh-Hans.lproj)"
+    exit 1
+fi
+if [[ ! -f "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.langpack-zh-hans/Resources/messages.json" ]]; then
+    print -u2 -- "Packaged app is missing official Chinese language pack messages.json"
+    exit 1
+fi
 
 plugin_manifests=("$app_path/Contents/Resources/OfficialPlugins"/*/plugin.json(N))
 if (( ${#plugin_manifests[@]} == 0 )); then

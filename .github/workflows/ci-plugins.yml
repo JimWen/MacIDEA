@@ -87,10 +87,22 @@ jobs:
         with:
           swift-version: "6.2"
 
-      - name: Prepare verified SwiftPM cache
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Prepare verified SwiftPM and Cargo caches
         uses: ./.github/actions/prepare-macos-dependency-cache
         with:
           swiftpm: "true"
+          cargo: "true"
+
+      - name: Test and build debug HTTP Client sidecar for plugin tests
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml -p macidea-http-sidecar -- --check
+          cargo test --manifest-path rust/Cargo.toml -p macidea-http-sidecar
+          MACIDEA_RUST_CONFIGURATION=debug ./scripts/build-http-sidecar.sh
 
       - name: Run plugin-focused Swift tests
         timeout-minutes: 20

@@ -29,59 +29,69 @@ struct MacIDEAProjectCommands: Commands {
             items.button("Next Project Tab", .nextProject)
         }
         CommandMenu("Navigate") {
-            items.button("Back", .back)
-            items.button("Forward", .forward)
-            Divider()
-            items.button("Search Everywhere…", .searchEverywhere)
-            items.button("Go to Type…", .goToType)
-            items.button("Go to File…", .goToFile)
-            items.button("Recent Files…", .recentFiles)
-            items.button("File Structure…", .fileStructurePopup)
-            items.button("Go to Line…", .goToLine)
-            items.button("Select in Project View", .selectInProjectView)
-            Divider()
-            items.button("Go to Definition", .definition)
-            items.button("Go to Implementation", .implementation)
-            items.button("Find Usages", .usages)
-            Divider()
-            items.button("Next Highlighted Error", .nextError)
-            items.button("Previous Highlighted Error", .previousError)
-            Divider()
-            items.button("Previous Tab", .previousEditorTab)
-            items.button("Next Tab", .nextEditorTab)
+            Group {
+                items.button("Back", .back)
+                items.button("Forward", .forward)
+                Divider()
+                items.button("Search Everywhere…", .searchEverywhere)
+                items.button("Go to Type…", .goToType)
+                items.button("Go to File…", .goToFile)
+                items.button("Recent Files…", .recentFiles)
+                items.button("File Structure…", .fileStructurePopup)
+                items.button("Go to Line…", .goToLine)
+                items.button("Select in Project View", .selectInProjectView)
+            }
+            Group {
+                Divider()
+                items.button("Go to Definition", .definition)
+                items.button("Go to Implementation", .implementation)
+                items.button("Find Usages", .usages)
+                Divider()
+                items.button("Next Highlighted Error", .nextError)
+                items.button("Previous Highlighted Error", .previousError)
+                Divider()
+                items.button("Previous Tab", .previousEditorTab)
+                items.button("Next Tab", .nextEditorTab)
+            }
         }
         CommandMenu("Code") {
-            items.button("Complete Symbol", .completeSymbol)
-            items.button("Parameter Info", .parameterInfo)
-            items.button("Quick Documentation", .quickDocumentation)
-            Divider()
-            items.button("Comment with Line Comment", .commentLine)
-            items.button("Duplicate Line", .duplicateLine)
-            items.button("Delete Line", .deleteLine)
-            items.button("Move Line Up", .moveLineUp)
-            items.button("Move Line Down", .moveLineDown)
-            Divider()
-            Menu("Folding") {
-                items.button("Expand", .foldExpand)
-                items.button("Collapse", .foldCollapse)
-                items.button("Expand Recursively", .foldExpandRecursively)
-                items.button("Collapse Recursively", .foldCollapseRecursively)
-                items.button("Fold Selection / Remove Region", .foldSelection)
+            Group {
+                items.button("Complete Symbol", .completeSymbol)
+                items.button("Parameter Info", .parameterInfo)
+                items.button("Quick Documentation", .quickDocumentation)
                 Divider()
-                items.button("Expand All", .foldExpandAll)
-                items.button("Collapse All", .foldCollapseAll)
+                items.button("Comment with Line Comment", .commentLine)
+                items.button("Duplicate Line", .duplicateLine)
+                items.button("Delete Line", .deleteLine)
+                items.button("Move Line Up", .moveLineUp)
+                items.button("Move Line Down", .moveLineDown)
+                Divider()
             }
-            Divider()
-            items.button("Extend Selection", .extendSelection)
-            items.button("Shrink Selection", .shrinkSelection)
-            items.button("Move Caret to Matching Brace", .jumpToMatchingDelimiter)
-            Divider()
-            items.button("Rename Symbol…", .renameSymbol)
-            items.button("Refactor This…", .refactorThis)
-            items.button("Format Document", .formatDocument)
-            items.button("Source Actions…", .sourceActions)
-            Divider()
-            items.button("Toggle Lightweight / Precision LSP Mode", .toggleLanguageIntelligenceMode)
+            Group {
+                Menu("Folding") {
+                    items.button("Expand", .foldExpand)
+                    items.button("Collapse", .foldCollapse)
+                    items.button("Expand Recursively", .foldExpandRecursively)
+                    items.button("Collapse Recursively", .foldCollapseRecursively)
+                    items.button("Fold Selection / Remove Region", .foldSelection)
+                    Divider()
+                    items.button("Expand All", .foldExpandAll)
+                    items.button("Collapse All", .foldCollapseAll)
+                }
+                Divider()
+                items.button("Extend Selection", .extendSelection)
+                items.button("Shrink Selection", .shrinkSelection)
+                items.button("Move Caret to Matching Brace", .jumpToMatchingDelimiter)
+                Divider()
+            }
+            Group {
+                items.button("Rename Symbol…", .renameSymbol)
+                items.button("Refactor This…", .refactorThis)
+                items.button("Format Document", .formatDocument)
+                items.button("Source Actions…", .sourceActions)
+                Divider()
+                items.button("Toggle Lightweight / Precision LSP Mode", .toggleLanguageIntelligenceMode)
+            }
         }
     }
 }
@@ -108,24 +118,30 @@ private struct MacIDEAViewCommands: Commands {
     var body: some Commands {
         CommandGroup(before: .toolbar) {
             Menu("Tool Windows") {
-                items.toggle("Project", .project)
-                items.toggle("Structure", .structure)
-                items.toggle("Commit", .commit)
-                items.toggle("Find", .find)
-                items.toggle("Database", .database)
-                Divider()
-                items.toggle("Git", .git)
-                items.toggle("Terminal", .terminal)
-                items.toggle("Run", .run)
-                items.toggle("Debug", .debug)
-                items.toggle("Problems", .problems)
-                items.toggle("Tests", .tests)
-                Divider()
-                items.toggle("AI Agent", .aiAgent)
-                items.toggle("HTTP Client", .httpClient)
-                items.toggle("Go Tools", .goTools)
-                items.toggle("Cargo", .cargoTools)
-                items.button("Plugins", .plugins)
+                Group {
+                    items.toggle("Project", .project)
+                    items.toggle("Structure", .structure)
+                    items.toggle("Commit", .commit)
+                    items.toggle("Find", .find)
+                    items.toggle("Database", .database)
+                    Divider()
+                }
+                Group {
+                    items.toggle("Git", .git)
+                    items.toggle("Terminal", .terminal)
+                    items.toggle("Run", .run)
+                    items.toggle("Debug", .debug)
+                    items.toggle("Problems", .problems)
+                    items.toggle("Tests", .tests)
+                    Divider()
+                }
+                Group {
+                    items.toggle("AI Agent", .aiAgent)
+                    items.toggle("HTTP Client", .httpClient)
+                    items.toggle("Go Tools", .goTools)
+                    items.toggle("Cargo", .cargoTools)
+                    items.button("Plugins", .plugins)
+                }
             }
             Menu("Active Editor") {
                 items.toggle("Soft Wrap", .toggleSoftWrap)
@@ -272,18 +288,22 @@ private struct MacIDEAToolCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Run") {
-            items.button("Run", .runConfiguration)
-            items.button("Debug", .debugConfiguration)
-            items.button("Stop Run", .stopRun)
-            items.button("Stop Debug", .stopDebug)
-            Divider()
-            items.button("Debug: Resume", .debugResume)
-            items.button("Debug: Step Over", .debugStepOver)
-            items.button("Debug: Step Into", .debugStepInto)
-            items.button("Debug: Step Out", .debugStepOut)
-            Divider()
-            items.button("Toggle Line Breakpoint", .toggleBreakpoint)
-            items.button("View Breakpoints…", .viewBreakpoints)
+            Group {
+                items.button("Run", .runConfiguration)
+                items.button("Debug", .debugConfiguration)
+                items.button("Stop Run", .stopRun)
+                items.button("Stop Debug", .stopDebug)
+                Divider()
+            }
+            Group {
+                items.button("Debug: Resume", .debugResume)
+                items.button("Debug: Step Over", .debugStepOver)
+                items.button("Debug: Step Into", .debugStepInto)
+                items.button("Debug: Step Out", .debugStepOut)
+                Divider()
+                items.button("Toggle Line Breakpoint", .toggleBreakpoint)
+                items.button("View Breakpoints…", .viewBreakpoints)
+            }
         }
         CommandMenu("Tools") {
             items.button("Terminal", .terminal)
@@ -300,29 +320,33 @@ private struct MacIDEAToolCommands: Commands {
             }
         }
         CommandMenu("Git") {
-            items.button("Commit…", .showCommit)
-            items.button("Push…", .push)
-            items.button("Update Project…", .update)
-            items.button("Fetch", .fetch)
-            Divider()
-            items.button("Branches…", .branches)
-            items.button("New Branch…", .newBranch)
-            items.button("Compare with Current Branch", .gitCompareWithBranch)
-            items.button("Show Log", .showLog)
-            Divider()
-            Menu("Current File") {
-                items.button("Show Git Diff", .gitFileDiff)
-                items.button("Show History", .gitFileHistory)
-                items.toggle("Annotate with Git Blame", .toggleBlame)
+            Group {
+                items.button("Commit…", .showCommit)
+                items.button("Push…", .push)
+                items.button("Update Project…", .update)
+                items.button("Fetch", .fetch)
                 Divider()
-                items.button("Rollback…", .gitFileRollback)
+                items.button("Branches…", .branches)
+                items.button("New Branch…", .newBranch)
+                items.button("Compare with Current Branch", .gitCompareWithBranch)
+                items.button("Show Log", .showLog)
+                Divider()
             }
-            Divider()
-            items.button("Stash / Shelve Changes…", .gitStashShelf)
-            items.button("Manage Worktrees…", .gitWorktrees)
-            Divider()
-            items.button("Create Patch…", .gitCreatePatch)
-            items.button("Apply Patch…", .gitApplyPatch)
+            Group {
+                Menu("Current File") {
+                    items.button("Show Git Diff", .gitFileDiff)
+                    items.button("Show History", .gitFileHistory)
+                    items.toggle("Annotate with Git Blame", .toggleBlame)
+                    Divider()
+                    items.button("Rollback…", .gitFileRollback)
+                }
+                Divider()
+                items.button("Stash / Shelve Changes…", .gitStashShelf)
+                items.button("Manage Worktrees…", .gitWorktrees)
+                Divider()
+                items.button("Create Patch…", .gitCreatePatch)
+                items.button("Apply Patch…", .gitApplyPatch)
+            }
         }
     }
 }

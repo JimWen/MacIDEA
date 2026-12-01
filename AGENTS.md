@@ -259,6 +259,34 @@ its regression tests intact:
     side-table decoders (`PluginLanguagePackEnvelope`,
     `LanguageSyntaxEnrichment`). See
     `docs/architecture/engineering-principles.md` for full Rust/Swift rules.
+12. **Swift 6.4 local vs Swift 6.2 (`macos-15`) CI compatibility, menu builder
+    limits & sidecar CI prerequisites**: GitHub Actions `macos-15` compiles with
+    **Swift 6.2 + macOS 15 SDK** (strictly older than local Swift 6.4 +
+    macOS 26.5 SDK). To prevent green-local / red-CI releases:
+    - **Never write leading-dot colors inside ternaries passed to generic
+      `.foregroundStyle<S: ShapeStyle>(...)`** (e.g.,
+      `.foregroundStyle(isSelected ? .white : ...)` or
+      `.foregroundStyle(isSelected ? .white.opacity(0.8) : ...)`): Swift 6.4
+      infers `Color`, whereas Swift 6.2 fails with `cannot infer contextual base
+      in reference to member 'white'`. Always spell out `Color.white`,
+      `Color.clear`, etc. (enforced statically by
+      `scripts/verify-macos-app-build-safety.sh`).
+    - **Never call `@MainActor`-isolated methods from `deinit`** on `NSView` /
+      `NSTextField` / `NSResponder` subclasses (e.g., `QuickPopupFilterTextField`
+      calling `removeMonitor()` in `deinit`); inline `NSEvent.removeMonitor(...)`
+      directly on stored monitor handles in `deinit`.
+    - **Write explicit `import Combine`** in files declaring `ObservableObject`
+      or `@Published`, and keep every SwiftUI `CommandMenu` / `Menu` /
+      `@CommandsBuilder` block at **≤10 direct children** via `Group { ... }`.
+    - **Build required Rust sidecars before Swift plugin tests in CI and verify
+      sidecar architecture slices during packaging**: any workflow running
+      `HTTPClientPluginTests` (`ci-plugins.yml`) MUST install Rust and run
+      `MACIDEA_RUST_CONFIGURATION=debug ./scripts/build-http-sidecar.sh` first;
+      `scripts/build-official-plugins.sh` MUST validate `lipo -verify_arch`
+      against the requested triple (never fall back to an untargeted host
+      binary); and `scripts/package-app.sh` MUST fail explicitly if either arch
+      slice is missing when building universal sidecars (enforced by
+      `scripts/verify-macos-app-build-safety.sh`).
 
 ### 3. Multi-Dimensional Verification Gates & Acceptance Baseline
 
