@@ -787,34 +787,10 @@ struct HTTPClientToolWindowView: View {
                     .controlSize(.mini)
                 }
 
-                ForEach($draftRequest.assertions) { $rule in
-                    HStack(spacing: 6) {
-                        Toggle("", isOn: $rule.enabled).labelsHidden().controlSize(.mini)
-                        Picker("", selection: $rule.kind) {
-                            ForEach(HTTPAssertionKind.allCases) { kind in
-                                Text(kind.title).tag(kind)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 128)
-                        .controlSize(.small)
-
-                        if rule.kind != .status2xx && rule.kind != .statusEquals && rule.kind != .responseTimeUnderMs && rule.kind != .bodyContains {
-                            TextField("$.data.id / Header", text: $rule.target)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11, design: .monospaced))
-                        }
-                        if rule.kind != .status2xx && rule.kind != .jsonPathExists {
-                            TextField("Expected", text: $rule.expected)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11, design: .monospaced))
-                        }
-                        Button {
-                            draftRequest.assertions.removeAll { $0.id == rule.id }
-                        } label: {
-                            Image(systemName: "trash").font(.system(size: 10.5))
-                        }
-                        .macideaIconButton()
+                ForEach($draftRequest.assertions) { ruleBinding in
+                    HTTPAssertionRowView(rule: ruleBinding) {
+                        let targetID = ruleBinding.wrappedValue.id
+                        draftRequest.assertions.removeAll { $0.id == targetID }
                     }
                 }
 
@@ -831,32 +807,10 @@ struct HTTPClientToolWindowView: View {
                     .controlSize(.mini)
                 }
 
-                ForEach($draftRequest.extractions) { $rule in
-                    HStack(spacing: 6) {
-                        Toggle("", isOn: $rule.enabled).labelsHidden().controlSize(.mini)
-                        TextField("varName", text: $rule.variableName)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                            .frame(width: 110)
-                        Picker("", selection: $rule.source) {
-                            ForEach(HTTPExtractionSource.allCases) { source in
-                                Text(source.title).tag(source)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 100)
-                        .controlSize(.small)
-                        if rule.source != .status {
-                            TextField("$.token / X-Trace-Id", text: $rule.path)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11, design: .monospaced))
-                        }
-                        Button {
-                            draftRequest.extractions.removeAll { $0.id == rule.id }
-                        } label: {
-                            Image(systemName: "trash").font(.system(size: 10.5))
-                        }
-                        .macideaIconButton()
+                ForEach($draftRequest.extractions) { ruleBinding in
+                    HTTPExtractionRowView(rule: ruleBinding) {
+                        let targetID = ruleBinding.wrappedValue.id
+                        draftRequest.extractions.removeAll { $0.id == targetID }
                     }
                 }
             }
@@ -1562,7 +1516,133 @@ struct HTTPClientToolWindowView: View {
     }
 }
 
-// MARK: - Reusable Key-Value Editor
+// MARK: - Reusable Row & Key-Value Editors
+
+private struct HTTPAssertionRowView: View {
+    @Binding var rule: HTTPAssertionRule
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle("", isOn: $rule.enabled).labelsHidden().controlSize(.mini)
+            Picker("", selection: $rule.kind) {
+                ForEach(HTTPAssertionKind.allCases) { kind in
+                    Text(kind.title).tag(kind)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 128)
+            .controlSize(.small)
+
+            if rule.kind != .status2xx && rule.kind != .statusEquals && rule.kind != .responseTimeUnderMs && rule.kind != .bodyContains {
+                TextField("$.data.id / Header", text: $rule.target)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+            }
+            if rule.kind != .status2xx && rule.kind != .jsonPathExists {
+                TextField("Expected", text: $rule.expected)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+            }
+            Button(action: onRemove) {
+                Image(systemName: "trash").font(.system(size: 10.5))
+            }
+            .macideaIconButton()
+        }
+    }
+}
+
+private struct HTTPExtractionRowView: View {
+    @Binding var rule: HTTPExtractionRule
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle("", isOn: $rule.enabled).labelsHidden().controlSize(.mini)
+            TextField("varName", text: $rule.variableName)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(width: 110)
+            Picker("", selection: $rule.source) {
+                ForEach(HTTPExtractionSource.allCases) { source in
+                    Text(source.title).tag(source)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 100)
+            .controlSize(.small)
+            if rule.source != .status {
+                TextField("$.token / X-Trace-Id", text: $rule.path)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+            }
+            Button(action: onRemove) {
+                Image(systemName: "trash").font(.system(size: 10.5))
+            }
+            .macideaIconButton()
+        }
+    }
+}
+
+private struct HTTPKeyValueRowView: View {
+    @Binding var item: HTTPKeyValueItem
+    let keyPlaceholder: String
+    let valuePlaceholder: String
+    let supportsFileToggle: Bool
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle("", isOn: $item.enabled).labelsHidden().controlSize(.mini)
+            TextField(keyPlaceholder, text: $item.key)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+            TextField(valuePlaceholder, text: $item.value)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+            if supportsFileToggle {
+                Toggle("File", isOn: $item.isFile)
+                    .font(.system(size: 10.5))
+                    .toggleStyle(.checkbox)
+            }
+            Button(action: onRemove) {
+                Image(systemName: "minus.circle")
+                    .font(.system(size: 11))
+            }
+            .macideaIconButton()
+        }
+    }
+}
+
+private struct HTTPEnvironmentVariableRowView: View {
+    @Binding var variable: HTTPEnvironmentVariable
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle("", isOn: $variable.enabled).labelsHidden().controlSize(.mini)
+            TextField("Key", text: $variable.key)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+            if variable.isSecret {
+                SecureField("Secret value", text: $variable.value)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+            } else {
+                TextField("Value", text: $variable.value)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+            }
+            Toggle(LocalizedStringKey("Secret"), isOn: $variable.isSecret)
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+            Button(action: onRemove) {
+                Image(systemName: "minus.circle")
+            }
+            .macideaIconButton()
+        }
+    }
+}
 
 private struct HTTPKeyValueTableEditor: View {
     @Binding var items: [HTTPKeyValueItem]
@@ -1574,27 +1654,15 @@ private struct HTTPKeyValueTableEditor: View {
         VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    ForEach($items) { $item in
-                        HStack(spacing: 6) {
-                            Toggle("", isOn: $item.enabled).labelsHidden().controlSize(.mini)
-                            TextField(keyPlaceholder, text: $item.key)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5, design: .monospaced))
-                            TextField(valuePlaceholder, text: $item.value)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5, design: .monospaced))
-                            if supportsFileToggle {
-                                Toggle("File", isOn: $item.isFile)
-                                    .font(.system(size: 10.5))
-                                    .toggleStyle(.checkbox)
-                            }
-                            Button {
-                                items.removeAll { $0.id == item.id }
-                            } label: {
-                                Image(systemName: "minus.circle")
-                                    .font(.system(size: 11))
-                            }
-                            .macideaIconButton()
+                    ForEach($items) { itemBinding in
+                        HTTPKeyValueRowView(
+                            item: itemBinding,
+                            keyPlaceholder: keyPlaceholder,
+                            valuePlaceholder: valuePlaceholder,
+                            supportsFileToggle: supportsFileToggle
+                        ) {
+                            let targetID = itemBinding.wrappedValue.id
+                            items.removeAll { $0.id == targetID }
                         }
                     }
                     HStack {
@@ -1697,30 +1765,13 @@ private struct HTTPClientEnvironmentsSheet: View {
 
                         ScrollView {
                             LazyVStack(spacing: 6) {
-                                ForEach($environments[index].variables) { $variable in
-                                    HStack(spacing: 6) {
-                                        Toggle("", isOn: $variable.enabled).labelsHidden().controlSize(.mini)
-                                        TextField("Key", text: $variable.key)
-                                            .textFieldStyle(.roundedBorder)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                        if variable.isSecret {
-                                            SecureField("Secret value", text: $variable.value)
-                                                .textFieldStyle(.roundedBorder)
-                                                .font(.system(size: 11.5, design: .monospaced))
-                                        } else {
-                                            TextField("Value", text: $variable.value)
-                                                .textFieldStyle(.roundedBorder)
-                                                .font(.system(size: 11.5, design: .monospaced))
+                                let envID = environments[index].id
+                                ForEach($environments[index].variables) { variableBinding in
+                                    HTTPEnvironmentVariableRowView(variable: variableBinding) {
+                                        let targetID = variableBinding.wrappedValue.id
+                                        if let currentIndex = environments.firstIndex(where: { $0.id == envID }) {
+                                            environments[currentIndex].variables.removeAll { $0.id == targetID }
                                         }
-                                        Toggle(LocalizedStringKey("Secret"), isOn: $variable.isSecret)
-                                            .toggleStyle(.checkbox)
-                                            .font(.system(size: 11))
-                                        Button {
-                                            environments[index].variables.removeAll { $0.id == variable.id }
-                                        } label: {
-                                            Image(systemName: "minus.circle")
-                                        }
-                                        .macideaIconButton()
                                     }
                                 }
                                 HStack {

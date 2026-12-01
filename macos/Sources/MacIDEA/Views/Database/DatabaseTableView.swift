@@ -339,30 +339,13 @@ struct DatabaseTableView: View {
                 }
                 .buttonStyle(.plain)
             }
-            ForEach($filterConditions) { $condition in
-                HStack(spacing: 8) {
-                    Button { condition.isEnabled.toggle() } label: {
-                        Image(systemName: condition.isEnabled ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(condition.isEnabled ? MacIDEATheme.accent : MacIDEATheme.tertiaryText)
-                    }
-                    .buttonStyle(.plain)
-                    .help(condition.isEnabled ? "Disable condition" : "Enable condition")
-                    Picker("Column", selection: $condition.column) {
-                        ForEach(model.databaseFeature.columns, id: \.self) { Text($0).tag($0) }
-                    }
-                    .frame(width: 150)
-                    Picker("Operator", selection: $condition.operator) {
-                        ForEach(DatabaseFilterOperator.allCases, id: \.self) { op in Text(op.title).tag(op) }
-                    }
-                    .frame(width: 130)
-                    TextField("Value", text: $condition.value)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 170)
-                        .disabled(condition.operator == .isNull || condition.operator == .isNotNull)
-                    Button(role: .destructive) { filterConditions.removeAll { $0.id == condition.id } } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.plain)
+            ForEach($filterConditions) { conditionBinding in
+                DatabaseFilterConditionRowView(
+                    condition: conditionBinding,
+                    columns: model.databaseFeature.columns
+                ) {
+                    let targetID = conditionBinding.wrappedValue.id
+                    filterConditions.removeAll { $0.id == targetID }
                 }
             }
             HStack {
@@ -1264,6 +1247,39 @@ private struct DatabaseReplaceSheet: View {
             .padding(16)
         }
         .frame(width: 420, height: 250)
+    }
+}
+
+private struct DatabaseFilterConditionRowView: View {
+    @Binding var condition: DatabaseTableFilterDraft
+    let columns: [String]
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button { condition.isEnabled.toggle() } label: {
+                Image(systemName: condition.isEnabled ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(condition.isEnabled ? MacIDEATheme.accent : MacIDEATheme.tertiaryText)
+            }
+            .buttonStyle(.plain)
+            .help(condition.isEnabled ? "Disable condition" : "Enable condition")
+            Picker("Column", selection: $condition.column) {
+                ForEach(columns, id: \.self) { Text($0).tag($0) }
+            }
+            .frame(width: 150)
+            Picker("Operator", selection: $condition.operator) {
+                ForEach(DatabaseFilterOperator.allCases, id: \.self) { op in Text(op.title).tag(op) }
+            }
+            .frame(width: 130)
+            TextField("Value", text: $condition.value)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 170)
+                .disabled(condition.operator == .isNull || condition.operator == .isNotNull)
+            Button(role: .destructive, action: onRemove) {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 

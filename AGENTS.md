@@ -263,6 +263,15 @@ its regression tests intact:
     limits & sidecar CI prerequisites**: GitHub Actions `macos-15` compiles with
     **Swift 6.2 + macOS 15 SDK** (strictly older than local Swift 6.4 +
     macOS 26.5 SDK). To prevent green-local / red-CI releases:
+    - **Never use Swift property-wrapper closure parameter syntax
+      (`ForEach($collection) { $item in ... }`)**: Swift 6.2.1 on `macos-15`
+      crashes `swift-frontend` with SIGABRT (`Assertion failed:
+      LocalDiscriminator == InvalidDiscriminator, Decl.cpp:3803`) when a
+      `{ $item in ... }` closure combines conditional `@ViewBuilder` branches or
+      nested closures referencing the synthesized `$item`/`item` wrapper
+      storage. Always pass the element `Binding<Element>` (`ForEach($items) {
+      itemBinding in ... }`) into a child `View` with `@Binding var item`
+      (enforced statically by `scripts/verify-macos-app-build-safety.sh`).
     - **Never write leading-dot colors inside ternaries passed to generic
       `.foregroundStyle<S: ShapeStyle>(...)`** (e.g.,
       `.foregroundStyle(isSelected ? .white : ...)` or

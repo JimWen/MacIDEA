@@ -133,6 +133,45 @@ if violations:
         + "\n".join(violations) + "\n"
     )
     sys.exit(1)
+
+# Guard against Swift 6.2.1 swift-frontend SIGABRT crash (`Decl.cpp:3803
+# LocalDiscriminator == InvalidDiscriminator`) triggered by property-wrapper
+# closure parameters (`ForEach($items) { $item in ... }`).
+pw_closure_pat = re.compile(
+    r'\{\s*(?:\[[^\]]*\]\s*)?\(?\s*(?:[A-Za-z0-9_$,\s:<>?\[\]\.]*\$[A-Za-z_][A-Za-z0-9_]*[A-Za-z0-9_$,\s:<>?\[\]\.]*)\)?\s+in\b'
+)
+
+def find_pw_closure_violations(text: str):
+    hits = []
+    for match in pw_closure_pat.finditer(text):
+        line = text.count('\n', 0, match.start()) + 1
+        hits.append((line, ' '.join(match.group(0).split())))
+    return hits
+
+assert find_pw_closure_violations('ForEach($items) { $item in Text(item.key) }'), \
+    "Swift 6.2.1 property-wrapper closure detector failed to catch { $item in }"
+assert find_pw_closure_violations('ForEach($items) { ($item: Binding<Item>) in Text(item.key) }'), \
+    "Swift 6.2.1 property-wrapper closure detector failed to catch typed { ($item: Binding<Item>) in }"
+assert not find_pw_closure_violations('ForEach($items) { itemBinding in RowView(item: itemBinding) }'), \
+    "Swift 6.2.1 property-wrapper closure detector produced a false positive"
+
+pw_violations = []
+for root in ('macos/Sources', 'macos/Tests', 'Plugins/mac/Official'):
+    root_path = pathlib.Path(root)
+    if not root_path.exists():
+        continue
+    for swift_file in sorted(root_path.rglob('*.swift')):
+        content = swift_file.read_text(encoding='utf-8', errors='ignore')
+        for line, snippet in find_pw_closure_violations(content):
+            pw_violations.append(f"{swift_file}:{line}: {snippet}")
+
+if pw_violations:
+    sys.stderr.write(
+        "Swift 6.2.1 compiler crash hazard (Decl.cpp:3803 LocalDiscriminator):\n"
+        "Do not use property-wrapper closure parameters (`{ $item in ... }`). Pass the Binding<Element> to a child View with `@Binding var` instead.\n"
+        + "\n".join(pw_violations) + "\n"
+    )
+    sys.exit(1)
 PY
 
 /usr/bin/ruby -ryaml -e '
