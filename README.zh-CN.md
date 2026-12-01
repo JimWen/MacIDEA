@@ -79,9 +79,8 @@
 ## 演进路线图
 
 - [x] **v0.1.0 首个公开版**：原生 macOS 工作台、Warm Tab Pool、默认轻量智能 + 按需 Precision LSP、Go / Rust / Python 独立原生插件包、T3 Code 风格 AI Agent 侧边栏、Git / 终端 / 数据库工作台，以及 macOS GitHub CI + 双架构 Tag 自动 Release 流水线。
-- [x] **安全加固、成熟 Rust 组件化与大文件虚拟化引擎**：`sqlparser` AST 与数据库层只读事务强保证、恢复外键连接池安全、项目替换 Apply 原文新鲜度校验；接入 `roaring`/`rayon`/`nucleo-matcher`/`memchr`/`syntect`/`jsonc-parser`/`saphyr-parser`/`roxmltree`/`toml_edit` 与 `Condvar`/`libc::poll` 消除空闲轮询；落地三级大文件引擎与 Rust `memmap2`+`ropey` 虚拟化视图（支持 20 MiB–2 GiB）。
-- [x] **工作台体验对齐、HTTP Client 与插件化多语言**：新增 Postman 级 Rust `HTTPSupport.bundle` 插件、13 个拆分后的独立声明式语言包、`comrak`+`syntect` 可拖拽 Markdown 预览与 JSON/JSONL/YAML/XML/TOML 离线引擎、GoLand 空编辑器 6 项快捷键/弹窗（`⌘O`/`⇧⌘O`/`⌘E`/``⌃` ``/`⇧ ⇧`/`⌘F12`）与可拖拽停靠工具窗口、纯英文宿主 + 零代码简体中文语言包插件（`dev.macidea.plugin.langpack-zh-hans`）。
-- [ ] **规划中 · 第二梯队 Web 栈与 Rust 深水区**：模块化 TypeScript / JavaScript / HTML / CSS 原生插件包、常驻 DB Sidecar 守护进程与 `imara-diff` 统一。
+- [x] **v0.2.0 — 原生性能、HTTP Client、百兆大文件与插件化多语言**：新增 Postman 级 Rust `HTTPSupport.bundle` 插件、13 个拆分独立声明式语法包、`comrak`+`syntect` 可拖拽 Markdown 预览与 JSON/JSONL/YAML/XML/TOML 离线引擎、GoLand 空编辑器 6 项快捷键/弹窗（`⌘O`/`⇧⌘O`/`⌘E`/``⌃` ``/`⇧ ⇧`/`⌘F12`）与 6 区可拖拽停靠工具窗、三级 `memmap2`+`ropey` 大文件虚拟化引擎（20 MiB–2 GiB）、纯英文宿主 + 零代码简体中文语言包（`dev.macidea.plugin.langpack-zh-hans`）、带发布时间的独立关于 MacIDEA 窗口、`sqlparser` AST 与数据库只读安全加固、Git 智能历史刷新与批量暂存以及 `macidea-db-sidecar --serve` 常驻连接池模式。
+- [ ] **规划中 · 第二梯队 Web 栈与 Rust 深水区**：模块化 TypeScript / JavaScript / HTML / CSS 原生插件包、Swift 客户端接入 `macidea-db-sidecar --serve` 常驻通道与 `imara-diff` 统一。
 - [ ] **暂缓 · 内联 AI 扩展能力**：编辑器内联 `⌘K` 流式编辑、`@symbol/@git` 上下文芯片、Ghost Text / NES 与 MCP Client。
 - [ ] **明确不做**：Windows 端构建、内置 JDK / JDTLS / Maven / Spring / MyBatis 框架集成，以及将原生 `NSTextView` 替换为 Monaco/Electron。
 

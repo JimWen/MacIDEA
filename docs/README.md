@@ -26,5 +26,5 @@
 
 - [CI Builds & Workflows](ci-builds.md)
 - [macOS Interaction Performance Baseline](performance/macos-interaction-baseline.md)
-- [Release Notes Template](releases/TEMPLATE.md) & [v0.1.0 Release Notes](releases/v0.1.0.md)
+- [Release Notes Template](releases/TEMPLATE.md), [v0.2.0 Release Notes](releases/v0.2.0.md), & [v0.1.0 Release Notes](releases/v0.1.0.md)
 - [Shared Contracts](../shared/README.md)

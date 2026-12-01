@@ -12,7 +12,8 @@ fn ping_exposes_protocol_version() {
 
     assert_eq!(response["ok"], true);
     assert_eq!(response["data"]["protocolVersion"], 1);
-    assert_eq!(response["data"]["coreVersion"], "0.1.0");
+    assert_eq!(response["data"]["coreVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
 }
 
 #[test]
