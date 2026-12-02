@@ -78,11 +78,18 @@ final class DocumentFeatureModel: ObservableObject {
         let paths = urls.map(\.path)
         guard paths != observedDocumentPaths else { return }
         observedDocumentPaths = paths
+        guard !urls.isEmpty else {
+            observationID = UUID()
+            documentObservation?.cancel()
+            documentObservation = nil
+            return
+        }
+        if let existing = documentObservation, existing.update(urls: urls) {
+            return
+        }
         observationID = UUID()
         let id = observationID
         documentObservation?.cancel()
-        documentObservation = nil
-        guard !urls.isEmpty else { return }
         documentObservation = fileOperations.observeDocuments(at: urls) { [weak self] changes in
             Task { @MainActor [weak self] in
                 guard let self, self.observationID == id else { return }
@@ -481,105 +488,109 @@ final class DocumentFeatureModel: ObservableObject {
             return
         }
 
-        // Files larger than 20 MiB bypass full-buffer UTF-8 loading and open directly
-        // in the Rust `memmap2` + `memchr` virtualized engine.
-        let isInsideWorkspace = workspaceRelativePath(for: normalizedURL, root: openingWorkspaceURL) != nil
-        if isInsideWorkspace || isReadOnly {
-            let fileStorage = self.fileStorage
-            let probedMeta = await Task.detached(priority: .userInitiated) {
-                fileStorage.metadata(for: normalizedURL)
-            }.value
-            if let probedMeta,
-               probedMeta.isRegularFile,
-               !probedMeta.isDirectory,
-               let byteCount = probedMeta.byteCount,
-               byteCount > EditorDocumentTier.virtualizedThresholdBytes {
-                let opened = await Task.detached(priority: .userInitiated) {
-                    VirtualizedDocumentBridge.open(path: normalizedURL.path)
-                }.value
-                guard !Task.isCancelled,
-                      workspaceURLProvider() == openingWorkspaceURL,
-                      pendingFileOpenRequests[filePath]?.id == requestID else {
+        // Perform metadata probing, file reading, and document-tier classification off
+        // the MainActor in a single hop so opening files never triggers redundant stat()
+        // syscalls or full-buffer scans on the UI thread.
+        let relativePath = workspaceRelativePath(for: normalizedURL, root: openingWorkspaceURL)
+        guard relativePath != nil || isReadOnly else {
+            notify?("This file is outside the current workspace")
+            return
+        }
+
+        enum BackgroundFileLoadOutcome: Sendable {
+            case virtualized(VirtualizedDocumentBridge.OpenInfo, FileMetadata?)
+            case text(String, EditorDocumentTier, FileMetadata?)
+            case standaloneFailure(StandaloneFileOpenFailure)
+            case unreadableText
+        }
+
+        let fileStorage = self.fileStorage
+        let operations = self.operations
+        let backgroundOutcome: BackgroundFileLoadOutcome = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let probedMeta = fileStorage.metadata(for: normalizedURL)
+                if let probedMeta,
+                   probedMeta.isRegularFile,
+                   !probedMeta.isDirectory,
+                   let byteCount = probedMeta.byteCount,
+                   byteCount > EditorDocumentTier.virtualizedThresholdBytes {
+                    let opened = VirtualizedDocumentBridge.open(path: normalizedURL.path)
+                    if case let .success(info) = opened, !info.isBinary, info.handle != 0 {
+                        continuation.resume(returning: .virtualized(info, probedMeta))
+                        return
+                    }
                     if case let .success(info) = opened, info.handle != 0 {
                         VirtualizedDocumentBridge.close(handle: info.handle)
                     }
+                }
+                if let relativePath {
+                    if let content = operations.readFile(at: openingWorkspaceURL, relativePath: relativePath) {
+                        let tier = EditorDocumentTier.classify(text: content)
+                        continuation.resume(returning: .text(content, tier, probedMeta))
+                    } else {
+                        continuation.resume(returning: .unreadableText)
+                    }
                     return
                 }
-                if case let .success(info) = opened, !info.isBinary, info.handle != 0 {
-                    let document = EditorDocument(
-                        url: normalizedURL,
-                        text: "",
-                        modificationDate: EditorDocument.modificationDate(for: normalizedURL),
-                        isReadOnly: true,
-                        isFileWritable: false,
-                        displayPath: displayPath,
-                        tier: .virtualized(
-                            handle: info.handle,
-                            byteCount: Int64(info.byteLength),
-                            lineCount: Int(info.lineCount)
-                        )
-                    )
-                    guard !openDocuments.contains(where: {
-                        $0.url.standardizedFileURL.path == filePath
-                    }) else { return }
-                    if pendingFileOpenRequests[filePath]?.isPreview == true {
-                        previewDocuments[filePath] = document
-                        return
-                    }
-                    openDocuments.append(document)
-                    if latestFileOpenRequestID == requestID {
-                        activeDocumentID = document.id
-                    }
-                    onDocumentCollectionChanged?()
-                    return
+                switch Self.readStandaloneFile(at: normalizedURL, using: fileStorage) {
+                case .success(let content):
+                    let tier = EditorDocumentTier.classify(text: content)
+                    continuation.resume(returning: .text(content, tier, probedMeta))
+                case .failure(let failure):
+                    continuation.resume(returning: .standaloneFailure(failure))
                 }
             }
         }
 
-        let text: String?
-        if let relativePath = workspaceRelativePath(for: normalizedURL, root: openingWorkspaceURL) {
-            let operations = self.operations
-            text = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(
-                        returning: operations.readFile(
-                            at: openingWorkspaceURL,
-                            relativePath: relativePath
-                        )
-                    )
-                }
+        guard !Task.isCancelled, workspaceURLProvider() == openingWorkspaceURL,
+              pendingFileOpenRequests[filePath]?.id == requestID else {
+            if case let .virtualized(info, _) = backgroundOutcome, info.handle != 0 {
+                VirtualizedDocumentBridge.close(handle: info.handle)
             }
-        } else if isReadOnly {
-            // Read-only external library files (Go SDK, GOMODCACHE, Cargo crates, Python stdlib/site-packages)
-            // are allowed outside the workspace strictly in read-only mode through the bounded file-storage port.
-            let fileStorage = self.fileStorage
-            let standaloneResult = await Task.detached(priority: .userInitiated) {
-                Self.readStandaloneFile(at: normalizedURL, using: fileStorage)
-            }.value
-            switch standaloneResult {
-            case .success(let content):
-                text = content
-            case .failure(let failure):
-                guard !Task.isCancelled, workspaceURLProvider() == openingWorkspaceURL,
-                      pendingFileOpenRequests[filePath]?.id == requestID else { return }
-                if pendingFileOpenRequests[filePath]?.isPreview != true {
-                    notify?(failure.localizedDescription)
-                }
-                return
-            }
-        } else {
-            notify?("This file is outside the current workspace")
             return
         }
-        guard !Task.isCancelled, workspaceURLProvider() == openingWorkspaceURL,
-              pendingFileOpenRequests[filePath]?.id == requestID else { return }
-        guard let text else {
+
+        switch backgroundOutcome {
+        case let .virtualized(info, probedMeta):
+            let document = EditorDocument(
+                url: normalizedURL,
+                text: "",
+                modificationDate: probedMeta?.modificationDate ?? EditorDocument.modificationDate(for: normalizedURL),
+                isReadOnly: true,
+                isFileWritable: false,
+                displayPath: displayPath,
+                tier: .virtualized(
+                    handle: info.handle,
+                    byteCount: Int64(info.byteLength),
+                    lineCount: Int(info.lineCount)
+                )
+            )
+            guard !openDocuments.contains(where: {
+                $0.url.standardizedFileURL.path == filePath
+            }) else { return }
+            if pendingFileOpenRequests[filePath]?.isPreview == true {
+                previewDocuments[filePath] = document
+                return
+            }
+            openDocuments.append(document)
+            if latestFileOpenRequestID == requestID {
+                activeDocumentID = document.id
+            }
+            onDocumentCollectionChanged?()
+            return
+
+        case .standaloneFailure(let failure):
+            if pendingFileOpenRequests[filePath]?.isPreview != true {
+                notify?(failure.localizedDescription)
+            }
+            return
+
+        case .unreadableText:
             if pendingFileOpenRequests[filePath]?.isPreview == true { return }
             // `file.read` accepts plain text regardless of suffix and rejects
             // binary content. Only after that path fails do we probe a small
             // header for an explicitly registered binary viewer. With the
             // default empty registry this falls through to the rejection below.
-            let fileStorage = self.fileStorage
             let header = await Task.detached(priority: .userInitiated) {
                 try? fileStorage.readPrefix(
                     from: normalizedURL,
@@ -599,31 +610,31 @@ final class DocumentFeatureModel: ObservableObject {
             }
             notify?("This file cannot be displayed as text")
             return
-        }
-        guard workspaceURLProvider() == openingWorkspaceURL,
-              pendingFileOpenRequests[filePath]?.id == requestID else { return }
 
-        let document = EditorDocument(
-            url: normalizedURL,
-            text: text,
-            modificationDate: EditorDocument.modificationDate(for: normalizedURL),
-            isReadOnly: isReadOnly,
-            isFileWritable: fileStorage.metadata(for: normalizedURL)?.isWritable ?? true,
-            displayPath: displayPath
-        )
-        guard !openDocuments.contains(where: {
-            $0.url.standardizedFileURL.path == filePath
-        }) else { return }
-        if pendingFileOpenRequests[filePath]?.isPreview == true {
-            previewDocuments[filePath] = document
-            return
+        case let .text(text, resolvedTier, probedMeta):
+            let document = EditorDocument(
+                url: normalizedURL,
+                text: text,
+                modificationDate: probedMeta?.modificationDate ?? EditorDocument.modificationDate(for: normalizedURL),
+                isReadOnly: isReadOnly,
+                isFileWritable: probedMeta?.isWritable ?? true,
+                displayPath: displayPath,
+                tier: resolvedTier
+            )
+            guard !openDocuments.contains(where: {
+                $0.url.standardizedFileURL.path == filePath
+            }) else { return }
+            if pendingFileOpenRequests[filePath]?.isPreview == true {
+                previewDocuments[filePath] = document
+                return
+            }
+            openDocuments.append(document)
+            if latestFileOpenRequestID == requestID {
+                activeDocumentID = document.id
+            }
+            onDocumentCollectionChanged?()
+            onDocumentOpened?(document)
         }
-        openDocuments.append(document)
-        if latestFileOpenRequestID == requestID {
-            activeDocumentID = document.id
-        }
-        onDocumentCollectionChanged?()
-        onDocumentOpened?(document)
     }
 
     func requestProjectTreeReveal(for fileURL: URL, isDirectory: Bool = false) {

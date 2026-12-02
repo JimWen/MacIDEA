@@ -17,6 +17,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     private var managers: [UUID: ProjectSessionManager] = [:]
     private var managerObservations: [UUID: AnyCancellable] = [:]
     private var mostRecentSessions: ProjectSessionManager?
+    private var dormantFallbackSessions: ProjectSessionManager?
     private var pendingTabParents: [UUID: UUID] = [:]
     private var hasClaimedInitialWindow = false
     private var retiredWindowIDs: Set<UUID> = []
@@ -30,7 +31,26 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     }
 
     var activeSessions: ProjectSessionManager {
-        managers[activeWindowID] ?? mostRecentSessions ?? sessions(for: initialWindowID)
+        if let manager = managers[activeWindowID] { return manager }
+        if let recent = mostRecentSessions { return recent }
+        if !retiredWindowIDs.contains(initialWindowID), closingWindows[initialWindowID] == nil {
+            return sessions(for: initialWindowID)
+        }
+        if let fallback = dormantFallbackSessions { return fallback }
+        let fallback = ProjectSessionManager(
+            settings: settings,
+            modelFactory: modelFactory,
+            newWindowOpener: { [weak self] url in
+                _ = self?.openProjectFromApplication(url)
+            },
+            openProjectsProvider: { [weak self] in
+                guard let self else { return [] }
+                return self.windowIDs.flatMap { self.managers[$0]?.openProjects ?? [] }
+            }
+        )
+        fallback.activeModel.setProjectSessionActive(false)
+        dormantFallbackSessions = fallback
+        return fallback
     }
 
     /// Command lookup must never manufacture a replacement session or return
@@ -137,6 +157,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
         )
         manager.activeModel.setProjectSessionActive(id == activeWindowID)
         managers[id] = manager
+        dormantFallbackSessions = nil
         managerObservations[id] = manager.objectWillChange.sink { [weak self] in
             guard let self, self.activeWindowID == id else { return }
             self.objectWillChange.send()
@@ -177,6 +198,10 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     }
 
     func openStandaloneFile(_ url: URL) {
+        if managers[activeWindowID] == nil, windowIDs.isEmpty, presentWindow != nil {
+            _ = openFileFromApplication(url)
+            return
+        }
         activeSessions.openStandaloneFile(url)
         focusWindow?(activeWindowID)
     }
@@ -198,6 +223,9 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
             await manager.stopAllSessions()
             self?.managers[id] = nil
             self?.managerObservations[id] = nil
+            if self?.mostRecentSessions === manager {
+                self?.mostRecentSessions = self?.windowIDs.last.flatMap { self?.managers[$0] }
+            }
             self?.closingWindows[id] = nil
         }
     }
@@ -208,6 +236,10 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
         }
         let pending = Array(closingWindows.values)
         for task in pending { await task.value }
+        if let fallback = dormantFallbackSessions {
+            await fallback.stopAllSessions()
+            dormantFallbackSessions = nil
+        }
     }
 
     func resumeGitObservationAfterActivation() async {

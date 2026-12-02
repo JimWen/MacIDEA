@@ -504,6 +504,18 @@ fn should_prune_expired(storage: &Path) -> bool {
             return false;
         }
     }
+    if guard.len() >= 64 {
+        guard.retain(|_, last| now.saturating_duration_since(*last) < PRUNE_THROTTLE_INTERVAL);
+        if guard.len() >= 64 {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, last)| *last)
+                .map(|(path, _)| path.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+    }
     guard.insert(storage.to_path_buf(), now);
     true
 }

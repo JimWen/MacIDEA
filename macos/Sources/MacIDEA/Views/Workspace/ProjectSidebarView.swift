@@ -15,12 +15,84 @@ enum ProjectFileRowActivation {
     }
 }
 
+struct ProjectTreeVisibleRow: Identifiable, Equatable {
+    let id: String
+    let node: FileNode
+    let depth: Int
+    let isExpanded: Bool
+
+    static func flatten(
+        root: FileNode,
+        expandedDirectoryPaths: Set<String>
+    ) -> [ProjectTreeVisibleRow] {
+        var rows: [ProjectTreeVisibleRow] = []
+        rows.reserveCapacity(64)
+        func append(_ node: FileNode, depth: Int) {
+            let expanded = node.isDirectory && expandedDirectoryPaths.contains(node.url.path)
+            rows.append(
+                ProjectTreeVisibleRow(
+                    id: node.url.standardizedFileURL.path,
+                    node: node,
+                    depth: depth,
+                    isExpanded: expanded
+                )
+            )
+            if expanded, let children = node.children {
+                for child in children {
+                    append(child, depth: depth + 1)
+                }
+            }
+        }
+        append(root, depth: 0)
+        return rows
+    }
+}
+
+@MainActor
+private final class ProjectTreeRowCache {
+    private var lastRootVersion: UInt64 = 0
+    private var lastRootPath: String?
+    private var lastExpandedVersion: UInt64 = 0
+    private var cachedRows: [ProjectTreeVisibleRow] = []
+
+    func rows(
+        for root: FileNode,
+        rootVersion: UInt64,
+        expandedDirectoryPaths: Set<String>,
+        expandedVersion: UInt64
+    ) -> [ProjectTreeVisibleRow] {
+        let rootPath = root.url.standardizedFileURL.path
+        if lastRootVersion == rootVersion,
+           lastRootPath == rootPath,
+           lastExpandedVersion == expandedVersion,
+           !cachedRows.isEmpty {
+            return cachedRows
+        }
+        let flattened = ProjectTreeVisibleRow.flatten(
+            root: root,
+            expandedDirectoryPaths: expandedDirectoryPaths
+        )
+        lastRootVersion = rootVersion
+        lastRootPath = rootPath
+        lastExpandedVersion = expandedVersion
+        cachedRows = flattened
+        return flattened
+    }
+
+    func reset() {
+        lastRootPath = nil
+        cachedRows = []
+    }
+}
+
 struct ProjectSidebarView: View {
     @EnvironmentObject private var model: AppModel
     let rowHeight: CGFloat
     @State private var expandedDirectoryPaths: Set<String> = []
+    @State private var expandedPathsVersion: UInt64 = 0
     @State private var expandedTreeRootPath: String?
     @State private var contextMenuPath: String?
+    @State private var rowCache = ProjectTreeRowCache()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,31 +107,64 @@ struct ProjectSidebarView: View {
                 .foregroundStyle(MacIDEATheme.secondaryText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let root = model.rootNode {
+                let visibleRows = rowCache.rows(
+                    for: root,
+                    rootVersion: model.rootNodeVersion,
+                    expandedDirectoryPaths: expandedDirectoryPaths,
+                    expandedVersion: expandedPathsVersion
+                )
+                let activeDocumentPath = model.activeDocument?.url.standardizedFileURL.path
+                let gitStatus = ProjectGitStatusSnapshot(
+                    repositoryRoot: model.gitRepositoryRoot,
+                    projection: model.gitTreeStatusProjection
+                )
+                let directoryMarks = model.projectDirectoryMarks
+                let treeActions = ProjectTreeActions(model: model)
+                let rootURL = root.url
                 GeometryReader { geometry in
                     ScrollViewReader { proxy in
                         ScrollView([.vertical, .horizontal]) {
-                            // The recursive tree is one scroll-content child. An eager stack
-                            // must measure its full height so AppKit receives a real scroll range.
-                            VStack(
+                            // Flattened rows live directly inside LazyVStack so AppKit only
+                            // materializes rows near the viewport instead of every expanded node.
+                            LazyVStack(
                                 alignment: .leading,
                                 spacing: MacIDEATheme.Metrics.projectTreeRowSpacing
                             ) {
-                                ProjectFileTreeContent(
-                                    root: root,
-                                    availableWidth: geometry.size.width,
-                                    rowHeight: rowHeight,
-                                    activeDocumentURL: model.activeDocument?.url,
-                                    gitStatus: ProjectGitStatusSnapshot(
-                                        repositoryRoot: model.gitRepositoryRoot,
-                                        projection: model.gitTreeStatusProjection
-                                    ),
-                                    directoryMarks: model.projectDirectoryMarks,
-                                    actions: ProjectTreeActions(model: model),
-                                    expandedDirectoryPathsSnapshot: expandedDirectoryPaths,
-                                    expandedDirectoryPaths: $expandedDirectoryPaths,
-                                    contextMenuPath: $contextMenuPath
-                                )
-                                .equatable()
+                                ForEach(visibleRows) { row in
+                                    let rowNode = row.node
+                                    let rowMark: WorkspaceDirectoryMark? = rowNode.isDirectory
+                                        ? Self.directoryMark(for: rowNode.url, rootURL: rootURL, marks: directoryMarks)
+                                        : nil
+                                    let rowDirectoryIcon: MacIDEAIconKind = rowNode.isDirectory
+                                        ? Self.directoryIconKind(
+                                            for: rowNode,
+                                            rootURL: rootURL,
+                                            marks: directoryMarks,
+                                            currentMark: rowMark
+                                        )
+                                        : rowNode.iconKind
+                                    FileNodeRow(
+                                        row: row,
+                                        availableWidth: geometry.size.width,
+                                        rowHeight: rowHeight,
+                                        isSelected: !rowNode.isDirectory && activeDocumentPath == row.id,
+                                        isContextMenuActive: contextMenuPath == row.id,
+                                        gitChange: rowNode.isDirectory ? nil : gitStatus.change(for: rowNode.url),
+                                        gitChangeKind: gitStatus.kind(for: rowNode.url, isDirectory: rowNode.isDirectory),
+                                        hasGitRepository: gitStatus.repositoryRoot != nil,
+                                        directoryIconKind: rowDirectoryIcon,
+                                        currentDirectoryMark: rowMark,
+                                        actions: treeActions,
+                                        onToggleDirectory: { node, currentlyExpanded in
+                                            toggleDirectory(node, isCurrentlyExpanded: currentlyExpanded)
+                                        },
+                                        onContextMenuPathChange: { nextPath in
+                                            contextMenuPath = nextPath
+                                        }
+                                    )
+                                    .equatable()
+                                    .id(row.id)
+                                }
 
                                 ExternalLibrariesSidebarSection(
                                     availableWidth: geometry.size.width,
@@ -87,6 +192,7 @@ struct ProjectSidebarView: View {
                             if shouldRefreshGit {
                                 expandedTreeRootPath = rootPath
                                 expandedDirectoryPaths = [rootPath]
+                                expandedPathsVersion &+= 1
                             }
                             if let request = revealRequest {
                                 expandedDirectoryPaths.formUnion(
@@ -96,6 +202,7 @@ struct ProjectSidebarView: View {
                                         includeItem: request.isDirectory
                                     )
                                 )
+                                expandedPathsVersion &+= 1
                                 await Task.yield()
                                 proxy.scrollTo(
                                     request.fileURL.standardizedFileURL.path,
@@ -136,6 +243,14 @@ struct ProjectSidebarView: View {
                     .foregroundStyle(MacIDEATheme.secondaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .onChange(of: model.rootNodeVersion) { _ in
+            if model.rootNode == nil {
+                rowCache.reset()
+            }
+        }
+        .onDisappear {
+            rowCache.reset()
         }
         .sheet(item: renameRequest) { request in
             ProjectItemNameDialog(request: request) { name in
@@ -207,6 +322,58 @@ struct ProjectSidebarView: View {
         }
         .padding(.horizontal, 12)
         .frame(height: 39)
+    }
+
+    private func toggleDirectory(_ node: FileNode, isCurrentlyExpanded: Bool) {
+        contextMenuPath = nil
+        if isCurrentlyExpanded {
+            expandedDirectoryPaths.remove(node.url.path)
+            node.collapsedAncestorPaths.forEach { expandedDirectoryPaths.remove($0) }
+        } else {
+            expandedDirectoryPaths.insert(node.url.path)
+            // 被压缩掉的中间包也要标记为展开，否则再次折叠时状态残留。
+            node.collapsedAncestorPaths.forEach { expandedDirectoryPaths.insert($0) }
+        }
+        expandedPathsVersion &+= 1
+    }
+
+    private static func relativeDirectoryPath(for url: URL, rootURL: URL) -> String {
+        let rootPath = rootURL.standardizedFileURL.path
+        let targetPath = url.standardizedFileURL.path
+        guard targetPath != rootPath else { return "." }
+        return String(targetPath.dropFirst(rootPath.count + 1))
+    }
+
+    private static func directoryMark(
+        for url: URL,
+        rootURL: URL,
+        marks: [String: WorkspaceDirectoryMark]
+    ) -> WorkspaceDirectoryMark? {
+        marks[relativeDirectoryPath(for: url, rootURL: rootURL)]
+    }
+
+    private static func directoryIconKind(
+        for node: FileNode,
+        rootURL: URL,
+        marks: [String: WorkspaceDirectoryMark],
+        currentMark: WorkspaceDirectoryMark?
+    ) -> MacIDEAIconKind {
+        if let currentMark {
+            return MacIDEAIcons.kind(for: currentMark)
+        }
+        var ancestor = node.url.deletingLastPathComponent()
+        let rootPath = rootURL.standardizedFileURL.path
+        while ancestor.standardizedFileURL.path.hasPrefix(rootPath) {
+            if let mark = marks[relativeDirectoryPath(for: ancestor, rootURL: rootURL)] {
+                if mark == .sources, MacIDEAIcons.isValidPackageName(node.url.lastPathComponent) {
+                    return .packageFolder
+                }
+                break
+            }
+            guard ancestor.standardizedFileURL.path != rootPath else { break }
+            ancestor.deleteLastPathComponent()
+        }
+        return node.iconKind
     }
 
     private var renameRequest: Binding<ProjectItemEditRequest?> {
@@ -383,62 +550,46 @@ private final class ProjectTreeActions: @unchecked Sendable {
     }
 }
 
-private struct ProjectFileTreeContent: View, Equatable {
-    let root: FileNode
+private struct FileNodeRow: View, Equatable {
+    let row: ProjectTreeVisibleRow
     let availableWidth: CGFloat
     let rowHeight: CGFloat
-    let activeDocumentURL: URL?
-    let gitStatus: ProjectGitStatusSnapshot
-    let directoryMarks: [String: WorkspaceDirectoryMark]
+    let isSelected: Bool
+    let isContextMenuActive: Bool
+    let gitChange: GitChange?
+    let gitChangeKind: GitChangeKind?
+    let hasGitRepository: Bool
+    let directoryIconKind: MacIDEAIconKind
+    let currentDirectoryMark: WorkspaceDirectoryMark?
     let actions: ProjectTreeActions
-    let expandedDirectoryPathsSnapshot: Set<String>
-    @Binding var expandedDirectoryPaths: Set<String>
-    @Binding var contextMenuPath: String?
-
-    static func == (lhs: ProjectFileTreeContent, rhs: ProjectFileTreeContent) -> Bool {
-        lhs.root == rhs.root
-            && lhs.availableWidth == rhs.availableWidth
-            && lhs.rowHeight == rhs.rowHeight
-            && lhs.activeDocumentURL == rhs.activeDocumentURL
-            && lhs.gitStatus == rhs.gitStatus
-            && lhs.directoryMarks == rhs.directoryMarks
-            && lhs.expandedDirectoryPathsSnapshot == rhs.expandedDirectoryPathsSnapshot
-            && lhs.contextMenuPath == rhs.contextMenuPath
-    }
-
-    var body: some View {
-        FileNodeRow(
-            node: root,
-            depth: 0,
-            availableWidth: availableWidth,
-            rowHeight: rowHeight,
-            activeDocumentURL: activeDocumentURL,
-            gitStatus: gitStatus,
-            projectRootURL: root.url,
-            directoryMarks: directoryMarks,
-            actions: actions,
-            expandedDirectoryPaths: $expandedDirectoryPaths,
-            contextMenuPath: $contextMenuPath
-        )
-        .id(root.url.standardizedFileURL.path)
-    }
-}
-
-private struct FileNodeRow: View {
-    let node: FileNode
-    let depth: Int
-    let availableWidth: CGFloat
-    let rowHeight: CGFloat
-    let activeDocumentURL: URL?
-    let gitStatus: ProjectGitStatusSnapshot
-    let projectRootURL: URL
-    let directoryMarks: [String: WorkspaceDirectoryMark]
-    let actions: ProjectTreeActions
-    @Binding var expandedDirectoryPaths: Set<String>
-    @Binding var contextMenuPath: String?
+    let onToggleDirectory: (FileNode, Bool) -> Void
+    let onContextMenuPathChange: (String?) -> Void
     @State private var resolvedJavaIconKind: MacIDEAIconKind?
     @State private var resolvedFileIconKind: MacIDEAIconKind?
     @State private var isExecutableFile = false
+
+    private var node: FileNode { row.node }
+    private var depth: Int { row.depth }
+    private var isExpanded: Bool { row.isExpanded }
+
+    static func == (lhs: FileNodeRow, rhs: FileNodeRow) -> Bool {
+        lhs.row.id == rhs.row.id
+            && lhs.row.depth == rhs.row.depth
+            && lhs.row.isExpanded == rhs.row.isExpanded
+            && lhs.row.node.name == rhs.row.node.name
+            && lhs.row.node.isDirectory == rhs.row.node.isDirectory
+            && lhs.row.node.iconKind == rhs.row.node.iconKind
+            && lhs.row.node.collapsedAncestorPaths == rhs.row.node.collapsedAncestorPaths
+            && lhs.availableWidth == rhs.availableWidth
+            && lhs.rowHeight == rhs.rowHeight
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isContextMenuActive == rhs.isContextMenuActive
+            && lhs.gitChange == rhs.gitChange
+            && lhs.gitChangeKind == rhs.gitChangeKind
+            && lhs.hasGitRepository == rhs.hasGitRepository
+            && lhs.directoryIconKind == rhs.directoryIconKind
+            && lhs.currentDirectoryMark == rhs.currentDirectoryMark
+    }
 
     private var rowWidth: CGFloat {
         max(
@@ -447,36 +598,15 @@ private struct FileNodeRow: View {
         )
     }
 
-    private var isExpanded: Bool {
-        expandedDirectoryPaths.contains(node.url.path)
+    private var needsAsyncIconProbe: Bool {
+        node.iconKind == .generic
+            || node.iconKind == .binary
+            || node.url.pathExtension.lowercased() == "java"
     }
 
     var body: some View {
         if node.isDirectory {
-            VStack(
-                alignment: .leading,
-                spacing: MacIDEATheme.Metrics.projectTreeRowSpacing
-            ) {
-                directoryRow
-                if isExpanded {
-                    ForEach(node.children ?? []) { child in
-                        FileNodeRow(
-                            node: child,
-                            depth: depth + 1,
-                            availableWidth: availableWidth,
-                            rowHeight: rowHeight,
-                            activeDocumentURL: activeDocumentURL,
-                            gitStatus: gitStatus,
-                            projectRootURL: projectRootURL,
-                            directoryMarks: directoryMarks,
-                            actions: actions,
-                            expandedDirectoryPaths: $expandedDirectoryPaths,
-                            contextMenuPath: $contextMenuPath
-                        )
-                        .id(child.url.standardizedFileURL.path)
-                    }
-                }
-            }
+            directoryRow
         } else {
             fileRow
         }
@@ -484,15 +614,7 @@ private struct FileNodeRow: View {
 
     private var directoryRow: some View {
         Button {
-            contextMenuPath = nil
-            if isExpanded {
-                expandedDirectoryPaths.remove(node.url.path)
-                node.collapsedAncestorPaths.forEach { expandedDirectoryPaths.remove($0) }
-            } else {
-                expandedDirectoryPaths.insert(node.url.path)
-                // 被压缩掉的中间包也要标记为展开，否则再次折叠时状态残留。
-                node.collapsedAncestorPaths.forEach { expandedDirectoryPaths.insert($0) }
-            }
+            onToggleDirectory(node, isExpanded)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -515,7 +637,7 @@ private struct FileNodeRow: View {
             .frame(height: rowHeight)
             .contentShape(Rectangle())
             .macideaRowHover(
-                isActive: contextMenuPath == node.url.standardizedFileURL.path,
+                isActive: isContextMenuActive,
                 cornerRadius: MacIDEATheme.Metrics.projectTreeSelectionCornerRadius,
                 activeBackground: MacIDEATheme.subtleSelection,
                 animation: nil
@@ -526,13 +648,13 @@ private struct FileNodeRow: View {
         .padding(.horizontal, MacIDEATheme.Metrics.projectTreeContentHorizontalInset)
         .macideaContextMenu(
             items: { directoryContextMenuItems },
-            onRightClick: { contextMenuPath = node.url.standardizedFileURL.path }
+            onRightClick: { onContextMenuPathChange(row.id) }
         )
     }
 
     private var fileRow: some View {
         Button {
-            contextMenuPath = nil
+            onContextMenuPathChange(nil)
             ProjectFileRowActivation.performPrimary(isExecutableBinary: isExecutableFile) {
                 actions.openFile(node.url)
             }
@@ -548,7 +670,7 @@ private struct FileNodeRow: View {
                     .truncationMode(.middle)
                     .layoutPriority(1)
                 Spacer(minLength: 4)
-                if let status = gitStatus.change(for: node.url) {
+                if let status = gitChange {
                     Text(status.displayStatus)
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundStyle(gitStatusColor ?? MacIDEATheme.secondaryText)
@@ -561,9 +683,7 @@ private struct FileNodeRow: View {
             .frame(height: rowHeight)
             .contentShape(Rectangle())
             .macideaRowHover(
-                isActive: activeDocumentURL?.standardizedFileURL.path
-                    == node.url.standardizedFileURL.path
-                    || contextMenuPath == node.url.standardizedFileURL.path,
+                isActive: isSelected || isContextMenuActive,
                 cornerRadius: MacIDEATheme.Metrics.projectTreeSelectionCornerRadius,
                 activeBackground: MacIDEATheme.subtleSelection,
                 animation: nil
@@ -574,7 +694,7 @@ private struct FileNodeRow: View {
         .padding(.horizontal, MacIDEATheme.Metrics.projectTreeContentHorizontalInset)
         .macideaContextMenu(
             items: { fileContextMenuItems },
-            onRightClick: { contextMenuPath = node.url.standardizedFileURL.path }
+            onRightClick: { onContextMenuPathChange(row.id) }
         )
         .simultaneousGesture(
             TapGesture(count: 2).onEnded {
@@ -583,10 +703,13 @@ private struct FileNodeRow: View {
                 }
             }
         )
-        .task(id: node.url.standardizedFileURL.path) {
+        .task(id: row.id) {
             resolvedFileIconKind = nil
             resolvedJavaIconKind = nil
             isExecutableFile = false
+            // Known non-binary source extensions (Go, YAML, Rust, Python, JSON, etc.)
+            // never render as executable binaries, so skip per-row stat() syscalls.
+            guard needsAsyncIconProbe else { return }
             let resolved = await actions.fileIcon(node.url, suggested: node.iconKind)
             guard !Task.isCancelled else { return }
             resolvedFileIconKind = resolved.kind
@@ -695,8 +818,8 @@ private struct FileNodeRow: View {
             ]
         }
 
-        if gitStatus.repositoryRoot != nil {
-            let hasDirectoryChange = gitStatus.kind(for: node.url, isDirectory: true) != nil
+        if hasGitRepository {
+            let hasDirectoryChange = gitChangeKind != nil
             var gitItems: [MacIDEAContextMenuItem] = [
                 .action("Commit…", systemImage: "checkmark.circle") {
                     actions.commitItem(node.url)
@@ -776,39 +899,9 @@ private struct FileNodeRow: View {
         }
     }
 
-    private var currentDirectoryMark: WorkspaceDirectoryMark? {
-        directoryMarks[relativeDirectoryPath(for: node.url)]
-    }
-
-    private var directoryIconKind: MacIDEAIconKind {
-        if let currentDirectoryMark {
-            return MacIDEAIcons.kind(for: currentDirectoryMark)
-        }
-        var ancestor = node.url.deletingLastPathComponent()
-        let rootPath = projectRootURL.standardizedFileURL.path
-        while ancestor.standardizedFileURL.path.hasPrefix(rootPath) {
-            if let mark = directoryMarks[relativeDirectoryPath(for: ancestor)] {
-                if mark == .sources, MacIDEAIcons.isValidPackageName(node.url.lastPathComponent) {
-                    return .packageFolder
-                }
-                break
-            }
-            guard ancestor.standardizedFileURL.path != rootPath else { break }
-            ancestor.deleteLastPathComponent()
-        }
-        return node.iconKind
-    }
-
-    private func relativeDirectoryPath(for url: URL) -> String {
-        let rootPath = projectRootURL.standardizedFileURL.path
-        let targetPath = url.standardizedFileURL.path
-        guard targetPath != rootPath else { return "." }
-        return String(targetPath.dropFirst(rootPath.count + 1))
-    }
-
     private var fileContextMenuItems: [MacIDEAContextMenuItem] {
         let parentDirectory = node.url.deletingLastPathComponent()
-        let change = gitStatus.change(for: node.url)
+        let change = gitChange
         var items: [MacIDEAContextMenuItem] = [
             .action("Open") {
                 actions.openFile(node.url)
@@ -860,7 +953,7 @@ private struct FileNodeRow: View {
         )
         items += [.separator, .submenu("Compare", items: compareItems)]
 
-        if gitStatus.repositoryRoot != nil {
+        if hasGitRepository {
             var gitItems: [MacIDEAContextMenuItem] = [
                 .action("Commit…", systemImage: "checkmark.circle") {
                     actions.commitItem(node.url)
@@ -931,7 +1024,7 @@ private struct FileNodeRow: View {
     }
 
     private var gitStatusColor: Color? {
-        guard let kind = gitStatus.kind(for: node.url, isDirectory: node.isDirectory) else {
+        guard let kind = gitChangeKind else {
             return nil
         }
         switch kind {

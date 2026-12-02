@@ -17,7 +17,7 @@
 | **Rust 核心热路径组件化** | 搜索 / 模糊匹配 / Markdown / 结构化解析 / 空闲线程 | 接入 `roaring` + `rustc-hash` + `rayon` + `nucleo-matcher` + `memchr`、`comrak` + `syntect`/`two-face`、`jsonc-parser` / `saphyr-parser` / `roxmltree` / `toml_edit`、`sqlparser` AST；LSP 维护改 `Condvar`、`macidea-git-host` 改 `libc::poll` 消除 10ms 忙轮询 | Waves 1–3（`main`） |
 | **Go / Rust / Python 语法与语义高亮** | 单趟词法 + `gopls` 语义层 | 单趟词法（Go/Rust/Python + JSON/YAML/XML/TOML）+ `gopls` `ui.semanticTokens: true` + `LanguageSyntaxProfileRegistry.revision` O(1) 增量失效 | `main` |
 | **AI Agent 流式渲染** | 长回复流式重绘开销 | 原生 SwiftUI 分块 Markdown 渲染（零 `WKWebView`、`Equatable` 块缓存、`isClosed` 缓存门控）+ 40ms 首尾合并流式 delta（结构事件/审批/完成同步冲刷） | Waves 3 & AI Agent |
-| **2026-12-01 全量验收基线（Waves 1–7）** | 5-crate Rust + 全量 Swift + 18 插件 + Codex CLI 全闭环 | Rust 计时测试 **600/600**（`macidea-core` 557 / `macidea-db-sidecar` 27 / `macidea-db-mcp` 5 / `macidea-git-host` 6 / `macidea-http-sidecar` 5），macOS Swift 全量套件 **1,772/1,773**（211 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），全部 **12 项**静态/边界/合约/本地化/插件门禁与 **18/18** 官方插件（4 原生 + 14 声明式）全通过 | `main`（2026-12-01） |
+| **2026-12-01 全量验收基线（Waves 1–7 + 大工程内存回收与打开延迟闭环）** | 5-crate Rust + 全量 Swift + 18 插件 + Codex CLI 全闭环 | Rust 计时测试 **602/602**（`macidea-core` 559 / `macidea-db-sidecar` 27 / `macidea-db-mcp` 5 / `macidea-git-host` 6 / `macidea-http-sidecar` 5），macOS Swift 全量套件 **1,784/1,785**（212 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），全部静态/边界/合约/本地化/测试稳定性门禁与 **18/18** 官方插件（4 原生 + 14 声明式）全通过 | `main`（2026-12-01） |
 
 ---
 
@@ -55,6 +55,11 @@
   - **Diff 行配对去 O(R·C·L²)**：Rust `git/mod.rs` 与 Swift `DiffPairing` / `LocalHistoryDiffPairing` 统一预计算全行精确计数有序 Bigram（保留完整长行敏感度，零 512 字符截断）+ 双指针 O(U1+U2) 合并 + 缓存相似度矩阵。
   - **ANSI 增量流式 `OutputTextView` 与壁纸缓存**：ANSI 输出行尾回归默认 SGR 样式时走 O(delta) 增量追加（含行尾样式继承守卫与 `sourceHadANSI` 保持），单批渲染对 `fileExists` 记忆化；`WorkbenchBackgroundImageCache` 跨窗口共享 `ImageIO` 2560px 缩放位图 + 硬件 SHA-256 防碰撞键。
   - **`macidea-db-sidecar` 提速与 `--serve` 常驻模式**：纯 `DirectPool` SQL 方法免开冗余 `AnyPool`；SSH 隧道启动前预绑定端口防劫持 + TCP 就绪探测 + 探测后子进程存活复检；新增 `--serve` 常驻 NDJSON 模式（LRU 8 池上限、单请求超时/立即取消、有界 64 待处理队列、`execute`/`importSql`/`restoreSql`/`schemaChange`/`transaction` 会话隔离与驱逐、SQLite `(dev, ino)` 文件替换自动失效）。
+- **大工程文件内存回收与点击打开延迟优化闭环**：
+  - **编辑器关闭立即回收 TextKit 1 与 WebView**：`CodeEditorView.dismantleNSView` 完整执行 `Coordinator.teardown(container:)` + `CodeTextView.teardown()` + `LineNumberGutterView.teardown()`（取消 13 个任务、移除观察者/事件监听器、清理 3 个 Overlay 与 3 个浮层控制器、清空 `string` 并解除 `textContainer`/`NSLayoutManager`/`NSTextStorage` 图连接，使 `EditorDocument`/`Coordinator`/`NSTextStorage`/`NSLayoutManager`/`NSTextContainer`/gutter/container 在关闭瞬间全部释放，且不向 `EditorViewportStore` 回写僵尸条目）；`MarkdownPreviewWebView.dismantleNSView` 解除 `WKUserContentController` 脚本处理器循环引用。
+  - **全链路按文件缓存驱逐与有界上限**：关闭标签即刻清理 `GitFeatureModel` 按 URL 行变更/Blame 缓存（`activeBlameRequests` 防在途回写、无界字典零残留）、`commitPathsByHash` 256 上限、结构化诊断、`editorChrome.documentSymbols`、`languageEditContexts`、单文件会话 `WorkspaceTextEditUndoController` 状态与 `levelsOfUndo = 100`（关闭标签立即清空 `TransitionPayload` 全文字符串但保留失效错误语义）、`ProjectWindowManager` 关闭末窗口释放 `mostRecentSessions` 且通过 `dormantFallbackSessions` 防止复活已关闭窗口 ID；Rust `INDEX_CACHE` 增加 4 工作区 LRU 上限与规范化路径失效、`SearchFeatureModel` 串行化不可取消 `indexMaintenanceTask` 并在 `shutdownWork()` 等待完成、LSP `close_document` 立即下发 `$/cancelRequest` 并以 `requestCancelled` 结束在途请求、Local History 节流表 64 上限逐条驱逐最旧项。
+  - **语法高亮降内存与提速**：`YAMLSyntaxHighlightingAdapter` 将每行 8 趟 `NSRegularExpression` + `NSString`→`String` 桥接重写为单趟 UTF-16 词法扫描；YAML/TOML/Generic 语法适配器统一驻留状态 token 并按连续同态行合并 `NSTextStorage` 属性段（常规行由 N 段降至 1 段，同时保持 EOF 增量编辑 `< 10` 行扫描契约）。
+  - **大工程文件树与点击打开延迟优化**：`ProjectSidebarView` 通过 O(1) `rootNodeVersion` 缓存 `ProjectTreeVisibleRow.flatten` 扁平化可见行并直接驱动 `LazyVStack`、`FileNodeRow` 按标量属性实现 `Equatable` 并跳过已知源码后缀的冗余可执行 `stat()`；`MacDocumentObservation` 将 `FSEventStream` 生命周期与符号链接/指纹检查迁离 `@MainActor` 至串行后台队列，同目录增删打开文件原地更新路由表免重启流，并在无锁区调用 `FSEventStreamStop` 消除关闭 AB-BA 死锁；`DocumentFeatureModel.loadFile` 合并元数据探测/读取/文档分级为单次后台跳切；`CodeEditorView` 将 `DocumentRunnableDiscovery` 迁离主线程、无改动文件跳过 Git 行 diff 广播、仅在调试上下文存在时解析符号链接。
 
 ### 3.2 后续可选深度优化队列（Todo）
 

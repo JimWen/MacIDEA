@@ -46,6 +46,7 @@ extension AppModel {
 
     var workspaceSnapshotID: UUID? { workspaceFeature.appliedSnapshot?.id }
     var rootNode: FileNode? { workspaceFeature.rootNode }
+    var rootNodeVersion: UInt64 { workspaceFeature.rootNodeVersion }
     var projectFiles: [URL] { workspaceFeature.projectFiles }
     var projectDirectoryMarks: [String: WorkspaceDirectoryMark] {
         workspaceFeature.directoryMarks

@@ -176,6 +176,7 @@ package final class GitFeatureModel: ObservableObject {
     @Published package var isResolvingGitOperation = false
     @Published package private(set) var isCommitting = false
     @Published package private(set) var gitBlameLines: [URL: [GitBlameLine]] = [:]
+    private var activeBlameRequests: [URL: UUID] = [:]
     @Published package private(set) var gitLineChangeMarkers: [URL: [GitLineChangeMarker]] = [:]
     @Published package private(set) var gitReferences: [GitReference] = [] {
         didSet { gitReferencesVersion = Self.nextGitCommitsVersion() }
@@ -464,6 +465,7 @@ package final class GitFeatureModel: ObservableObject {
         pendingDiscardHunk = nil
         isCommitting = false
         gitBlameLines = [:]
+        activeBlameRequests = [:]
         invalidateLineChanges()
         lineChangeRequests = [:]
         gitReferences = []
@@ -891,6 +893,21 @@ package final class GitFeatureModel: ObservableObject {
         lineChangeGeneration &+= 1
         lineChangeHunks = [:]
         if !gitLineChangeMarkers.isEmpty { gitLineChangeMarkers = [:] }
+    }
+
+    /// Evicts per-document line-diff and blame caches when a tab closes so memory
+    /// scales with currently open editors instead of every file ever visited.
+    package func clearDocumentCaches(for fileURL: URL) {
+        let normalizedURL = fileURL.standardizedFileURL
+        lineChangeRequests.removeValue(forKey: normalizedURL)
+        lineChangeHunks.removeValue(forKey: normalizedURL)
+        activeBlameRequests.removeValue(forKey: normalizedURL)
+        if gitLineChangeMarkers[normalizedURL] != nil {
+            gitLineChangeMarkers.removeValue(forKey: normalizedURL)
+        }
+        if gitBlameLines[normalizedURL] != nil {
+            gitBlameLines.removeValue(forKey: normalizedURL)
+        }
     }
 
     package func loadLineChanges(for fileURL: URL) async {
@@ -2123,6 +2140,9 @@ package final class GitFeatureModel: ObservableObject {
                     return nil
                 }
                 paths = Set(files.map(\.path))
+                if commitPathsByHash.count >= 256 {
+                    commitPathsByHash.removeAll(keepingCapacity: true)
+                }
                 commitPathsByHash[commit.hash] = paths
             }
             if query.matchesPaths(paths) { pathMatched.append(commit) }
@@ -2397,7 +2417,17 @@ package final class GitFeatureModel: ObservableObject {
     package func loadBlame(for fileURL: URL) async -> [GitBlameLine] {
         guard let gitRepositoryRoot else { return [] }
         let normalizedURL = fileURL.standardizedFileURL
+        let requestID = UUID()
+        activeBlameRequests[normalizedURL] = requestID
+        defer {
+            if activeBlameRequests[normalizedURL] == requestID {
+                activeBlameRequests.removeValue(forKey: normalizedURL)
+            }
+        }
         let blame = await service.blame(fileURL: normalizedURL, at: gitRepositoryRoot)
+        guard !Task.isCancelled, activeBlameRequests[normalizedURL] == requestID else {
+            return []
+        }
         gitBlameLines[normalizedURL] = blame
         return blame
     }

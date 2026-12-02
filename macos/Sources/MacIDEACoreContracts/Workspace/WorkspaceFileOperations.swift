@@ -24,7 +24,17 @@ package enum DocumentWriteResult: Sendable {
     case conflict(String?)
 }
 
-package protocol DocumentFileObservation: Sendable { func cancel() }
+package protocol DocumentFileObservation: Sendable {
+    func cancel()
+    /// Updates the watched document list in place when supported, returning `true`
+    /// so the caller can keep the existing observation alive without restarting streams.
+    func update(urls: [URL]) -> Bool
+}
+
+package extension DocumentFileObservation {
+    func update(urls: [URL]) -> Bool { false }
+}
+
 private struct EmptyDocumentFileObservation: DocumentFileObservation { func cancel() {} }
 
 package extension WorkspaceFileOperations {

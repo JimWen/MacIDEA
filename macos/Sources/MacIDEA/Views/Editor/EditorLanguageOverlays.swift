@@ -293,6 +293,14 @@ final class SignatureHelpPanelController {
         panel.orderOut(nil)
     }
 
+    func teardown() {
+        dismiss()
+        panel?.contentView = nil
+        panel = nil
+        signatureLabel = nil
+        documentationLabel = nil
+    }
+
     deinit {
         let panel = self.panel
         Task { @MainActor in
@@ -513,6 +521,16 @@ final class InlineRenamePanelController: NSObject, NSTextFieldDelegate, NSWindow
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(targetView)
         }
+    }
+
+    func teardown() {
+        dismiss(restoreFocus: false)
+        panel?.delegate = nil
+        textField?.delegate = nil
+        panel?.contentView = nil
+        panel = nil
+        textField = nil
+        initialValue = ""
     }
 
     // MARK: - NSTextFieldDelegate / NSWindowDelegate

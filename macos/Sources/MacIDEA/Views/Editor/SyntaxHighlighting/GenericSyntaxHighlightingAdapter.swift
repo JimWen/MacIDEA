@@ -56,6 +56,23 @@ enum GenericSyntaxHighlightingAdapter {
     }
 
     private static let multilineStateAttribute = NSAttributedString.Key("macidea.generic.multiline-state")
+    private static let internLock = NSLock()
+    private nonisolated(unsafe) static var internedStateTokens: [String: NSString] = [:]
+
+    private static func internedStateToken(profileTag: String, state: LexerState) -> NSString {
+        let key = "\(profileTag)|\(state.encoded)"
+        internLock.lock()
+        defer { internLock.unlock() }
+        if let existing = internedStateTokens[key] {
+            return existing
+        }
+        if internedStateTokens.count >= 512 {
+            internedStateTokens.removeAll(keepingCapacity: true)
+        }
+        let token = key as NSString
+        internedStateTokens[key] = token
+        return token
+    }
 
     @discardableResult
     static func apply(
@@ -82,6 +99,35 @@ enum GenericSyntaxHighlightingAdapter {
         var state = cachedBeforeTarget ?? .normal
         var scannedLineCount = 0
 
+        // Coalesce contiguous lines sharing the same exit state into a single
+        // attribute run so large files avoid per-line NSRLEArray fragmentation.
+        var pendingStateStart = -1
+        var pendingStateEnd = -1
+        var pendingState: LexerState = .normal
+        func flushPendingState() {
+            guard pendingStateStart >= 0, pendingStateEnd > pendingStateStart else { return }
+            storage.addAttribute(
+                multilineStateAttribute,
+                value: internedStateToken(profileTag: profileTag, state: pendingState),
+                range: NSRange(location: pendingStateStart, length: pendingStateEnd - pendingStateStart)
+            )
+            pendingStateStart = -1
+            pendingStateEnd = -1
+        }
+        func recordLineState(_ exitState: LexerState, for lineRange: NSRange) {
+            guard lineRange.length > 0 else { return }
+            if pendingStateStart >= 0,
+               pendingStateEnd == lineRange.location,
+               pendingState == exitState {
+                pendingStateEnd = NSMaxRange(lineRange)
+            } else {
+                flushPendingState()
+                pendingStateStart = lineRange.location
+                pendingStateEnd = NSMaxRange(lineRange)
+                pendingState = exitState
+            }
+        }
+
         if cachedBeforeTarget == nil, scanStart > 0 {
             var prefixLineStart = 0
             while prefixLineStart < scanStart {
@@ -95,10 +141,11 @@ enum GenericSyntaxHighlightingAdapter {
                     storage: nil,
                     state: &state
                 )
-                cache(state: state, profileTag: profileTag, after: range, in: storage)
+                recordLineState(state, for: range)
                 prefixLineStart = NSMaxRange(range)
                 scannedLineCount += 1
             }
+            flushPendingState()
         }
 
         storage.removeAttribute(
@@ -120,7 +167,7 @@ enum GenericSyntaxHighlightingAdapter {
                 storage: storage,
                 state: &state
             )
-            cache(state: state, profileTag: profileTag, after: range, in: storage)
+            recordLineState(state, for: range)
             scannedLineCount += 1
             lineStart = NSMaxRange(range)
 
@@ -134,6 +181,7 @@ enum GenericSyntaxHighlightingAdapter {
                 break
             }
         }
+        flushPendingState()
         return scannedLineCount
     }
 
@@ -903,20 +951,6 @@ enum GenericSyntaxHighlightingAdapter {
 
     private static func isUpperCamelIdentifier(_ word: String, firstUnit: unichar) -> Bool {
         firstUnit >= 65 && firstUnit <= 90 && word.count >= 2
-    }
-
-    private static func cache(
-        state: LexerState,
-        profileTag: String,
-        after lineRange: NSRange,
-        in storage: NSTextStorage
-    ) {
-        guard lineRange.length > 0 else { return }
-        storage.addAttribute(
-            multilineStateAttribute,
-            value: "\(profileTag)|\(state.encoded)",
-            range: NSRange(location: NSMaxRange(lineRange) - 1, length: 1)
-        )
     }
 
     private static func cachedState(

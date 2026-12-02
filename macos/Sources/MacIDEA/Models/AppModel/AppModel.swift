@@ -850,6 +850,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         languageToolingSessionsIfActive?.stopAll()
         languageTestServiceIfActive?.stop()
         stopTerminalSessions()
+        releaseSessionDocumentAndIndexCaches()
         stopAccessingWorkspace()
         if let fileVisibilityRulesObserverID {
             settings.removeFileVisibilityRulesObserver(fileVisibilityRulesObserverID)
@@ -1273,9 +1274,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
 
     private func performCloseStandaloneFile() {
         standaloneFileURL = nil
-        documentFeature.reset()
-        mediaFeature.reset()
-        editorChrome.resetFindBar()
+        resetStandaloneSessionState()
         editorChrome.setGoToLineVisible(false)
         didCloseProject?()
     }
@@ -1327,8 +1326,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         acceptsLanguageEdits = true
         workspaceURL = nil
         standaloneFileURL = normalizedURL
-        documentFeature.reset()
-        mediaFeature.reset()
+        resetStandaloneSessionState()
         isFindBarVisible = false
         findBarQuery = ""
         if let mediaKind = MediaDocumentKind.from(url: normalizedURL) {
@@ -1535,11 +1533,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
 
     private func handleDocumentClosed(_ document: EditorDocument) {
-        services.workspaceTextEditUndoController.handleDocumentClosed(document)
-        languageToolingSessionsIfActive?.closeDocument(document.url)
-        if javaFeature.handles(fileURL: document.url) {
-            javaFeature.close(document)
-        }
+        releaseClosedDocumentCaches(for: document)
     }
 
     @discardableResult

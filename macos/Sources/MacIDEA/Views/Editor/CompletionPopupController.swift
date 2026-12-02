@@ -253,6 +253,23 @@ final class CompletionPopupController: NSObject, NSTableViewDataSource, NSTableV
         panel.orderOut(nil)
     }
 
+    func teardown() {
+        dismiss()
+        onAccept = nil
+        onRequestResolve = nil
+        tableView?.dataSource = nil
+        tableView?.delegate = nil
+        tableView?.target = nil
+        docTextView?.string = ""
+        panel?.contentView = nil
+        panel = nil
+        tableView = nil
+        listScrollView = nil
+        docDivider = nil
+        docScrollView = nil
+        docTextView = nil
+    }
+
     deinit {
         let panel = self.panel
         Task { @MainActor in

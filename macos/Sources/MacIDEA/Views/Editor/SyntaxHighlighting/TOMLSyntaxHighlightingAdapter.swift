@@ -25,7 +25,8 @@ enum TOMLSyntaxHighlightingAdapter {
 
     @discardableResult
     static func apply(to storage: NSTextStorage, palette: SyntaxHighlightingPalette, range target: NSRange) -> Int {
-        let source = storage.string as NSString
+        let stringSource = storage.string
+        let source = stringSource as NSString
         guard source.length > 0 else { return 0 }
         let scanStart = lineRange(containing: target.location, in: source).location
         let requiredEnd = NSMaxRange(lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
@@ -33,6 +34,33 @@ enum TOMLSyntaxHighlightingAdapter {
         let shouldConverge = cachedMultilineState(afterLineEndingAt: requiredEnd, in: storage) != nil
         var multilineDelimiter = cachedStateBeforeTarget?.delimiter
         var scannedLineCount = 0
+
+        var pendingStateStart = -1
+        var pendingStateEnd = -1
+        var pendingDelimiter: String?
+        func flushPendingState() {
+            guard pendingStateStart >= 0, pendingStateEnd > pendingStateStart else { return }
+            storage.addAttribute(
+                multilineStateAttribute,
+                value: internedDelimiter(pendingDelimiter),
+                range: NSRange(location: pendingStateStart, length: pendingStateEnd - pendingStateStart)
+            )
+            pendingStateStart = -1
+            pendingStateEnd = -1
+        }
+        func recordLineState(_ delimiter: String?, for lineRange: NSRange) {
+            guard lineRange.length > 0 else { return }
+            if pendingStateStart >= 0,
+               pendingStateEnd == lineRange.location,
+               pendingDelimiter == delimiter {
+                pendingStateEnd = NSMaxRange(lineRange)
+            } else {
+                flushPendingState()
+                pendingStateStart = lineRange.location
+                pendingStateEnd = NSMaxRange(lineRange)
+                pendingDelimiter = delimiter
+            }
+        }
 
         // Line-ending attributes move with NSTextStorage edits, so an unchanged
         // predecessor restores state in O(1) and rescanning stops after convergence.
@@ -45,10 +73,11 @@ enum TOMLSyntaxHighlightingAdapter {
                     source: source,
                     multilineDelimiter: &multilineDelimiter
                 )
-                cache(multilineDelimiter: multilineDelimiter, after: lineRange, in: storage)
+                recordLineState(multilineDelimiter, for: lineRange)
                 prefixLineStart = NSMaxRange(lineRange)
                 scannedLineCount += 1
             }
+            flushPendingState()
         }
 
         storage.removeAttribute(
@@ -96,7 +125,7 @@ enum TOMLSyntaxHighlightingAdapter {
                 } else {
                     addColor(palette.string, to: storage, range: contentRange, limitedTo: lineRange)
                 }
-                cache(multilineDelimiter: multilineDelimiter, after: lineRange, in: storage)
+                recordLineState(multilineDelimiter, for: lineRange)
                 scannedLineCount += 1
                 lineStart = NSMaxRange(lineRange)
                 if shouldStop(
@@ -133,12 +162,12 @@ enum TOMLSyntaxHighlightingAdapter {
                 for stringRange in stringTokens.ranges {
                     addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
                 }
-                applyUnquoted(numberExpression, color: palette.number, source: source, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
-                applyUnquoted(dateExpression, color: palette.number, source: source, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
-                applyUnquoted(booleanExpression, color: palette.keyword, source: source, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(numberExpression, color: palette.number, stringSource: stringSource, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(dateExpression, color: palette.number, stringSource: stringSource, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(booleanExpression, color: palette.keyword, stringSource: stringSource, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
                 applyInlineProperties(
                     in: valueRange,
-                    source: source,
+                    stringSource: stringSource,
                     storage: storage,
                     palette: palette,
                     excluding: stringTokens.ranges,
@@ -151,12 +180,12 @@ enum TOMLSyntaxHighlightingAdapter {
                 for stringRange in stringTokens.ranges {
                     addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
                 }
-                applyUnquoted(numberExpression, color: palette.number, source: source, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
-                applyUnquoted(dateExpression, color: palette.number, source: source, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
-                applyUnquoted(booleanExpression, color: palette.keyword, source: source, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(numberExpression, color: palette.number, stringSource: stringSource, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(dateExpression, color: palette.number, stringSource: stringSource, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
+                applyUnquoted(booleanExpression, color: palette.keyword, stringSource: stringSource, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
                 applyInlineProperties(
                     in: bodyRange,
-                    source: source,
+                    stringSource: stringSource,
                     storage: storage,
                     palette: palette,
                     excluding: stringTokens.ranges,
@@ -173,7 +202,7 @@ enum TOMLSyntaxHighlightingAdapter {
                     limitedTo: lineRange
                 )
             }
-            cache(multilineDelimiter: multilineDelimiter, after: lineRange, in: storage)
+            recordLineState(multilineDelimiter, for: lineRange)
             scannedLineCount += 1
             lineStart = NSMaxRange(lineRange)
             if shouldStop(
@@ -186,20 +215,34 @@ enum TOMLSyntaxHighlightingAdapter {
                 break
             }
         }
+        flushPendingState()
         return scannedLineCount
+    }
+
+    private static let emptyDelimiterValue: NSString = ""
+    private static let tripleDoubleDelimiterValue: NSString = "\"\"\""
+    private static let tripleSingleDelimiterValue: NSString = "'''"
+
+    private static func internedDelimiter(_ delimiter: String?) -> NSString {
+        switch delimiter {
+        case nil: emptyDelimiterValue
+        case "\"\"\"": tripleDoubleDelimiterValue
+        case "'''": tripleSingleDelimiterValue
+        case let other?: other as NSString
+        }
     }
 
     private static func applyUnquoted(
         _ expression: NSRegularExpression,
         color: NSColor,
-        source: NSString,
+        stringSource: String,
         storage: NSTextStorage,
         range: NSRange,
         excluding stringRanges: [NSRange],
         target: NSRange
     ) {
         guard range.length > 0 else { return }
-        expression.enumerateMatches(in: source as String, range: range) { match, _, _ in
+        expression.enumerateMatches(in: stringSource, range: range) { match, _, _ in
             guard let match, !stringRanges.contains(where: { NSIntersectionRange(match.range, $0).length > 0 }) else {
                 return
             }
@@ -209,14 +252,14 @@ enum TOMLSyntaxHighlightingAdapter {
 
     private static func applyInlineProperties(
         in range: NSRange,
-        source: NSString,
+        stringSource: String,
         storage: NSTextStorage,
         palette: SyntaxHighlightingPalette,
         excluding stringRanges: [NSRange],
         target: NSRange
     ) {
         guard range.length > 0 else { return }
-        inlinePropertyExpression.enumerateMatches(in: source as String, range: range) { match, _, _ in
+        inlinePropertyExpression.enumerateMatches(in: stringSource, range: range) { match, _, _ in
             guard let match else { return }
             let propertyRange = match.range(at: 1)
             guard !stringRanges.contains(where: {
@@ -258,19 +301,6 @@ enum TOMLSyntaxHighlightingAdapter {
             range: NSRange(location: separator + 1, length: NSMaxRange(bodyRange) - separator - 1)
         )
         multilineDelimiter = stringTokenRanges(in: source, range: valueRange).unclosedMultilineDelimiter
-    }
-
-    private static func cache(
-        multilineDelimiter: String?,
-        after lineRange: NSRange,
-        in storage: NSTextStorage
-    ) {
-        guard lineRange.length > 0 else { return }
-        storage.addAttribute(
-            multilineStateAttribute,
-            value: multilineDelimiter ?? "",
-            range: NSRange(location: NSMaxRange(lineRange) - 1, length: 1)
-        )
     }
 
     private static func cachedMultilineState(

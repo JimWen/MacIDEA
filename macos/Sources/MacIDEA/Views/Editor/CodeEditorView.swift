@@ -732,8 +732,7 @@ struct CodeEditorView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: EditorContainerView, coordinator: Coordinator) {
-        coordinator.detachStableNativeUndo()
-        coordinator.persistViewport()
+        coordinator.teardown(container: nsView)
     }
 
     func makeNSView(context: Context) -> EditorContainerView {
@@ -896,8 +895,10 @@ struct CodeEditorView: NSViewRepresentable {
             coordinator?.scheduleFindStateUpdate(currentIndex: index, count: count)
         }
         if previewLine == nil {
-            textView.onNavigateToSymbol = { [weak model] line, utf16Column in
-                model?.navigateToSymbol(line: line, utf16Column: utf16Column, in: document.url)
+            let capturedDocumentID = document.id
+            textView.onNavigateToSymbol = { [weak model, weak document] line, utf16Column in
+                guard let url = document?.url else { return }
+                model?.navigateToSymbol(line: line, utf16Column: utf16Column, in: url)
             }
             textView.onGoToDefinition = { [weak model] in model?.goToDefinition() }
             textView.onGoToImplementation = { [weak model] in model?.goToImplementation() }
@@ -906,9 +907,10 @@ struct CodeEditorView: NSViewRepresentable {
             textView.onGoToLineRequested = { [weak model] in model?.showGoToLine() }
             textView.onFindNextRequested = { [weak model] in model?.navigateFind(offset: 1) }
             textView.onFindPreviousRequested = { [weak model] in model?.navigateFind(offset: -1) }
-            textView.onRunToCursor = { [weak model] line, column in
+            textView.onRunToCursor = { [weak model, weak document] line, column in
+                guard let url = document?.url else { return }
                 model?.runToCursor(
-                    fileURL: document.url,
+                    fileURL: url,
                     line: line + 1,
                     column: column + 1
                 )
@@ -943,8 +945,8 @@ struct CodeEditorView: NSViewRepresentable {
                 model?.applyLanguageCompletion(item, fallbackRange: range, beforeSelection: selection,
                     canApply: { [weak textView, weak model] in
                         guard let textView else { return false }
-                        return !textView.hasMarkedText() && textView.selectedRange() == selection && model?.activeDocument?.id == document.id
-                    }, restoreSelection: { [documentID = document.id] selection in
+                        return !textView.hasMarkedText() && textView.selectedRange() == selection && model?.activeDocument?.id == capturedDocumentID
+                    }, restoreSelection: { [documentID = capturedDocumentID] selection in
                         viewportStore.restoreSelection(selection, for: documentID)
                     })
             }
@@ -1065,7 +1067,9 @@ struct CodeEditorView: NSViewRepresentable {
             context.coordinator.breakUndoCoalescingForDeactivation()
             context.coordinator.persistViewport()
             context.coordinator.resetFocusRequestForReactivation()
+            context.coordinator.cancelBackgroundWorkForDeactivation()
             context.coordinator.isActiveInPane = false
+            (textView as? CodeTextView)?.dismissFloatingPanels()
             (textView as? CodeTextView)?.isActiveInPane = false
             container.isHidden = true
             return
@@ -1299,6 +1303,7 @@ struct CodeEditorView: NSViewRepresentable {
         private var lastRunnableRevision: UInt64?
         private var lastRunnableURL: URL?
         private var lastRunnableLanguageEnabled: Bool?
+        private var runnableRefreshTask: Task<Void, Never>?
         weak var textView: NSTextView?
         weak var gutter: LineNumberGutterView?
         weak var container: EditorContainerView?
@@ -1441,6 +1446,7 @@ struct CodeEditorView: NSViewRepresentable {
         deinit {
             foldRefreshTask?.cancel()
             javaMarkerRefreshTask?.cancel()
+            runnableRefreshTask?.cancel()
             decorationRefreshTask?.cancel()
             documentChangeTask?.cancel()
             caretUpdateTask?.cancel()
@@ -1460,6 +1466,119 @@ struct CodeEditorView: NSViewRepresentable {
             if let viewportScrollObserver {
                 NotificationCenter.default.removeObserver(viewportScrollObserver)
             }
+        }
+
+        func cancelBackgroundWorkForDeactivation() {
+            visibleHighlightTask?.cancel()
+            visibleHighlightTask = nil
+            documentHighlightRefreshTask?.cancel()
+            documentHighlightRefreshTask = nil
+            inlayHintRefreshTask?.cancel()
+            inlayHintRefreshTask = nil
+            editorOverlayRelayoutTask?.cancel()
+            editorOverlayRelayoutTask = nil
+        }
+
+        func teardown(container nsView: EditorContainerView) {
+            let documentStillOpen: Bool = {
+                guard let document, let model else { return false }
+                return model.openDocuments.contains(where: { $0.id == document.id })
+            }()
+            if documentStillOpen {
+                persistViewport()
+            }
+            detachStableNativeUndo()
+
+            foldRefreshTask?.cancel()
+            foldRefreshTask = nil
+            javaMarkerRefreshTask?.cancel()
+            javaMarkerRefreshTask = nil
+            runnableRefreshTask?.cancel()
+            runnableRefreshTask = nil
+            decorationRefreshTask?.cancel()
+            decorationRefreshTask = nil
+            documentChangeTask?.cancel()
+            documentChangeTask = nil
+            caretUpdateTask?.cancel()
+            caretUpdateTask = nil
+            findStateUpdateTask?.cancel()
+            findStateUpdateTask = nil
+            inlayHintRefreshTask?.cancel()
+            inlayHintRefreshTask = nil
+            documentHighlightRefreshTask?.cancel()
+            documentHighlightRefreshTask = nil
+            documentSymbolRefreshTask?.cancel()
+            documentSymbolRefreshTask = nil
+            semanticTokensRefreshTask?.cancel()
+            semanticTokensRefreshTask = nil
+            editorOverlayRelayoutTask?.cancel()
+            editorOverlayRelayoutTask = nil
+            visibleHighlightTask?.cancel()
+            visibleHighlightTask = nil
+
+            if let markdownImagePasteMonitor {
+                NSEvent.removeMonitor(markdownImagePasteMonitor)
+                self.markdownImagePasteMonitor = nil
+            }
+            if let markdownScrollObserver {
+                NotificationCenter.default.removeObserver(markdownScrollObserver)
+                self.markdownScrollObserver = nil
+            }
+            if let viewportScrollObserver {
+                NotificationCenter.default.removeObserver(viewportScrollObserver)
+                self.viewportScrollObserver = nil
+            }
+
+            codeVisionOverlay?.clear()
+            codeVisionOverlay = nil
+            debugInlineValueOverlay?.clear()
+            debugInlineValueOverlay = nil
+            inlayHintOverlay?.clear()
+            inlayHintOverlay = nil
+
+            foldRegions = []
+            collapsedFoldIDs = []
+            implementationMarkers = []
+            cachedInlayHints = []
+            lastInlayHintLineRange = nil
+            cachedSemanticTokens = []
+            selectionExpansionHistory = []
+            customFoldRegions = []
+            highlightedRanges.removeAll()
+            appliedCodeVisionHints = nil
+            appliedInlineDebugValues = []
+            requestedAutomaticDebugExpressions = []
+            appliedBlameLines = []
+            appliedDebugBreakpointLines = []
+            appliedDebugBreakpointStates = nil
+            appliedDebugBreakpointMessages = [:]
+            appliedGitMarkers = nil
+            appliedDiagnostics = []
+            nativeEditScopeSource = nil
+            scopedNativeEdit = nil
+            nativeCompositionState = nil
+            markdownScrollPosition = nil
+
+            let attachedGutter = gutter ?? nsView.gutter
+            attachedGutter?.teardown()
+            if let codeTextView = (textView ?? nsView.scrollView?.documentView as? NSTextView) as? CodeTextView {
+                codeTextView.teardown()
+            } else if let plainTextView = textView ?? nsView.scrollView?.documentView as? NSTextView {
+                plainTextView.delegate = nil
+                plainTextView.layoutManager?.delegate = nil
+                plainTextView.string = ""
+            }
+            nsView.scrollView?.documentView = nil
+            nsView.scrollView = nil
+            nsView.gutter = nil
+            nsView.gutterWidthConstraint = nil
+            textView = nil
+            gutter = nil
+            container = nil
+            markdownScrollView = nil
+            document = nil
+            model = nil
+            chrome = nil
         }
 
         func attachStableNativeUndo(to textView: CodeTextView) {
@@ -3079,27 +3198,7 @@ struct CodeEditorView: NSViewRepresentable {
                 guard let document else { return }
                 model?.resolveJavaNavigation(marker, in: document.url)
             }
-            let text = textView?.string ?? ""
-            let languageEnabled = isRunnableLanguageEnabled(for: document.url)
-            let runnableMarkers = discoverRunnables(in: text, url: document.url)
-            lastRunnableRevision = textRevision
-            lastRunnableURL = document.url.standardizedFileURL
-            lastRunnableLanguageEnabled = languageEnabled
-            gutter?.updateRunnableMarkers(
-                runnableMarkers,
-                onRun: { [weak model] runnable in
-                    guard let model else { return }
-                    model.runDocumentRunnable(runnable, in: document.url, debug: false)
-                },
-                onDebug: { [weak model] runnable in
-                    guard let model else { return }
-                    model.runDocumentRunnable(runnable, in: document.url, debug: true)
-                },
-                onModify: { [weak model] runnable in
-                    guard let model else { return }
-                    model.modifyDocumentRunnable(runnable, in: document.url)
-                }
-            )
+            refreshRunnableMarkersIfNeeded()
             scheduleEditorOverlayRelayout()
         }
 
@@ -3108,40 +3207,62 @@ struct CodeEditorView: NSViewRepresentable {
             return model?.isLanguageSupportEnabled(languageID: languageID) ?? true
         }
 
-        private func discoverRunnables(in text: String, url: URL) -> [DocumentRunnable] {
-            DocumentRunnableDiscovery.discover(in: text, url: url) { [weak model] languageID in
-                model?.isLanguageSupportEnabled(languageID: languageID) ?? true
-            }
-        }
-
         func refreshRunnableMarkersIfNeeded() {
             guard let document else { return }
-            guard !document.documentTier.isLargeFileMode else { return }
+            if document.documentTier.isLargeFileMode {
+                runnableRefreshTask?.cancel()
+                runnableRefreshTask = nil
+                lastRunnableRevision = nil
+                lastRunnableURL = nil
+                lastRunnableLanguageEnabled = nil
+                gutter?.updateRunnableMarkers([], onRun: { _ in }, onDebug: { _ in }, onModify: { _ in })
+                return
+            }
             let url = document.url.standardizedFileURL
-            let languageEnabled = isRunnableLanguageEnabled(for: document.url)
+            let languageID = DocumentRunnableDiscovery.languageID(for: document.url)
+            let languageEnabled = languageID.map { model?.isLanguageSupportEnabled(languageID: $0) ?? true } ?? false
             guard lastRunnableRevision != textRevision
                 || lastRunnableURL != url
                 || lastRunnableLanguageEnabled != languageEnabled else { return }
             lastRunnableRevision = textRevision
             lastRunnableURL = url
             lastRunnableLanguageEnabled = languageEnabled
+            runnableRefreshTask?.cancel()
+            runnableRefreshTask = nil
+            guard languageID != nil, languageEnabled else {
+                gutter?.updateRunnableMarkers([], onRun: { _ in }, onDebug: { _ in }, onModify: { _ in })
+                return
+            }
             let text = textView?.string ?? ""
-            let runnableMarkers = discoverRunnables(in: text, url: document.url)
-            gutter?.updateRunnableMarkers(
-                runnableMarkers,
-                onRun: { [weak model] runnable in
-                    guard let model else { return }
-                    model.runDocumentRunnable(runnable, in: document.url, debug: false)
-                },
-                onDebug: { [weak model] runnable in
-                    guard let model else { return }
-                    model.runDocumentRunnable(runnable, in: document.url, debug: true)
-                },
-                onModify: { [weak model] runnable in
-                    guard let model else { return }
-                    model.modifyDocumentRunnable(runnable, in: document.url)
-                }
-            )
+            let documentURL = document.url
+            let expectedDocumentID = document.id
+            let expectedRevision = textRevision
+            runnableRefreshTask = Task { @MainActor [weak self] in
+                let runnableMarkers = await Task.detached(priority: .userInitiated) {
+                    DocumentRunnableDiscovery.discover(in: text, url: documentURL)
+                }.value
+                guard !Task.isCancelled,
+                      let self,
+                      let document = self.document,
+                      document.id == expectedDocumentID,
+                      self.textRevision == expectedRevision,
+                      document.url.standardizedFileURL == url else { return }
+                self.gutter?.updateRunnableMarkers(
+                    runnableMarkers,
+                    onRun: { [weak model = self.model, weak document] runnable in
+                        guard let model, let document else { return }
+                        model.runDocumentRunnable(runnable, in: document.url, debug: false)
+                    },
+                    onDebug: { [weak model = self.model, weak document] runnable in
+                        guard let model, let document else { return }
+                        model.runDocumentRunnable(runnable, in: document.url, debug: true)
+                    },
+                    onModify: { [weak model = self.model, weak document] runnable in
+                        guard let model, let document else { return }
+                        model.modifyDocumentRunnable(runnable, in: document.url)
+                    }
+                )
+            }
         }
 
         func updateCodeVisionAndBlame() {
@@ -3257,9 +3378,15 @@ struct CodeEditorView: NSViewRepresentable {
                         verified: previous?.verified == true || breakpoint.verified
                     )
                 }
-            let resolvedDocumentURL = url.resolvingSymlinksInPath().standardizedFileURL
+            let debugFeature = model.genericDebugFeatureIfActive
+            let hasDebugLocationContext = debugFeature.map {
+                !$0.breakpoints.isEmpty || $0.selectedFrame != nil
+            } ?? false
+            let resolvedDocumentURL = hasDebugLocationContext
+                ? url.resolvingSymlinksInPath().standardizedFileURL
+                : url
             let debugBreakpointMessages = Dictionary(
-                model.genericDebugFeatureIfActive?.breakpoints
+                debugFeature?.breakpoints
                     .filter { $0.fileURL.resolvingSymlinksInPath().standardizedFileURL == resolvedDocumentURL }
                     .compactMap { breakpoint in
                         breakpoint.message.map { (breakpoint.line, $0) }
@@ -3267,7 +3394,7 @@ struct CodeEditorView: NSViewRepresentable {
                 uniquingKeysWith: { first, _ in first }
             )
             let currentExecutionLine: Int? = {
-                guard let frame = model.genericDebugFeatureIfActive?.selectedFrame,
+                guard let frame = debugFeature?.selectedFrame,
                       frame.sourceURL?.resolvingSymlinksInPath().standardizedFileURL == resolvedDocumentURL else { return nil }
                 return frame.line
             }()
@@ -3415,6 +3542,15 @@ struct CodeEditorView: NSViewRepresentable {
             if appliedGitMarkers != [] {
                 appliedGitMarkers = []
                 gutter.updateGitLineChanges([], onShow: { _ in })
+            }
+            guard model.workspaceURL != nil else { return }
+            // Avoid activating Git or broadcasting empty marker maps for clean/untracked files.
+            if let gitFeature = model.gitFeatureIfActive {
+                guard let change = gitFeature.gitChanges.first(where: {
+                    $0.url.standardizedFileURL == url
+                }), change.kind != .added else {
+                    return
+                }
             }
             guard !isLoadingGitLineChanges else { return }
             isLoadingGitLineChanges = true
@@ -6741,6 +6877,116 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         NotificationCenter.default.removeObserver(self)
     }
 
+    func dismissFloatingPanels() {
+        autoCompletionTask?.cancel()
+        autoCompletionTask = nil
+        completionPopup.dismiss()
+        signatureHelpPanel.dismiss()
+        inlineRenamePanel.dismiss(restoreFocus: false)
+        cancelLanguageDwellHover()
+        languageHoverPopover?.close()
+        languageHoverPopover = nil
+        clearDebugHover()
+    }
+
+    /// Explicitly breaks AppKit TextKit 1, delegate, closure, observer, and
+    /// floating-panel references when SwiftUI dismantles this editor view so
+    /// `NSTextStorage` and `EditorDocument` release immediately.
+    func teardown() {
+        isActiveInPane = false
+        autoCompletionTask?.cancel()
+        autoCompletionTask = nil
+        completionPopup.teardown()
+        signatureHelpPanel.teardown()
+        inlineRenamePanel.teardown()
+        cancelLanguageDwellHover()
+        languageHoverPopover?.close()
+        languageHoverPopover = nil
+        clearDebugHover()
+
+        NotificationCenter.default.removeObserver(self)
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        if window?.firstResponder === self {
+            window?.makeFirstResponder(nil)
+        }
+
+        delegate = nil
+        externalUndoManager = nil
+        isExternalEditSuspended = nil
+        canPerformSharedUndoRedo = nil
+        onPerformSharedUndoRedo = nil
+        onNativeEditScopeBegan = nil
+        onNativeEditScopeForcedAtomic = nil
+        onNativeEditScopeEnded = nil
+        onNativeCompositionBegan = nil
+        onNativeCompositionEnded = nil
+        onCaretPresentationChanged = nil
+        onLayoutGeometryChanged = nil
+        onWindowAttached = nil
+        onNavigateToSymbol = nil
+        onGoToDefinition = nil
+        onGoToImplementation = nil
+        onFindUsages = nil
+        onFindRequested = nil
+        onGoToLineRequested = nil
+        onFindNextRequested = nil
+        onFindPreviousRequested = nil
+        onFindStateChange = nil
+        onQuickDocumentation = nil
+        onHoverDwell = nil
+        onCompletionRequested = nil
+        onCompletionSelected = nil
+        onCompletionPreviewResolveRequested = nil
+        onPrepareRenameRequested = nil
+        onRenameRequested = nil
+        onLanguageActionMessage = nil
+        onFormatRequested = nil
+        onCopyStructuredPath = nil
+        onStructuredDataTransform = nil
+        onAskAIAgent = nil
+        onCodeActionsRequested = nil
+        onSignatureHelpRequested = nil
+        onRefactorCodeActionsRequested = nil
+        onRefactorCodeActionSelected = nil
+        onRunToCursor = nil
+        onDebugHover = nil
+        onPasteImage = nil
+        onLineEditingAction = nil
+        onToggleSoftWrap = nil
+        onToggleFold = nil
+
+        findMatchRanges = []
+        lastCaretBackgroundRanges = []
+        completionItemsByID = [:]
+        semanticDocumentHighlights = []
+        collapsedHiddenRanges = []
+        foldRegions = []
+        collapsedFoldIDs = []
+        cachedHiddenLines = []
+        diagnostics = []
+        fadedCodeRanges = []
+        lineIndex = TextLineIndex(source: "" as NSString)
+
+        let storage = textStorage
+        let manager = layoutManager
+        let container = textContainer
+        manager?.delegate = nil
+        if let storage, storage.length > 0 {
+            string = ""
+        }
+        container?.textView = nil
+        if let storage, let manager {
+            storage.removeLayoutManager(manager)
+        }
+        if let manager, let container,
+           let index = manager.textContainers.firstIndex(of: container) {
+            manager.removeTextContainer(at: index)
+        }
+    }
+
     @objc private func handleFindQueryChanged(_ notification: Notification) {
         guard isActiveInPane, !isHiddenOrHasHiddenAncestor else { return }
         let query = notification.userInfo?[FindNotificationKeys.query] as? String ?? ""
@@ -8149,6 +8395,65 @@ final class LineNumberGutterView: NSView {
         if let contextGitLineChange { onDiscardGitLineChange?(contextGitLineChange) }
     }
 
+    func teardown() {
+        foldIndicatorAnimationTimer?.invalidate()
+        foldIndicatorAnimationTimer = nil
+        if let boundsObserver {
+            NotificationCenter.default.removeObserver(boundsObserver)
+            self.boundsObserver = nil
+        }
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        for button in activeBlameButtons.values {
+            button.removeFromSuperview()
+        }
+        activeBlameButtons = [:]
+        for button in blameButtonPool {
+            button.removeFromSuperview()
+        }
+        blameButtonPool = []
+        blameByLine = [:]
+        foldRegions = []
+        collapsedFoldIDs = []
+        cachedHiddenLines = []
+        cachedVisibleFoldRegions = []
+        foldIndicatorOpacities = [:]
+        implementationMarkers = []
+        implementationMarkersByLine = [:]
+        runnableMarkers = []
+        runnableMarkersByLine = [:]
+        debugBreakpointLines = []
+        debugBreakpointStatesByLine = [:]
+        debugBreakpointMessagesByLine = [:]
+        gitLineChangeMarkersByLine = [:]
+        contextGitLineChange = nil
+
+        onStandardWidthChange = nil
+        onSelectBlame = nil
+        onToggleFold = nil
+        onRunRunnable = nil
+        onDebugRunnable = nil
+        onModifyRunnable = nil
+        onSelectImplementation = nil
+        onToggleDebugBreakpoint = nil
+        onEditDebugBreakpoint = nil
+        onRemoveDebugBreakpoint = nil
+        onSetDebugBreakpointEnabled = nil
+        onToggleAllDebugBreakpoints = nil
+        onRunToCursor = nil
+        onToggleBlame = nil
+        onCopyLineReference = nil
+        canAddDebugBreakpoint = nil
+        onShowGitLineChange = nil
+        onStageGitLineChange = nil
+        onUnstageGitLineChange = nil
+        onDiscardGitLineChange = nil
+        textView = nil
+        scrollView = nil
+    }
+
     deinit {
         foldIndicatorAnimationTimer?.invalidate()
         if let boundsObserver {
@@ -8168,6 +8473,13 @@ final class CodeVisionOverlayController {
 
     init(textView: NSTextView) {
         self.textView = textView
+    }
+
+    func clear() {
+        currentHints = []
+        buttons.forEach { $0.removeFromSuperview() }
+        buttons = []
+        textView?.setAccessibilityChildren([])
     }
 
     func update(
@@ -8350,6 +8662,13 @@ final class DebugInlineValueOverlayController {
 
     init(textView: NSTextView) {
         self.textView = textView
+    }
+
+    func clear() {
+        label?.removeFromSuperview()
+        label = nil
+        renderedText = nil
+        renderedFrame = nil
     }
 
     func update(line: Int?, values: [EditorInlineDebugValue]) {

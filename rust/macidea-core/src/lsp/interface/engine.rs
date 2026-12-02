@@ -1090,7 +1090,7 @@ impl RuntimeSession {
     }
 
     fn close_document(&self, uri: &str) -> Result<(), CoreError> {
-        let mut messages = Vec::new();
+        let mut messages;
         let cleared;
         let outbound_order = self.lock_outbound_order()?;
         {
@@ -1103,18 +1103,22 @@ impl RuntimeSession {
                 ));
             };
             state.java_navigation_marker_cache.remove(uri);
+            let close_cancellations =
+                cancel_document_requests_on_close_locked(self, &mut state, uri);
             cleared = state.client.diagnostics.contains_key(uri);
             if document.version == 0 {
                 state.client.open_documents.remove(uri);
                 state.client.diagnostics.remove(uri);
                 state.client.diagnostic_versions.remove(uri);
+                messages = close_cancellations;
             } else {
                 let response = client_close_document(ClientCloseDocumentRequest {
                     state: state.client.clone(),
                     uri: uri.to_string(),
                 })?;
                 state.client = response.state;
-                messages = response.messages;
+                messages = close_cancellations;
+                messages.extend(response.messages);
             }
             if cleared {
                 push_diagnostics_event(self, &mut state, uri, None, Vec::new());
@@ -3160,6 +3164,57 @@ fn cancel_stale_document_requests_locked(
     messages
 }
 
+fn cancel_document_requests_on_close_locked(
+    session: &RuntimeSession,
+    state: &mut SessionState,
+    uri: &str,
+) -> Vec<String> {
+    let request_ids: Vec<String> = state
+        .pending
+        .iter()
+        .filter(|(_, pending)| pending.document_uri.as_deref() == Some(uri))
+        .map(|(request_id, _)| request_id.clone())
+        .collect();
+    let mut messages = Vec::new();
+    for request_id in request_ids {
+        let Some(pending) = state.pending.remove(&request_id) else {
+            continue;
+        };
+        state.client.pending_requests.remove(&request_id);
+        if let Some(operation_id) = pending.operation_id.as_deref() {
+            state.request_by_operation.remove(operation_id);
+            state.java_navigation_marker_batches.remove(operation_id);
+            let error = runtime_error(
+                session,
+                "requestCancelled",
+                "request",
+                Some(&pending.method),
+                Some(uri),
+                "The document closed before the language-server result arrived.",
+                Some("In-flight document requests are cancelled when the tab closes."),
+                None,
+            );
+            push_request_event(
+                session,
+                state,
+                operation_id,
+                &pending.method,
+                None,
+                Some(error),
+            );
+        }
+        messages.push(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancelRequest",
+                "params": { "id": request_id }
+            })
+            .to_string(),
+        );
+    }
+    messages
+}
+
 fn is_stale_sensitive_method(method: &str) -> bool {
     matches!(
         method,
@@ -4998,6 +5053,43 @@ mod tests {
                 .and_then(|event| event.diagnostics.as_ref())
                 .map(Vec::len),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn close_document_cancels_in_flight_document_requests_immediately() {
+        let mut harness = Harness::ready();
+        let uri = "file:///workspace/main.go";
+        harness.sync(uri, "package main\nfunc main() {}\n");
+        harness.request(LspSemanticOperation::Hover, uri);
+        let request_id = harness
+            .server
+            .await_request("textDocument/hover")
+            .expect("hover request should be dispatched before close");
+
+        harness.session().close_document(uri).unwrap();
+
+        let cancelled_event = harness.await_event(|event| {
+            event.kind == "requestCompleted"
+                && event
+                    .error
+                    .as_ref()
+                    .is_some_and(|err| err.code == "requestCancelled")
+        });
+        assert_eq!(
+            cancelled_event
+                .error
+                .as_ref()
+                .and_then(|err| err.document_uri.as_deref()),
+            Some(uri)
+        );
+        let cancel_notification = harness
+            .notification("$/cancelRequest")
+            .expect("close_document must emit $/cancelRequest for pending document requests");
+        assert_eq!(cancel_notification["params"]["id"], request_id);
+        assert!(
+            harness.notification("textDocument/didClose").is_some(),
+            "close_document must still emit textDocument/didClose"
         );
     }
 

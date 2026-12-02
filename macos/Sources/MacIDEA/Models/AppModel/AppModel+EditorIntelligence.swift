@@ -76,4 +76,63 @@ extension AppModel {
         )
         findReferences()
     }
+
+    func releaseClosedDocumentCaches(for document: EditorDocument) {
+        let normalizedURL = document.url.standardizedFileURL
+        services.workspaceTextEditUndoController.handleDocumentClosed(document)
+        languageToolingSessionsIfActive?.closeDocument(normalizedURL)
+        gitFeatureIfActive?.clearDocumentCaches(for: normalizedURL)
+        if blameVisibleURL == normalizedURL {
+            blameVisibleURL = nil
+        }
+        virtualDocumentProviderIDs.removeValue(forKey: normalizedURL)
+        if !languageEditContexts.isEmpty {
+            languageEditContexts = languageEditContexts.filter { _, context in
+                context.requestURL != normalizedURL
+                    && context.buffers[normalizedURL] == nil
+                    && context.synchronized[normalizedURL] == nil
+            }
+        }
+        if (languageDiagnostics[normalizedURL] ?? []).isEmpty {
+            editorDiagnosticsStore.replaceDiagnostics(for: normalizedURL, diagnostics: [])
+        }
+        if editorChrome.documentSymbolsURL == normalizedURL {
+            editorChrome.updateDocumentSymbols([], for: nil)
+        }
+        if openDocuments.count <= 1 && openDocuments.first?.id == document.id {
+            editorCaret = nil
+            editorSelectedText = ""
+            editorChrome.updateDocumentSymbols([], for: nil)
+        }
+        if javaFeature.handles(fileURL: normalizedURL) {
+            javaFeature.close(document)
+        }
+    }
+
+    func releaseSessionDocumentAndIndexCaches() {
+        // When the search feature is active, `workspaceFeature.reset()` triggers its
+        // ordered `invalidateIndex` path (awaited during `shutdownModuleRuntime()`).
+        // Only fall back to direct lightweight invalidation when no search feature owns it.
+        if searchFeatureIfActive == nil, let closingWorkspaceURL = workspaceURL {
+            invalidateWorkspaceSearchIndexForLightweightIntelligence(
+                at: closingWorkspaceURL,
+                rules: settings.fileVisibilityRules
+            )
+        }
+        workspaceFeature.reset()
+        documentFeature.reset()
+        mediaFeature.reset()
+        services.workspaceTextEditUndoController.reset()
+        editorDiagnosticsStore.reset()
+        editorChrome.reset()
+    }
+
+    func resetStandaloneSessionState() {
+        languageEditContexts.removeAll()
+        services.workspaceTextEditUndoController.reset()
+        documentFeature.reset()
+        mediaFeature.reset()
+        editorDiagnosticsStore.reset()
+        editorChrome.reset()
+    }
 }

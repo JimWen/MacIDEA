@@ -71,6 +71,32 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         }
     }
 
+    private final class TransitionPayload {
+        var edits: [WorkspaceTextEdit]
+        var selection: SelectionRestoration?
+        var history: [URL: WorkspaceTextEditBufferSnapshot]?
+        var wasInvalidatedByDocumentClose = false
+
+        init(
+            edits: [WorkspaceTextEdit],
+            selection: SelectionRestoration?,
+            history: [URL: WorkspaceTextEditBufferSnapshot]?
+        ) {
+            self.edits = edits
+            self.selection = selection
+            self.history = history
+        }
+
+        /// Releases full-buffer text copies immediately when a referenced document closes
+        /// while keeping the lightweight closure intact so Undo still reports the failure cleanly.
+        func invalidateForClosedDocument() {
+            wasInvalidatedByDocumentClose = true
+            edits = []
+            selection = nil
+            history = nil
+        }
+    }
+
     private let undoManager: UndoManager
     private let coordinator: WorkspaceTextEditCoordinator
     private let operations: any WorkspaceTextEditFileOperations
@@ -81,7 +107,10 @@ final class WorkspaceTextEditUndoController: ObservableObject {
     private var operationTask: Task<WorkspaceTextEditTransactionResult, Never>?
     private var coalescingNativeEntry: NativeTextEntry?
     private var nativeDocuments: [ObjectIdentifier: EditorDocument] = [:]
+    private var openDocumentTransitionPayloads: [URL: [TransitionPayload]] = [:]
     @Published private(set) var isApplying = false
+
+    private static let defaultUndoLevelsLimit = 100
 
     var sharedUndoManager: UndoManager { undoManager }
     var canUndo: Bool { canTraverseNativeHistory && undoManager.canUndo }
@@ -93,6 +122,9 @@ final class WorkspaceTextEditUndoController: ObservableObject {
 
     init(undoManager: UndoManager, coordinator: WorkspaceTextEditCoordinator,
          operations: any WorkspaceTextEditFileOperations) {
+        if undoManager.levelsOfUndo == 0 {
+            undoManager.levelsOfUndo = Self.defaultUndoLevelsLimit
+        }
         self.undoManager = undoManager
         self.coordinator = coordinator
         self.operations = operations
@@ -113,6 +145,10 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         coalescingNativeEntry = nil
         undoManager.removeAllActions()
         nativeDocuments.removeAll()
+        for payloads in openDocumentTransitionPayloads.values {
+            for payload in payloads { payload.invalidateForClosedDocument() }
+        }
+        openDocumentTransitionPayloads.removeAll()
     }
 
     func recordNativeEdit(_ edit: NativeTextEdit, in document: EditorDocument) {
@@ -137,6 +173,19 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         breakNativeEditCoalescing(for: document)
         undoManager.removeAllActions(withTarget: document)
         nativeDocuments[ObjectIdentifier(document)] = nil
+        let normalizedURL = document.url.standardizedFileURL
+        if let payloads = openDocumentTransitionPayloads.removeValue(forKey: normalizedURL) {
+            for payload in payloads {
+                payload.invalidateForClosedDocument()
+            }
+            // Drop references to invalidated payloads stored under sibling URLs too.
+            for key in Array(openDocumentTransitionPayloads.keys) {
+                openDocumentTransitionPayloads[key]?.removeAll(where: \.wasInvalidatedByDocumentClose)
+                if openDocumentTransitionPayloads[key]?.isEmpty == true {
+                    openDocumentTransitionPayloads.removeValue(forKey: key)
+                }
+            }
+        }
     }
 
     func waitForCurrentOperation() async -> WorkspaceTextEditTransactionResult? {
@@ -224,6 +273,17 @@ final class WorkspaceTextEditUndoController: ObservableObject {
                                     selection: SelectionRestoration? = nil,
                                     history: [URL: WorkspaceTextEditBufferSnapshot]? = nil) {
         guard !edits.isEmpty else { return }
+        let payload = TransitionPayload(edits: edits, selection: selection, history: history)
+        if let history {
+            for url in history.keys {
+                let normalizedURL = url.standardizedFileURL
+                openDocumentTransitionPayloads[normalizedURL, default: []].append(payload)
+                if let count = openDocumentTransitionPayloads[normalizedURL]?.count,
+                   count > Self.defaultUndoLevelsLimit {
+                    openDocumentTransitionPayloads[normalizedURL]?.removeFirst(count - Self.defaultUndoLevelsLimit)
+                }
+            }
+        }
         // Separate the workspace operation from the current native typing group.
         // During undo/redo AppKit owns this group and the inverse must join it.
         let ownsGroup = !undoManager.isUndoing && !undoManager.isRedoing
@@ -231,28 +291,32 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         undoManager.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated {
                 guard !target.isApplying else { return }
-                guard target.matchesHistory(history) else {
+                guard !payload.wasInvalidatedByDocumentClose,
+                      target.matchesHistory(payload.history) else {
                     target.undoManager.removeAllActions(withTarget: target)
                     target.notifyFailure("Could not undo or redo because the original document was closed or reloaded.")
                     return
                 }
-                if history != nil {
+                let capturedEdits = payload.edits
+                let capturedSelection = payload.selection
+                let capturedHistory = payload.history
+                if capturedHistory != nil {
                     let current = Dictionary(uniqueKeysWithValues: target.documents().map {
                         ($0.url.standardizedFileURL, WorkspaceTextEditBufferSnapshot($0))
                     })
-                    let result = target.applyOpenDocumentEdits(edits, at: workspaceURL,
-                        expectedBuffers: current, selection: selection)
+                    let result = target.applyOpenDocumentEdits(capturedEdits, at: workspaceURL,
+                        expectedBuffers: current, selection: capturedSelection)
                     if result.state != .applied {
                         target.undoManager.removeAllActions(withTarget: target)
                         target.notifyFailure("Could not undo or redo the replacement because files changed. Review the current files.")
                     }
                     return
                 }
-                target.registerTransition(target.inverse(edits), at: workspaceURL, selection: selection?.inverse, history: history)
+                target.registerTransition(target.inverse(capturedEdits), at: workspaceURL, selection: capturedSelection?.inverse, history: capturedHistory)
                 target.isApplying = true
                 target.operationTask = Task { @MainActor in
-                    let result = await target.perform(edits, at: workspaceURL, validate: { target.matchesHistory(history) }, onCommit: {
-                        if let selection { selection.restore(selection.after) }
+                    let result = await target.perform(capturedEdits, at: workspaceURL, validate: { target.matchesHistory(capturedHistory) }, onCommit: {
+                        if let capturedSelection { capturedSelection.restore(capturedSelection.after) }
                     })
                     if result.state != .applied {
                         // Neither the failed transition nor its optimistic inverse

@@ -770,6 +770,69 @@ struct GitModuleTests {
     }
 
     @Test
+    func clearDocumentCachesEvictsLineMarkersHunksAndBlameForClosedURL() async throws {
+        let (feature, state) = makeLineChangeFeature(status: " M")
+        defer { feature.reset() }
+        await feature.refreshGit()
+        await feature.loadLineChanges(for: state.change.url)
+        let marker = try #require(feature.gitLineChangeMarkers[state.change.url]?.first)
+        #expect(feature.gitLineChangeMarkers[state.change.url] != nil)
+
+        feature.clearDocumentCaches(for: state.change.url)
+
+        #expect(feature.gitLineChangeMarkers[state.change.url] == nil)
+        #expect(feature.gitBlameLines[state.change.url] == nil)
+        feature.requestDiscardLineChange(marker, for: state.change.url)
+        #expect(feature.pendingDiscardHunk == nil)
+    }
+
+    @Test
+    func clearDocumentCachesDiscardsInFlightBlameResultForClosedURL() async throws {
+        let root = URL(fileURLWithPath: "/workspace").standardizedFileURL
+        let fileURL = root.appendingPathComponent("main.go").standardizedFileURL
+        let started = GitModuleTestGate()
+        let release = GitModuleTestGate()
+        defer { release.open() }
+
+        let expectedLine = GitBlameLine(
+            line: 1,
+            commitHash: "0123456789abcdef0123456789abcdef01234567",
+            authorName: "Dev",
+            date: "2026-12-01"
+        )
+        let ops = TestGitOperations(
+            snapshotValue: GitSnapshot(repositoryRoot: root, branch: "main", changes: []),
+            blameHandler: {
+                started.open()
+                _ = release.waitSynchronously(timeout: 3)
+                return [expectedLine]
+            }
+        )
+        let feature = GitFeatureModel(service: GitService(operations: ops))
+        feature.configure(
+            workspaceURLProvider: { root },
+            isGitLogVisibleProvider: { false },
+            notify: { _ in },
+            onStateRefreshed: {}
+        )
+        defer { feature.reset() }
+        await feature.refreshGit()
+
+        let loadTask = Task { @MainActor in
+            await feature.loadBlame(for: fileURL)
+        }
+        #expect(await started.waitUntilOpen())
+
+        // Tab closes while git blame is still in flight.
+        feature.clearDocumentCaches(for: fileURL)
+        release.open()
+
+        let returned = await loadTask.value
+        #expect(returned.isEmpty)
+        #expect(feature.gitBlameLines[fileURL] == nil)
+    }
+
+    @Test
     func refreshDuringLineDiffRetriesWithoutPublishingObsoleteMarkers() async {
         let controller = GitLineDiffController(results: [Self.initialLineDiff, Self.updatedLineDiff])
         let (feature, state) = makeLineChangeFeature(status: " M", diffProvider: { controller.next() })
@@ -4042,6 +4105,7 @@ private struct TestGitOperations: GitOperations {
     private let removeWorktreeResult: GitProcessResult?
     private let fetchPlanValue: GitFetchPlan?
     private let fetchHandler: (@Sendable (GitFetchOptions, String) -> GitProcessResult?)?
+    private let blameHandler: (@Sendable () -> [GitBlameLine]?)?
 
     init(
         snapshotValue: GitSnapshot? = nil,
@@ -4082,7 +4146,8 @@ private struct TestGitOperations: GitOperations {
         exportPatchHandler: (@Sendable ([String], Bool) -> Result<GitPatchExport, GitPatchFailure>)? = nil,
         removeWorktreeResult: GitProcessResult? = nil,
         fetchPlan: GitFetchPlan? = nil,
-        fetchHandler: (@Sendable (GitFetchOptions, String) -> GitProcessResult?)? = nil
+        fetchHandler: (@Sendable (GitFetchOptions, String) -> GitProcessResult?)? = nil,
+        blameHandler: (@Sendable () -> [GitBlameLine]?)? = nil
     ) {
         self.snapshotValue = snapshotValue
         self.snapshotsByRoot = snapshotsByRoot
@@ -4123,6 +4188,7 @@ private struct TestGitOperations: GitOperations {
         self.removeWorktreeResult = removeWorktreeResult
         self.fetchPlanValue = fetchPlan
         self.fetchHandler = fetchHandler
+        self.blameHandler = blameHandler
     }
 
     func exportPatch(at rootURL: URL, source: GitPatchSource, paths: [String], base: String?, target: String?, metadataOnly: Bool) -> Result<GitPatchExport, GitPatchFailure> {
@@ -4223,7 +4289,7 @@ private struct TestGitOperations: GitOperations {
     func comparison(for reference: GitReference, at rootURL: URL) -> GitBranchComparison? { comparisonValue }
     func comparison(from reference: GitReference, to target: GitReference, at rootURL: URL) -> GitBranchComparison? { typedComparisonValue }
     func stashes(at rootURL: URL) -> [GitStash]? { nil }
-    func blame(at rootURL: URL, relativePath: String) -> [GitBlameLine]? { nil }
+    func blame(at rootURL: URL, relativePath: String) -> [GitBlameLine]? { blameHandler?() }
     func stage(_ change: GitChange) -> GitProcessResult? { stageResult }
     func unstage(_ change: GitChange) -> GitProcessResult? { nil }
     func discard(_ change: GitChange) -> GitProcessResult? { discardHandler?(change) }

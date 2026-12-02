@@ -13,7 +13,10 @@ package enum WorkspaceRebuildResult: Sendable {
 package final class WorkspaceFeatureModel: ObservableObject {
     package private(set) var workspaceGeneration = 0
     package private(set) var appliedSnapshot: WorkspaceSnapshot?
-    @Published package private(set) var rootNode: FileNode?
+    package private(set) var rootNodeVersion: UInt64 = 0
+    @Published package private(set) var rootNode: FileNode? {
+        didSet { rootNodeVersion &+= 1 }
+    }
     @Published package private(set) var projectFiles: [URL] = []
     @Published package private(set) var isLoadingWorkspace = false
     @Published package private(set) var isRefreshingWorkspace = false

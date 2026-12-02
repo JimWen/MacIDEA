@@ -231,6 +231,15 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
         context.coordinator.updateScrollPosition(in: webView)
     }
 
+    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: Coordinator.scrollMessageName
+        )
+        coordinator.teardown()
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         static let scrollMessageName = "markdownScrollSync"
 
@@ -244,6 +253,14 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
 
         init(scrollPosition: Binding<MarkdownScrollPosition>?) {
             self.scrollPosition = scrollPosition
+        }
+
+        func teardown() {
+            isReady = false
+            pendingPayload = nil
+            lastPayload = nil
+            pendingScrollPosition = nil
+            scrollPosition = nil
         }
 
         func loadTemplate(in webView: WKWebView) {

@@ -57,13 +57,16 @@ public final class SearchFeatureModel: ObservableObject {
     private var currentReplacementOperationID: String?
     private let operations: any SearchOperations
     private var indexTask: Task<Void, Never>?
+    private var indexMaintenanceTask: Task<Void, Never>?
     private var indexTaskGeneration = 0
+    private var indexMaintenanceGeneration = 0
     private var searchGeneration = 0
     private var everywhereGeneration = 0
     private var replacementGeneration = 0
 
     public var hasActiveModuleWork: Bool {
-        isSearching || isSearchingEverywhere || isLoadingProjectReplacement || indexTask != nil || !previewTasks.isEmpty
+        isSearching || isSearchingEverywhere || isLoadingProjectReplacement
+            || indexTask != nil || indexMaintenanceTask != nil || !previewTasks.isEmpty
     }
 
     public init(operations: any SearchOperations) {
@@ -102,8 +105,32 @@ public final class SearchFeatureModel: ObservableObject {
     }
 
     public func invalidateIndex(at workspaceURL: URL, visibilityRules: SearchVisibilityRules) {
-        replaceIndexTask { operations in
-            operations.invalidateSearchIndex(at: workspaceURL, visibilityRules: visibilityRules)
+        let previousTask = indexTask
+        let previousMaintenance = indexMaintenanceTask
+        previousTask?.cancel()
+        indexTask = nil
+        indexTaskGeneration += 1
+        indexMaintenanceGeneration += 1
+        let maintenanceGeneration = indexMaintenanceGeneration
+        let operations = self.operations
+        // Invalidation must still reach the backing store even if `reset()` runs
+        // on the same MainActor turn, and must serialize ahead of any subsequent
+        // `warmIndex`/`updateIndex` and module shutdown so an older close cannot
+        // evict a newly warmed index.
+        let worker = Task.detached(priority: .utility) {
+            await previousMaintenance?.value
+            await previousTask?.value
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    operations.invalidateSearchIndex(at: workspaceURL, visibilityRules: visibilityRules)
+                    continuation.resume()
+                }
+            }
+        }
+        indexMaintenanceTask = Task { @MainActor [weak self] in
+            await worker.value
+            guard let self, self.indexMaintenanceGeneration == maintenanceGeneration else { return }
+            self.indexMaintenanceTask = nil
         }
     }
 
@@ -127,11 +154,13 @@ public final class SearchFeatureModel: ObservableObject {
         operation: @escaping @Sendable (any SearchOperations) -> Void
     ) {
         let previousTask = indexTask
+        let previousMaintenance = indexMaintenanceTask
         previousTask?.cancel()
         let operations = self.operations
         indexTaskGeneration += 1
         let generation = indexTaskGeneration
         let worker = Task.detached(priority: .utility) {
+            await previousMaintenance?.value
             await previousTask?.value
             guard !Task.isCancelled else { return }
             // Search operations are synchronous ports. Run them on a GCD worker
@@ -424,9 +453,11 @@ public final class SearchFeatureModel: ObservableObject {
     /// Presentation reset never abandons an operation that still owns a worker.
     public func shutdownWork() async {
         let index = indexTask
+        let maintenance = indexMaintenanceTask
         let pending = Array(previewTasks.values)
         reset()
         await index?.value
+        await maintenance?.value
         for task in pending { _ = await task.value }
     }
 

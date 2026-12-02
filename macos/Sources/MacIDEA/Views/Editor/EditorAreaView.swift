@@ -111,9 +111,12 @@ struct EditorAreaView: View {
             if let splitDocumentID, !ids.contains(splitDocumentID) {
                 self.splitDocumentID = nil
             }
-            documentPreviewModes = documentPreviewModes.filter { ids.contains($0.key) }
-            markdownScrollPositions = markdownScrollPositions.filter { ids.contains($0.key) }
             let idSet = Set(ids)
+            documentPreviewModes = documentPreviewModes.filter { idSet.contains($0.key) }
+            markdownScrollPositions = markdownScrollPositions.filter { idSet.contains($0.key) }
+            dismissedLargeFileBannerIDs.formIntersection(idSet)
+            let openPaths = Set(model.openDocuments.map { $0.url.standardizedFileURL.path })
+            resolvedJavaDocumentIconKinds = resolvedJavaDocumentIconKinds.filter { openPaths.contains($0.key) }
             warmEditorDocumentIDs.removeAll { !idSet.contains($0) }
             editorViewportStore.retain(documentIDs: idSet)
             recordWarmEditorDocument(model.activeDocument)
@@ -1486,8 +1489,9 @@ struct EditorAreaView: View {
         if warmEditorDocumentIDs.count > Self.maxWarmEditorPoolCount {
             warmEditorDocumentIDs.removeFirst(warmEditorDocumentIDs.count - Self.maxWarmEditorPoolCount)
         }
-        // Memory-budgeted eviction: keep total cached UTF-8 bytes <= 128 MiB while
-        // always retaining the active document.
+        // Memory-budgeted eviction: keep total cached UTF-8 bytes <= 16 MiB
+        // (TextKit 1 + AppKit layers amplify raw UTF-8 by ~10x) while always
+        // retaining the active document.
         let docsByID = Dictionary(uniqueKeysWithValues: model.openDocuments.map { ($0.id, $0) })
         var totalBytes = warmEditorDocumentIDs.reduce(0) { partial, id in
             partial + (docsByID[id]?.text.utf8.count ?? 0)

@@ -92,10 +92,105 @@ struct IndexKey {
 type SharedIndex = Arc<RwLock<WorkspaceSearchIndex>>;
 type IndexSlot = Arc<Mutex<Option<SharedIndex>>>;
 
-static INDEX_CACHE: OnceLock<Mutex<HashMap<IndexKey, IndexSlot>>> = OnceLock::new();
+const MAX_CACHED_INDEXES: usize = 4;
 
-fn cache() -> &'static Mutex<HashMap<IndexKey, IndexSlot>> {
-    INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct CachedIndexEntry {
+    slot: IndexSlot,
+    last_used_seq: u64,
+}
+
+struct SearchIndexCache {
+    entries: HashMap<IndexKey, CachedIndexEntry>,
+    next_seq: u64,
+}
+
+impl SearchIndexCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn get_or_insert_slot(&mut self, cache_key: &IndexKey) -> IndexSlot {
+        let seq = self.next_seq();
+        let slot = {
+            let entry = self
+                .entries
+                .entry(cache_key.clone())
+                .or_insert_with(|| CachedIndexEntry {
+                    slot: Arc::new(Mutex::new(None)),
+                    last_used_seq: seq,
+                });
+            entry.last_used_seq = seq;
+            Arc::clone(&entry.slot)
+        };
+        self.evict_lru_if_needed(cache_key);
+        slot
+    }
+
+    fn evict_lru_if_needed(&mut self, keep_key: &IndexKey) {
+        while self.entries.len() > MAX_CACHED_INDEXES {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != keep_key)
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim_key);
+        }
+    }
+
+    fn matching_slots_touching_lru(&mut self, root: &Path) -> Vec<IndexSlot> {
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let seq = self.next_seq();
+        let mut matched = Vec::new();
+        for (key, entry) in self.entries.iter_mut() {
+            if key.root == canonical_root || key.root == root {
+                entry.last_used_seq = seq;
+                matched.push(Arc::clone(&entry.slot));
+            }
+        }
+        matched
+    }
+
+    fn invalidate_root(&mut self, root: &Path) {
+        let canonical =
+            canonicalize_with_missing_components(root).unwrap_or_else(|| root.to_path_buf());
+        self.entries
+            .retain(|key, _| key.root != root && key.root != canonical);
+    }
+
+    fn matching_entries(&self, root: &Path) -> Vec<(IndexKey, IndexSlot)> {
+        self.entries
+            .iter()
+            .filter(|(key, _)| key.root == root)
+            .map(|(key, entry)| (key.clone(), Arc::clone(&entry.slot)))
+            .collect()
+    }
+
+    fn slot_touching_lru(&mut self, cache_key: &IndexKey) -> Option<IndexSlot> {
+        let seq = self.next_seq();
+        self.entries.get_mut(cache_key).map(|entry| {
+            entry.last_used_seq = seq;
+            Arc::clone(&entry.slot)
+        })
+    }
+}
+
+static INDEX_CACHE: OnceLock<Mutex<SearchIndexCache>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<SearchIndexCache> {
+    INDEX_CACHE.get_or_init(|| Mutex::new(SearchIndexCache::new()))
 }
 
 fn key(root: &Path, rules: &VisibilityRules) -> IndexKey {
@@ -106,19 +201,19 @@ fn key(root: &Path, rules: &VisibilityRules) -> IndexKey {
     }
 }
 
-pub(crate) fn get_or_build(root: &Path, rules: &VisibilityRules) -> Result<SharedIndex, CoreError> {
+fn get_or_build_in(
+    store: &Mutex<SearchIndexCache>,
+    root: &Path,
+    rules: &VisibilityRules,
+) -> Result<SharedIndex, CoreError> {
     // Deduplicate concurrent builds per workspace key without holding the global
     // cache lock across directory traversal and file reads of unrelated workspaces.
     let cache_key = key(root, rules);
     let slot = {
-        let mut indexes = cache()
+        let mut indexes = store
             .lock()
             .map_err(|_| CoreError::new(ErrorCode::Unknown, "Search index lock was poisoned"))?;
-        Arc::clone(
-            indexes
-                .entry(cache_key)
-                .or_insert_with(|| Arc::new(Mutex::new(None))),
-        )
+        indexes.get_or_insert_slot(&cache_key)
     };
     let mut entry = slot
         .lock()
@@ -131,17 +226,12 @@ pub(crate) fn get_or_build(root: &Path, rules: &VisibilityRules) -> Result<Share
     Ok(index)
 }
 
-pub(crate) fn get_cached(root: &Path) -> Option<SharedIndex> {
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+fn get_cached_in(store: &Mutex<SearchIndexCache>, root: &Path) -> Option<SharedIndex> {
     let slots = {
-        let Ok(indexes) = cache().lock() else {
+        let Ok(mut indexes) = store.lock() else {
             return None;
         };
-        indexes
-            .iter()
-            .filter(|(key, _)| key.root == canonical_root)
-            .map(|(_, slot)| Arc::clone(slot))
-            .collect::<Vec<_>>()
+        indexes.matching_slots_touching_lru(root)
     };
     for slot in slots {
         // Never block lightweight editor interactions on an in-flight disk build.
@@ -154,11 +244,23 @@ pub(crate) fn get_cached(root: &Path) -> Option<SharedIndex> {
     None
 }
 
-pub(crate) fn invalidate_root(root: &Path) {
-    let Ok(mut indexes) = cache().lock() else {
+fn invalidate_root_in(store: &Mutex<SearchIndexCache>, root: &Path) {
+    let Ok(mut indexes) = store.lock() else {
         return;
     };
-    indexes.retain(|key, _| key.root != root);
+    indexes.invalidate_root(root);
+}
+
+pub(crate) fn get_or_build(root: &Path, rules: &VisibilityRules) -> Result<SharedIndex, CoreError> {
+    get_or_build_in(cache(), root, rules)
+}
+
+pub(crate) fn get_cached(root: &Path) -> Option<SharedIndex> {
+    get_cached_in(cache(), root)
+}
+
+pub(crate) fn invalidate_root(root: &Path) {
+    invalidate_root_in(cache(), root);
 }
 
 pub(crate) fn update_cached_file(root: &Path, path: &Path) {
@@ -166,11 +268,7 @@ pub(crate) fn update_cached_file(root: &Path, path: &Path) {
         let Ok(indexes) = cache().lock() else {
             return;
         };
-        indexes
-            .iter()
-            .filter(|(key, _)| key.root == root)
-            .map(|(key, slot)| (key.clone(), Arc::clone(slot)))
-            .collect::<Vec<_>>()
+        indexes.matching_entries(root)
     };
     if slots.is_empty() {
         return;
@@ -205,10 +303,10 @@ pub(crate) fn update_paths(
 ) -> UpdateOutcome {
     let cache_key = key(root, rules);
     let slot = {
-        let Ok(indexes) = cache().lock() else {
+        let Ok(mut indexes) = cache().lock() else {
             return UpdateOutcome::NotIndexed;
         };
-        indexes.get(&cache_key).cloned()
+        indexes.slot_touching_lru(&cache_key)
     };
     let Some(slot) = slot else {
         return UpdateOutcome::NotIndexed;
@@ -730,5 +828,82 @@ pub(crate) fn make_symbol_match(indexed: &IndexedSymbol, path: String) -> Search
         line: Some(indexed.line),
         preview: indexed.signature.clone(),
         symbol_name: Some(indexed.name.clone()),
+    }
+}
+
+#[cfg(test)]
+mod cache_eviction_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TempWorkspaceGuard {
+        entries: Vec<(PathBuf, PathBuf)>,
+    }
+
+    impl TempWorkspaceGuard {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+            }
+        }
+
+        fn create_workspace(&mut self, label: &str) -> (PathBuf, PathBuf) {
+            let seq = NEXT_TEST_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "macidea-search-index-{}-{}-{}",
+                label,
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp workspace");
+            fs::write(dir.join("main.go"), "package main\nfunc hello() {}\n")
+                .expect("write sample source");
+            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            self.entries.push((dir.clone(), canonical.clone()));
+            (dir, canonical)
+        }
+    }
+
+    impl Drop for TempWorkspaceGuard {
+        fn drop(&mut self) {
+            for (dir, _) in &self.entries {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn index_cache_evicts_lru_entries_beyond_capacity_and_invalidates_root() {
+        let rules = VisibilityRules {
+            hidden_directories: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        };
+        // Use an isolated cache instance so parallel Rust tests touching INDEX_CACHE
+        // cannot evict or observe entries from this test.
+        let store = Mutex::new(SearchIndexCache::new());
+        let mut guard = TempWorkspaceGuard::new();
+        for idx in 0..(MAX_CACHED_INDEXES + 2) {
+            let (_, canonical) = guard.create_workspace(&format!("lru-{}", idx));
+            let _ = get_or_build_in(&store, &canonical, &rules).expect("build search index");
+        }
+
+        // The earliest workspace should have been evicted once cache exceeded MAX_CACHED_INDEXES.
+        assert!(
+            get_cached_in(&store, &guard.entries[0].1).is_none(),
+            "oldest workspace index should be evicted by LRU cap"
+        );
+        // The most recent workspace must remain cached until invalidated.
+        let latest = guard.entries.last().expect("at least one temp workspace");
+        assert!(get_cached_in(&store, &latest.1).is_some());
+
+        // Invalidate using the uncanonicalized path too; symlink normalization must still match.
+        invalidate_root_in(&store, &latest.0);
+        assert!(
+            get_cached_in(&store, &latest.1).is_none(),
+            "invalidate_root must evict the workspace even when given a non-canonical path"
+        );
     }
 }
