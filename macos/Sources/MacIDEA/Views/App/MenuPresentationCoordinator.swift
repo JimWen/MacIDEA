@@ -7,6 +7,8 @@ struct ProjectMenuRenderState: Equatable {
     var access: [URL: RecentProjectAccess] = [:]
     var colorTheme: AppColorTheme = .macidea
     var themePreference: AppThemePreference = .system
+    var editorColorSchemeID: String = EditorColorSchemeRegistry.followUIThemeID
+    var editorColorSchemeOptions: [EditorColorSchemeOption] = EditorColorSchemeRegistry.options(including: [])
     var editorTabLayoutMode: EditorTabLayoutMode = .singleLine
 
     func isEnabled(_ command: ProjectMenuCommand) -> Bool { project.enabled.contains(command) }
@@ -14,6 +16,7 @@ struct ProjectMenuRenderState: Equatable {
 
 enum AppearanceMenuCommand {
     case colorTheme(AppColorTheme)
+    case editorColorScheme(String)
     case themePreference(AppThemePreference)
     case editorTabLayout(EditorTabLayoutMode)
 }
@@ -212,6 +215,8 @@ final class MenuPresentationCoordinator: ObservableObject {
         let next = ProjectMenuRenderState(
             context: context, project: state, access: access,
             colorTheme: settings.colorTheme, themePreference: settings.themePreference,
+            editorColorSchemeID: settings.editorColorSchemeID,
+            editorColorSchemeOptions: settings.availableEditorColorSchemeOptions,
             editorTabLayoutMode: settings.editorTabLayoutMode
         )
         guard !environment.isTrackingMenu, next != renderState else { return }
@@ -273,7 +278,8 @@ final class MenuPresentationCoordinator: ObservableObject {
         refreshNativeFocus()
         guard !stopped, environment.permitsApplicationCommand, !isPresentingRequest else { return }
         switch command {
-        case .colorTheme(let value): settings.colorTheme = value
+        case .colorTheme(let value): settings.selectUITheme(value)
+        case .editorColorScheme(let schemeID): settings.editorColorSchemeID = schemeID
         case .themePreference(let value): settings.themePreference = value
         case .editorTabLayout(let value): settings.editorTabLayoutMode = value
         }

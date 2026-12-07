@@ -395,7 +395,8 @@ private final class AIAgentCodeHighlightCache {
         allowCacheWrite: Bool = true
     ) -> AttributedString {
         let normalizedExtension = Self.fileExtension(forLanguageTag: language)
-        let cacheKey = "\(isDark ? "d" : "l")|\(normalizedExtension)|\(code.hashValue)|\(code.utf8.count)" as NSString
+        let themeRevision = AppThemeRuntime.shared.revision
+        let cacheKey = "\(themeRevision)|\(isDark ? "d" : "l")|\(normalizedExtension)|\(code.hashValue)|\(code.utf8.count)" as NSString
         if let cached = cache.object(forKey: cacheKey) {
             return cached.value
         }
@@ -425,19 +426,15 @@ private final class AIAgentCodeHighlightCache {
         let storage = NSTextStorage(string: code)
         let ns = code as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        let baseColor = isDark
-            ? NSColor(calibratedWhite: 0.86, alpha: 1)
-            : NSColor(calibratedWhite: 0.16, alpha: 1)
-        storage.addAttributes([.font: font, .foregroundColor: baseColor], range: fullRange)
-        let addedColor = isDark
-            ? NSColor(calibratedRed: 0.42, green: 0.78, blue: 0.49, alpha: 1)
-            : NSColor(calibratedRed: 0.10, green: 0.50, blue: 0.22, alpha: 1)
-        let removedColor = isDark
-            ? NSColor(calibratedRed: 0.96, green: 0.44, blue: 0.46, alpha: 1)
-            : NSColor(calibratedRed: 0.78, green: 0.14, blue: 0.18, alpha: 1)
-        let hunkColor = isDark
-            ? NSColor(calibratedRed: 0.43, green: 0.66, blue: 0.99, alpha: 1)
-            : NSColor(calibratedRed: 0.04, green: 0.41, blue: 0.85, alpha: 1)
+        let palette = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: AppThemeRuntime.shared.editorColorSchemeID
+        )
+        storage.addAttributes([.font: font, .foregroundColor: palette.text], range: fullRange)
+        let addedColor = palette.gitAdded
+        let removedColor = palette.gitDeleted
+        let hunkColor = palette.link
         var offset = 0
         while offset < ns.length {
             let lineRange = ns.lineRange(for: NSRange(location: offset, length: 0))

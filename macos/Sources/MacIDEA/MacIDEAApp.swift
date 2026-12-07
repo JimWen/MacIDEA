@@ -567,7 +567,8 @@ private struct SettingsWindow: View {
             SettingsWindowAccessor(
                 reference: windowReference,
                 title: settingsWindowTitle(for: settings.language),
-                themePreference: settings.themePreference
+                themePreference: settings.themePreference,
+                themeRevision: settings.themeRevision
             )
         )
         .onDisappear {
@@ -655,6 +656,7 @@ private struct SettingsWindowAccessor: NSViewRepresentable {
     let reference: SettingsWindowReference
     let title: String
     let themePreference: AppThemePreference
+    let themeRevision: UInt64
 
     func makeNSView(context: Context) -> SettingsWindowProbe {
         let view = SettingsWindowProbe(frame: .zero)
@@ -664,6 +666,7 @@ private struct SettingsWindowAccessor: NSViewRepresentable {
     }
 
     func updateNSView(_ view: SettingsWindowProbe, context: Context) {
+        _ = themeRevision
         bindAppearanceUpdates(to: view)
         configureWindow(for: view)
     }

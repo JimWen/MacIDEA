@@ -289,7 +289,10 @@ final class GitGraphScrollDocumentView: NSView {
         loadMoreButton.bezelStyle = .inline
         loadMoreButton.alignment = .center
         loadMoreButton.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        loadMoreButton.contentTintColor = MacIDEATheme.nsColor(.accent, isDark: false)
+        loadMoreButton.contentTintColor = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return MacIDEATheme.nsColor(.accent, isDark: isDark)
+        }
         addSubview(loadMoreButton)
     }
 

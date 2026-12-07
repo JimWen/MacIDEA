@@ -28,6 +28,7 @@ private enum ActivityBarMetrics {
 
 private enum WorkbenchWorkspaceMetrics {
     static let paneInset: CGFloat = 0
+    static let islandsPaneInset: CGFloat = 6
     static let paneSpacing: CGFloat = 1
     static let paneCornerRadius: CGFloat = 10
 }
@@ -1208,7 +1209,10 @@ struct WorkbenchView: View {
         tools: [WorkbenchDockToolEntry],
         isVisible: Bool
     ) -> some View {
-        Group {
+        let usesIslands = MacIDEATheme.usesIslandsChrome(isDark: colorScheme == .dark)
+            && !model.workbenchBackgroundFeature.hasImage
+        let inset = usesIslands ? WorkbenchWorkspaceMetrics.islandsPaneInset : WorkbenchWorkspaceMetrics.paneInset
+        return Group {
             if isVisible {
                 dockedEdgePane(
                     edge: .right,
@@ -1222,14 +1226,15 @@ struct WorkbenchView: View {
                         : MacIDEATheme.editor,
                     surrounding: model.workbenchBackgroundFeature.hasImage
                         ? Color.clear
-                        : MacIDEATheme.titlebar,
-                    roundsCorners: !model.workbenchBackgroundFeature.hasImage
+                        : (usesIslands ? MacIDEATheme.window : MacIDEATheme.titlebar),
+                    roundsCorners: !model.workbenchBackgroundFeature.hasImage,
+                    showsIslandBorder: usesIslands
                 )
-                .padding(WorkbenchWorkspaceMetrics.paneInset)
+                .padding(inset)
                 .background(
                     model.workbenchBackgroundFeature.hasImage
                         ? Color.clear
-                        : MacIDEATheme.titlebar
+                        : (usesIslands ? MacIDEATheme.window : MacIDEATheme.titlebar)
                 )
             } else {
                 Color.clear
@@ -1321,6 +1326,9 @@ struct WorkbenchView: View {
     private func workspaceArea(tools: [WorkbenchDockToolEntry]) -> some View {
         let isBottomMaximized = model.workbenchDockFeature.maximizedEdge == .bottom
         let isLeftMaximized = model.workbenchDockFeature.maximizedEdge == .left
+        let usesIslandsChrome = MacIDEATheme.usesIslandsChrome(isDark: colorScheme == .dark)
+            && !model.workbenchBackgroundFeature.hasImage
+        let _ = settings.themeRevision
         return WorkbenchWorkspaceSplitView(
             sidebarWidth: isLeftMaximized ? 520 : sidebarWidth,
             isSidebarVisible: isLeftSidebarVisible(in: tools),
@@ -1339,6 +1347,7 @@ struct WorkbenchView: View {
                 }
             ),
             hasWorkbenchBackground: model.workbenchBackgroundFeature.hasImage,
+            usesIslandsChrome: usesIslandsChrome,
             sidebar: {
                 dockedEdgePane(
                     edge: .left,
@@ -1712,6 +1721,7 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
     let isBottomToolVisible: Bool
     let actions: WorkbenchWorkspaceSplitActions
     let hasWorkbenchBackground: Bool
+    let usesIslandsChrome: Bool
     let sidebar: Sidebar
     let editor: Editor
     let bottomTool: BottomTool
@@ -1723,6 +1733,7 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
         isBottomToolVisible: Bool,
         actions: WorkbenchWorkspaceSplitActions,
         hasWorkbenchBackground: Bool,
+        usesIslandsChrome: Bool = false,
         @ViewBuilder sidebar: () -> Sidebar,
         @ViewBuilder editor: () -> Editor,
         @ViewBuilder bottomTool: () -> BottomTool
@@ -1733,6 +1744,7 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
         self.isBottomToolVisible = isBottomToolVisible
         self.actions = actions
         self.hasWorkbenchBackground = hasWorkbenchBackground
+        self.usesIslandsChrome = usesIslandsChrome
         self.sidebar = sidebar()
         self.editor = editor()
         self.bottomTool = bottomTool()
@@ -1740,8 +1752,13 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
 
     var body: some View {
         let _ = MacIDEASignpost.bodyEvaluated("WorkbenchWorkspaceSplitView")
+        let surroundingColor = hasWorkbenchBackground
+            ? Color.clear
+            : (usesIslandsChrome ? MacIDEATheme.window : MacIDEATheme.titlebar)
         GeometryReader { geometry in
-            let inset = WorkbenchWorkspaceMetrics.paneInset
+            let inset = usesIslandsChrome
+                ? WorkbenchWorkspaceMetrics.islandsPaneInset
+                : WorkbenchWorkspaceMetrics.paneInset
             let width = max(0, geometry.size.width - 2 * inset)
             let height = max(0, geometry.size.height - 2 * inset)
             let divider = SplitHandleView.thickness
@@ -1764,8 +1781,9 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
                         .frame(maxHeight: .infinity)
                         .workbenchPaneChrome(
                             background: hasWorkbenchBackground ? Color.clear : MacIDEATheme.sidebar,
-                            surrounding: hasWorkbenchBackground ? Color.clear : MacIDEATheme.titlebar,
-                            roundsCorners: false
+                            surrounding: surroundingColor,
+                            roundsCorners: usesIslandsChrome,
+                            showsIslandBorder: usesIslandsChrome
                         )
                 },
                 flexible: {
@@ -1773,8 +1791,9 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .workbenchPaneChrome(
                             background: hasWorkbenchBackground ? Color.clear : MacIDEATheme.editor,
-                            surrounding: hasWorkbenchBackground ? Color.clear : MacIDEATheme.titlebar,
-                            roundsCorners: false
+                            surrounding: surroundingColor,
+                            roundsCorners: usesIslandsChrome,
+                            showsIslandBorder: usesIslandsChrome
                         )
                 }
             )
@@ -1795,14 +1814,15 @@ private struct WorkbenchWorkspaceSplitView<Sidebar: View, Editor: View, BottomTo
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .workbenchPaneChrome(
                             background: hasWorkbenchBackground ? Color.clear : MacIDEATheme.editor,
-                            surrounding: hasWorkbenchBackground ? Color.clear : MacIDEATheme.titlebar,
-                            roundsCorners: false
+                            surrounding: surroundingColor,
+                            roundsCorners: usesIslandsChrome,
+                            showsIslandBorder: usesIslandsChrome
                         )
                 },
                 flexible: { topContent }
             )
             .padding(inset)
-            .background(hasWorkbenchBackground ? Color.clear : MacIDEATheme.titlebar)
+            .background(surroundingColor)
         }
     }
 }
@@ -1812,13 +1832,15 @@ private extension View {
     func workbenchPaneChrome(
         background: Color,
         surrounding: Color,
-        roundsCorners: Bool = true
+        roundsCorners: Bool = true,
+        showsIslandBorder: Bool = false
     ) -> some View {
         modifier(
             WorkbenchPaneChromeModifier(
                 background: background,
                 surrounding: surrounding,
-                roundsCorners: roundsCorners
+                roundsCorners: roundsCorners,
+                showsIslandBorder: showsIslandBorder
             )
         )
     }
@@ -1828,6 +1850,7 @@ private struct WorkbenchPaneChromeModifier: ViewModifier {
     let background: Color
     let surrounding: Color
     let roundsCorners: Bool
+    let showsIslandBorder: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -1854,6 +1877,14 @@ private struct WorkbenchPaneChromeModifier: ViewModifier {
                     }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
+                }
+                .overlay {
+                    if showsIslandBorder {
+                        RoundedRectangle(cornerRadius: WorkbenchWorkspaceMetrics.paneCornerRadius)
+                            .stroke(MacIDEATheme.panelBorder.opacity(0.65), lineWidth: 1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 }
         } else {
             content.background(background)

@@ -3,62 +3,196 @@ import SwiftUI
 import MacIDEAGitModule
 import MacIDEADebugModule
 
-struct CodeEditorPalette {
+struct CodeEditorPalette: Equatable {
     private static let propertyRGB: (red: CGFloat, green: CGFloat, blue: CGFloat) = (79, 148, 250)
 
     let isDark: Bool
     let theme: AppColorTheme
+    let schemeID: String
+    let resolvedScheme: EditorColorScheme
+
+    init(
+        isDark: Bool,
+        theme: AppColorTheme,
+        schemeID: String = EditorColorSchemeRegistry.followUIThemeID,
+        importedSchemes: [EditorColorScheme] = AppThemeRuntime.shared.importedSchemes
+    ) {
+        self.isDark = isDark
+        self.theme = theme
+        self.schemeID = schemeID
+        self.resolvedScheme = EditorColorSchemeRegistry.resolve(
+            schemeID: schemeID,
+            uiTheme: theme,
+            isDark: isDark,
+            imported: importedSchemes
+        )
+    }
 
     static let dark = CodeEditorPalette(isDark: true, theme: .macidea)
 
-    var background: NSColor { themeColor(.editor) }
-    var gutterBackground: NSColor { themeColor(.editor) }
+    /// True when the user explicitly decoupled the Editor Color Scheme from the UI Theme.
+    var usesDecoupledCanvas: Bool {
+        schemeID != EditorColorSchemeRegistry.followUIThemeID
+    }
+
+    /// True when syntax colors should be sourced from `resolvedScheme` instead of `macidea` defaults.
+    var usesCustomSchemeSyntax: Bool {
+        schemeID != EditorColorSchemeRegistry.followUIThemeID || theme != .macidea
+    }
+
+    var effectiveIsDark: Bool {
+        usesDecoupledCanvas ? resolvedScheme.isDark : isDark
+    }
+
+    var background: NSColor {
+        if usesDecoupledCanvas, let c = NSColor.fromHex(resolvedScheme.chrome.background) { return c }
+        return themeColor(.editor)
+    }
+    var gutterBackground: NSColor {
+        if usesDecoupledCanvas, let c = NSColor.fromHex(resolvedScheme.chrome.gutterBackground) { return c }
+        if theme != .macidea, let c = NSColor.fromHex(resolvedScheme.chrome.gutterBackground) { return c }
+        return themeColor(.editor)
+    }
     var gutterDivider: NSColor {
-        color(
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.gutterDivider) { return c }
+        return color(
             light: (0.78, 0.79, 0.81, 1),
             dark: (0.204, 0.212, 0.231, 1)
         )
     }
     var text: NSColor {
-        guard theme == .macidea else { return themeColor(.primaryText) }
+        if usesDecoupledCanvas, let c = NSColor.fromHex(resolvedScheme.chrome.text) { return c }
+        if theme != .macidea {
+            if theme == .codex || theme == .linear { return themeColor(.primaryText) }
+            if let c = NSColor.fromHex(resolvedScheme.chrome.text) { return c }
+            return themeColor(.primaryText)
+        }
         if !isDark { return themeColor(.primaryText) }
         return color(
             light: (0.122, 0.137, 0.161, 1),
             dark: (0.737, 0.745, 0.769, 1)
         )
     }
-    var caret: NSColor { themeColor(.primaryText) }
-    var selection: NSColor { themeColor(.accent).withAlphaComponent(isDark ? 0.42 : 0.24) }
-    var selectionText: NSColor { themeColor(.primaryText) }
-    var currentLine: NSColor { color(light: (0, 0, 0, 0.035), dark: (1, 1, 1, 0.035)) }
+    var caret: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.caret) { return c }
+        return themeColor(.primaryText)
+    }
+    var selection: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.selection) { return c }
+        return themeColor(.accent).withAlphaComponent(isDark ? 0.42 : 0.24)
+    }
+    var selectionText: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.selectionText) { return c }
+        return themeColor(.primaryText)
+    }
+    var currentLine: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.currentLine) { return c }
+        return color(light: (0, 0, 0, 0.035), dark: (1, 1, 1, 0.035))
+    }
     var executionLine: NSColor {
-        color(
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.executionLine) { return c }
+        return color(
             light: (0.22, 0.52, 0.91, 0.24),
             dark: (0.18, 0.43, 0.78, 0.72)
         )
     }
-    var bracket: NSColor { color(light: (0.18, 0.43, 0.79, 0.19), dark: (0.72, 0.72, 0.72, 0.22)) }
-    var symbol: NSColor { color(light: (0.18, 0.43, 0.79, 0.11), dark: (0.68, 0.68, 0.68, 0.14)) }
-    var guide: NSColor { themeColor(.guide) }
-    var activeGuide: NSColor { themeColor(.activeGuide) }
-    var unusedCode: NSColor { color(light: (0.48, 0.49, 0.52, 1), dark: (0.48, 0.48, 0.48, 1)) }
-    var link: NSColor { themeColor(.accent) }
-    var lineNumber: NSColor { color(light: (0.43, 0.45, 0.49, 1), dark: (0.34, 0.34, 0.34, 1)) }
-    var foldHover: NSColor { color(light: (0, 0, 0, 0.07), dark: (1, 1, 1, 0.07)) }
-    var foldIndicator: NSColor { color(light: (0.28, 0.30, 0.34, 0.58), dark: (0.62, 0.62, 0.62, 0.46)) }
-    var foldIndicatorHover: NSColor { color(light: (0.12, 0.14, 0.17, 0.90), dark: (0.86, 0.86, 0.86, 0.96)) }
-    var blameText: NSColor { color(light: (0.42, 0.44, 0.48, 1), dark: (0.46, 0.46, 0.46, 1)) }
-    var gitAdded: NSColor { color(light: (0.15, 0.62, 0.31, 1), dark: (0.31, 0.78, 0.45, 1)) }
-    var gitModified: NSColor { color(light: (0.16, 0.48, 0.86, 1), dark: (0.31, 0.64, 0.96, 1)) }
-    var gitDeleted: NSColor { color(light: (0.82, 0.22, 0.25, 1), dark: (0.94, 0.34, 0.37, 1)) }
+    var bracket: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.bracket) { return c }
+        return color(light: (0.18, 0.43, 0.79, 0.19), dark: (0.72, 0.72, 0.72, 0.22))
+    }
+    var symbol: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.symbol) { return c }
+        return color(light: (0.18, 0.43, 0.79, 0.11), dark: (0.68, 0.68, 0.68, 0.14))
+    }
+    var guide: NSColor {
+        if usesDecoupledCanvas, let c = NSColor.fromHex(resolvedScheme.chrome.guide) { return c }
+        return themeColor(.guide)
+    }
+    var activeGuide: NSColor {
+        if usesDecoupledCanvas, let c = NSColor.fromHex(resolvedScheme.chrome.activeGuide) { return c }
+        return themeColor(.activeGuide)
+    }
+    var unusedCode: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.unusedCode) { return c }
+        return color(light: (0.48, 0.49, 0.52, 1), dark: (0.48, 0.48, 0.48, 1))
+    }
+    var link: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.link) { return c }
+        return themeColor(.accent)
+    }
+    var lineNumber: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.lineNumber) { return c }
+        return color(light: (0.43, 0.45, 0.49, 1), dark: (0.34, 0.34, 0.34, 1))
+    }
+    var foldHover: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.foldHover) { return c }
+        return color(light: (0, 0, 0, 0.07), dark: (1, 1, 1, 0.07))
+    }
+    var foldIndicator: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.foldIndicator) { return c }
+        return color(light: (0.28, 0.30, 0.34, 0.58), dark: (0.62, 0.62, 0.62, 0.46))
+    }
+    var foldIndicatorHover: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.foldIndicatorHover) { return c }
+        return color(light: (0.12, 0.14, 0.17, 0.90), dark: (0.86, 0.86, 0.86, 0.96))
+    }
+    var blameText: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.blameText) { return c }
+        return color(light: (0.42, 0.44, 0.48, 1), dark: (0.46, 0.46, 0.46, 1))
+    }
+    var gitAdded: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.gitAdded) { return c }
+        return color(light: (0.15, 0.62, 0.31, 1), dark: (0.31, 0.78, 0.45, 1))
+    }
+    var gitModified: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.gitModified) { return c }
+        return color(light: (0.16, 0.48, 0.86, 1), dark: (0.31, 0.64, 0.96, 1))
+    }
+    var gitDeleted: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.chrome.gitDeleted) { return c }
+        return color(light: (0.82, 0.22, 0.25, 1), dark: (0.94, 0.34, 0.37, 1))
+    }
+    var diagnosticError: NSColor {
+        NSColor.fromHex(resolvedScheme.chrome.diagnosticError) ?? themeColor(.error)
+    }
+    var diagnosticWarning: NSColor {
+        NSColor.fromHex(resolvedScheme.chrome.diagnosticWarning) ?? themeColor(.warning)
+    }
+    var diagnosticInfo: NSColor {
+        NSColor.fromHex(resolvedScheme.chrome.diagnosticInfo) ?? themeColor(.accent)
+    }
+    var diagnosticHint: NSColor {
+        NSColor.fromHex(resolvedScheme.chrome.diagnosticHint) ?? unusedCode
+    }
 
-    var keyword: NSColor { themeColor(.skill) }
-    var annotation: NSColor { themeColor(.warning) }
-    var type: NSColor { themeColor(.accent) }
-    var property: NSColor { color(Self.propertyRGB) }
-    var number: NSColor { themeColor(.warning) }
-    var string: NSColor { themeColor(.success) }
-    var comment: NSColor { themeColor(.secondaryText) }
+    var keyword: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.keyword.foreground) { return c }
+        return themeColor(.skill)
+    }
+    var annotation: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.annotation.foreground) { return c }
+        return themeColor(.warning)
+    }
+    var type: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.type.foreground) { return c }
+        return themeColor(.accent)
+    }
+    var property: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.property.foreground) { return c }
+        return color(Self.propertyRGB)
+    }
+    var number: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.number.foreground) { return c }
+        return themeColor(.warning)
+    }
+    var string: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.string.foreground) { return c }
+        return themeColor(.success)
+    }
+    var comment: NSColor {
+        if usesCustomSchemeSyntax, let c = NSColor.fromHex(resolvedScheme.syntax.comment.foreground) { return c }
+        return themeColor(.secondaryText)
+    }
 
     private func themeColor(_ token: MacIDEATheme.ResolvedColorToken) -> NSColor {
         MacIDEATheme.nsColor(token, theme: theme, isDark: isDark)
@@ -720,12 +854,15 @@ struct CodeEditorView: NSViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
+        let isDark = colorScheme == .dark
+        return Coordinator(
             document: document,
             model: model,
             chrome: chrome,
-            isDarkAppearance: colorScheme == .dark,
-            colorTheme: settings.colorTheme,
+            isDarkAppearance: isDark,
+            colorTheme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            editorColorSchemeID: settings.editorColorSchemeID,
+            themeRevision: settings.themeRevision,
             markdownScrollPosition: markdownScrollPosition,
             viewportStore: viewportStore
         )
@@ -736,18 +873,26 @@ struct CodeEditorView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> EditorContainerView {
-        let palette = CodeEditorPalette(isDark: colorScheme == .dark, theme: settings.colorTheme)
+        let isDark = colorScheme == .dark
+        let resolvedTheme = MacIDEATheme.resolvedUITheme(isDark: isDark)
+        let palette = CodeEditorPalette(
+            isDark: isDark,
+            theme: resolvedTheme,
+            schemeID: settings.editorColorSchemeID,
+            importedSchemes: settings.importedEditorColorSchemes
+        )
+        let isTransparent = model.workbenchBackgroundFeature.hasImage || !palette.usesDecoupledCanvas
         let container = EditorContainerView()
-        container.displaysTransparentBackground = true
+        container.displaysTransparentBackground = isTransparent
         let scrollView = NSScrollView(frame: .zero)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = false
-        scrollView.backgroundColor = .clear
-        scrollView.contentView.drawsBackground = false
-        scrollView.contentView.backgroundColor = .clear
+        scrollView.drawsBackground = !isTransparent
+        scrollView.backgroundColor = isTransparent ? .clear : palette.background
+        scrollView.contentView.drawsBackground = !isTransparent
+        scrollView.contentView.backgroundColor = isTransparent ? .clear : palette.background
         scrollView.wantsLayer = true
         scrollView.layer?.masksToBounds = true
 
@@ -840,8 +985,7 @@ struct CodeEditorView: NSViewRepresentable {
             storage.endEditing()
         }
         textView.indentationWidth = settings.tabWidth
-        textView.applyAppearance(palette, isTransparent: true)
-        textView.drawsBackground = false
+        textView.applyAppearance(palette, isTransparent: isTransparent)
         let viewportState = viewportStore.state(for: document.id)
         let textLength = (textView.string as NSString).length
         let selectionLocation = min(viewportState.selectionLocation, textLength)
@@ -1019,7 +1163,7 @@ struct CodeEditorView: NSViewRepresentable {
             coordinator?.updateStandardGutterWidth(width)
         }
         gutter.attach(textView: textView, scrollView: scrollView)
-        gutter.applyAppearance(palette, isTransparent: true)
+        gutter.applyAppearance(palette, isTransparent: isTransparent)
         context.coordinator.attachMarkdownScrollSync(to: scrollView)
         context.coordinator.attachViewportTracking(to: scrollView)
         if document.url.pathExtension.lowercased() == "java",
@@ -1037,7 +1181,9 @@ struct CodeEditorView: NSViewRepresentable {
         )
         context.coordinator.inlayHintOverlay = InlayHintOverlayController(textView: textView)
         context.coordinator.isDarkAppearance = palette.isDark
-        context.coordinator.colorTheme = settings.colorTheme
+        context.coordinator.colorTheme = resolvedTheme
+        context.coordinator.editorColorSchemeID = settings.editorColorSchemeID
+        context.coordinator.themeRevision = settings.themeRevision
         context.coordinator.highlight()
         textView.updateCaretDecorations()
         context.coordinator.scheduleFoldRefresh(useDefaultImportFold: true)
@@ -1093,9 +1239,19 @@ struct CodeEditorView: NSViewRepresentable {
             }
         }
 
-        let palette = CodeEditorPalette(isDark: colorScheme == .dark, theme: settings.colorTheme)
+        let isDark = colorScheme == .dark
+        let resolvedTheme = MacIDEATheme.resolvedUITheme(isDark: isDark)
+        let palette = CodeEditorPalette(
+            isDark: isDark,
+            theme: resolvedTheme,
+            schemeID: settings.editorColorSchemeID,
+            importedSchemes: settings.importedEditorColorSchemes
+        )
+        let isTransparent = model.workbenchBackgroundFeature.hasImage || !palette.usesDecoupledCanvas
         let appearanceChanged = context.coordinator.isDarkAppearance != palette.isDark
-            || context.coordinator.colorTheme != settings.colorTheme
+            || context.coordinator.colorTheme != resolvedTheme
+            || context.coordinator.editorColorSchemeID != settings.editorColorSchemeID
+            || context.coordinator.themeRevision != settings.themeRevision
         let fileIdentityChanged = context.coordinator.updateFileIdentityIfNeeded(for: document.url)
         let currentSyntaxRevision = LanguageSyntaxProfileRegistry.shared.revision
         let syntaxRegistryChanged = context.coordinator.appliedSyntaxRegistryRevision != currentSyntaxRevision
@@ -1107,18 +1263,20 @@ struct CodeEditorView: NSViewRepresentable {
         context.coordinator.chrome = chrome
         context.coordinator.shouldFocus = shouldFocus
         context.coordinator.markdownScrollPosition = markdownScrollPosition
-        container.displaysTransparentBackground = true
+        container.displaysTransparentBackground = isTransparent
         if let scrollView = container.scrollView {
-            scrollView.drawsBackground = false
-            scrollView.backgroundColor = .clear
-            scrollView.contentView.drawsBackground = false
-            scrollView.contentView.backgroundColor = .clear
+            scrollView.drawsBackground = !isTransparent
+            scrollView.backgroundColor = isTransparent ? .clear : palette.background
+            scrollView.contentView.drawsBackground = !isTransparent
+            scrollView.contentView.backgroundColor = isTransparent ? .clear : palette.background
             context.coordinator.attachMarkdownScrollSync(to: scrollView)
             context.coordinator.attachMarkdownImagePasteMonitor(to: scrollView)
             context.coordinator.attachViewportTracking(to: scrollView)
         }
         context.coordinator.isDarkAppearance = palette.isDark
-        context.coordinator.colorTheme = settings.colorTheme
+        context.coordinator.colorTheme = resolvedTheme
+        context.coordinator.editorColorSchemeID = settings.editorColorSchemeID
+        context.coordinator.themeRevision = settings.themeRevision
         context.coordinator.requestInitialFocusIfNeeded()
 
         if let codeTextView = textView as? CodeTextView {
@@ -1164,7 +1322,7 @@ struct CodeEditorView: NSViewRepresentable {
             incomingSoftWrapMetrics: incomingSoftWrapMetrics,
             languageFeatures: languageFeatures,
             isReadOnly: document.isReadOnly,
-            isTransparent: true,
+            isTransparent: isTransparent,
             palette: palette,
             textView: textView,
             gutter: container.gutter
@@ -1313,6 +1471,8 @@ struct CodeEditorView: NSViewRepresentable {
         var isApplyingEditorChange = false
         var isDarkAppearance = true
         var colorTheme: AppColorTheme = .macidea
+        var editorColorSchemeID: String = EditorColorSchemeRegistry.followUIThemeID
+        var themeRevision: UInt64 = 0
         var shouldFocus = true
         var markdownScrollPosition: Binding<MarkdownScrollPosition>?
         private struct CodeVisionInputKey: Equatable {
@@ -1429,6 +1589,8 @@ struct CodeEditorView: NSViewRepresentable {
             chrome: EditorChromeModel? = nil,
             isDarkAppearance: Bool = true,
             colorTheme: AppColorTheme = .macidea,
+            editorColorSchemeID: String = EditorColorSchemeRegistry.followUIThemeID,
+            themeRevision: UInt64 = 0,
             markdownScrollPosition: Binding<MarkdownScrollPosition>?,
             viewportStore: EditorViewportStore
         ) {
@@ -1437,6 +1599,8 @@ struct CodeEditorView: NSViewRepresentable {
             self.chrome = chrome ?? model.editorChrome
             self.isDarkAppearance = isDarkAppearance
             self.colorTheme = colorTheme
+            self.editorColorSchemeID = editorColorSchemeID
+            self.themeRevision = themeRevision
             self.markdownScrollPosition = markdownScrollPosition
             self.viewportStore = viewportStore
             fileName = document.url.lastPathComponent
@@ -3967,6 +4131,8 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     private var linkColor = CodeEditorPalette.dark.link
     private var appliedDarkAppearance: Bool?
     private var appliedColorTheme: AppColorTheme?
+    private var appliedSchemeID: String?
+    private var appliedPalette = CodeEditorPalette.dark
     private var foldRegions: [JavaFoldRegion] = []
     private var collapsedFoldIDs: Set<String> = []
     private var cachedHiddenLines: Set<Int> = []
@@ -4004,11 +4170,18 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     fileprivate func applyAppearance(_ palette: CodeEditorPalette, isTransparent: Bool = false) {
+        let expectedDrawsBackground = !isTransparent
         guard appliedDarkAppearance != palette.isDark
             || appliedColorTheme != palette.theme
+            || appliedSchemeID != palette.schemeID
+            || appliedPalette != palette
+            || drawsBackground != expectedDrawsBackground
             || (isTransparent ? backgroundColor != .clear : backgroundColor != palette.background) else { return }
         appliedDarkAppearance = palette.isDark
         appliedColorTheme = palette.theme
+        appliedSchemeID = palette.schemeID
+        appliedPalette = palette
+        drawsBackground = expectedDrawsBackground
         backgroundColor = isTransparent ? .clear : palette.background
         textColor = palette.text
         insertionPointColor = palette.caret
@@ -5392,27 +5565,25 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        let isDark = appliedDarkAppearance ?? true
+        let palette = appliedPalette
         for region in foldRegions where collapsedFoldIDs.contains(region.id) {
             guard let rect = foldSummaryRect(for: region), rect.intersects(dirtyRect) else { continue }
             let pillRect = rect.insetBy(dx: 0, dy: 1)
             let path = NSBezierPath(roundedRect: pillRect, xRadius: 3.5, yRadius: 3.5)
             let isHovered = hoveredFoldID == region.id
-            let fillColor: NSColor = isDark
-                ? NSColor(white: isHovered ? 0.34 : 0.24, alpha: isHovered ? 0.85 : 0.50)
-                : NSColor(white: isHovered ? 0.82 : 0.88, alpha: isHovered ? 0.95 : 0.78)
-            let strokeColor: NSColor = isDark
-                ? NSColor(white: 0.45, alpha: isHovered ? 0.65 : 0.35)
-                : NSColor(white: 0.65, alpha: isHovered ? 0.70 : 0.45)
+            let fillColor = isHovered
+                ? palette.selection.withAlphaComponent(palette.effectiveIsDark ? 0.55 : 0.40)
+                : palette.foldHover.withAlphaComponent(palette.effectiveIsDark ? 0.28 : 0.20)
+            let strokeColor = isHovered
+                ? palette.link.withAlphaComponent(0.65)
+                : palette.gutterDivider.withAlphaComponent(0.85)
             fillColor.setFill()
             path.fill()
             strokeColor.setStroke()
             path.lineWidth = 0.75
             path.stroke()
             let label = foldSummaryLabel(for: region) as NSString
-            let textColor: NSColor = isDark
-                ? NSColor(white: isHovered ? 0.94 : 0.74, alpha: isHovered ? 1 : 0.82)
-                : NSColor(white: isHovered ? 0.14 : 0.30, alpha: isHovered ? 1 : 0.88)
+            let textColor = isHovered ? palette.text : palette.unusedCode
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium),
                 .foregroundColor: textColor,
@@ -5785,11 +5956,11 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
 
     private func diagnosticColor(for severity: DiagnosticSeverity) -> NSColor {
         switch severity {
-        case .unknown: NSColor.systemGray
-        case .error: NSColor.systemRed
-        case .warning: NSColor.systemOrange
-        case .information: NSColor.systemBlue
-        case .hint: NSColor.systemGray
+        case .unknown: appliedPalette.diagnosticHint
+        case .error: appliedPalette.diagnosticError
+        case .warning: appliedPalette.diagnosticWarning
+        case .information: appliedPalette.diagnosticInfo
+        case .hint: appliedPalette.diagnosticHint
         }
     }
 
@@ -5915,9 +6086,10 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         var anchor = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
         anchor.origin.x += textContainerOrigin.x
         anchor.origin.y += textContainerOrigin.y
+        let isDark = appliedDarkAppearance ?? (effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         let label = NSTextField(wrappingLabelWithString: value)
         label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        label.textColor = NSColor(white: 0.9, alpha: 1)
+        label.textColor = MacIDEATheme.nsColor(.primaryText, isDark: isDark)
         label.maximumNumberOfLines = 6
         label.preferredMaxLayoutWidth = 420
         let controller = NSViewController()
@@ -5931,12 +6103,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8)
         ])
         container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor(
-            red: 0.105,
-            green: 0.11,
-            blue: 0.12,
-            alpha: 1
-        ).cgColor
+        container.layer?.backgroundColor = MacIDEATheme.nsColor(.popupBackground, isDark: isDark).cgColor
         controller.view = container
         let fittingSize = label.fittingSize
         controller.preferredContentSize = NSSize(
@@ -7207,8 +7374,7 @@ final class LineNumberGutterView: NSView {
     }
 
     fileprivate func applyAppearance(_ palette: CodeEditorPalette, isTransparent: Bool = false) {
-        guard self.palette.isDark != palette.isDark
-            || self.palette.theme != palette.theme
+        guard self.palette != palette
             || displaysTransparentBackground != isTransparent else { return }
         self.palette = palette
         displaysTransparentBackground = isTransparent
@@ -8629,17 +8795,23 @@ final class CodeVisionOverlayController {
         hoverUnderlineStyle: CodeVisionHoverUnderlineStyle = .none,
         action: @escaping () -> Void
     ) -> NSButton {
+        let isDark = textView?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let visionColor = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: AppThemeRuntime.shared.editorColorSchemeID
+        ).unusedCode
         let button = CodeVisionLinkButton(
             title: title,
             systemImage: systemImage,
             hoverUnderlineStyle: hoverUnderlineStyle,
             font: .systemFont(ofSize: 10.5, weight: .medium),
-            textColor: NSColor(white: 0.52, alpha: 1),
+            textColor: visionColor,
             action: action
         )
         button.isBordered = false
         button.font = .systemFont(ofSize: 10.5, weight: .medium)
-        button.contentTintColor = NSColor(white: 0.52, alpha: 1)
+        button.contentTintColor = visionColor
         button.alignment = .center
         button.setAccessibilityElement(true)
         button.setAccessibilityRole(.button)

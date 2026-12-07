@@ -16,8 +16,22 @@
   const mermaidSvgCache = new Map();
   let lastRawBlockHtmls = [];
 
-  function setTheme(theme) {
+  let appliedCSSVariableKeys = [];
+
+  function setTheme(theme, cssVariables) {
     document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+    for (const key of appliedCSSVariableKeys) {
+      document.documentElement.style.removeProperty(key);
+    }
+    appliedCSSVariableKeys = [];
+    if (cssVariables && typeof cssVariables === 'object') {
+      for (const [key, value] of Object.entries(cssVariables)) {
+        if (typeof key === 'string' && key.startsWith('--') && typeof value === 'string') {
+          document.documentElement.style.setProperty(key, value);
+          appliedCSSVariableKeys.push(key);
+        }
+      }
+    }
   }
 
   function scopedAssetURL(rawValue) {
@@ -392,8 +406,11 @@
     const initialScrollCommandVersion = scrollCommandVersion;
     const scrollRatio = currentScrollRatio();
     const prevTheme = document.documentElement.dataset.theme;
-    setTheme(payload?.appearance);
-    const themeChanged = prevTheme !== document.documentElement.dataset.theme;
+    const prevThemeKey = document.documentElement.dataset.themeKey || '';
+    setTheme(payload?.appearance, payload?.cssVariables);
+    const nextThemeKey = payload?.themeKey || document.documentElement.dataset.theme;
+    document.documentElement.dataset.themeKey = nextThemeKey;
+    const themeChanged = prevTheme !== document.documentElement.dataset.theme || prevThemeKey !== nextThemeKey;
     await patchContentBlocks(payload?.html || '', themeChanged, version);
     if (version !== renderVersion) return false;
     buildTOC();

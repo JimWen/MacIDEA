@@ -159,22 +159,32 @@ private struct MacIDEAViewCommands: Commands {
                 items.button("Close Split", .closeSplit)
             }
             Menu("Appearance") {
-                Menu("Color theme") {
-                    ForEach(AppColorTheme.allCases) { value in
-                        appearanceToggle(value.title, selected: items.snapshot.colorTheme == value,
-                                         command: .colorTheme(value))
+                Group {
+                    Menu("UI Theme") {
+                        ForEach(AppColorTheme.allCases) { value in
+                            appearanceToggle(value.title, selected: items.snapshot.colorTheme == value,
+                                             command: .colorTheme(value))
+                        }
                     }
-                }
-                Menu("Appearance mode") {
-                    ForEach(AppThemePreference.allCases) { value in
-                        appearanceToggle(value.title, selected: items.snapshot.themePreference == value,
-                                         command: .themePreference(value))
+                    Menu("Editor Color Scheme") {
+                        ForEach(items.snapshot.editorColorSchemeOptions) { option in
+                            appearanceToggle(option.title, selected: items.snapshot.editorColorSchemeID == option.id,
+                                             command: .editorColorScheme(option.id))
+                        }
+                    }
+                    Menu("Appearance mode") {
+                        ForEach(AppThemePreference.allCases) { value in
+                            appearanceToggle(value.title, selected: items.snapshot.themePreference == value,
+                                             command: .themePreference(value))
+                        }
                     }
                 }
                 Divider()
-                items.button("Increase Font Size", .zoomIn)
-                items.button("Decrease Font Size", .zoomOut)
-                items.button("Reset Font Size", .resetZoom)
+                Group {
+                    items.button("Increase Font Size", .zoomIn)
+                    items.button("Decrease Font Size", .zoomOut)
+                    items.button("Reset Font Size", .resetZoom)
+                }
                 Divider()
                 items.button("Appearance Settings…", .appearanceSettings)
             }

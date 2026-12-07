@@ -178,13 +178,33 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
         let documentURL: URL
         let workspaceURL: URL?
         let appearance: String
+        let themeKey: String
+        let cssVariables: [String: String]
+
+        init(
+            html: String,
+            documentURL: URL,
+            workspaceURL: URL?,
+            appearance: String,
+            themeKey: String = "",
+            cssVariables: [String: String] = [:]
+        ) {
+            self.html = html
+            self.documentURL = documentURL
+            self.workspaceURL = workspaceURL
+            self.appearance = appearance
+            self.themeKey = themeKey
+            self.cssVariables = cssVariables
+        }
 
         var javaScriptValue: [String: Any] {
             [
                 "html": html,
                 "documentURL": documentURL.absoluteString,
                 "workspaceURL": workspaceURL?.absoluteString ?? "",
-                "appearance": appearance
+                "appearance": appearance,
+                "themeKey": themeKey,
+                "cssVariables": cssVariables
             ]
         }
     }

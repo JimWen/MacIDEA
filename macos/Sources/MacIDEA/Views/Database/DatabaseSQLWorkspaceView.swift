@@ -1248,6 +1248,7 @@ private struct DatabaseBackupScheduleEditor: View {
 
 private struct SQLSyntaxEditor: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var settings: AppSettings
     @Binding var text: String
     let completions: [String]
     let onRun: () -> Void
@@ -1265,7 +1266,7 @@ private struct SQLSyntaxEditor: NSViewRepresentable {
         let textView = SQLTextView(frame: NSRect(x: 0, y: 0, width: 900, height: 240))
         textView.delegate = context.coordinator
         textView.string = text
-        textView.font = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        textView.font = MacIDEATheme.editorFont(size: CGFloat(settings.editorFontSize))
         applyAppearance(to: textView, in: scrollView, isDark: isDark)
         textView.textContainerInset = NSSize(width: 11, height: 9)
         textView.isRichText = false
@@ -1287,6 +1288,8 @@ private struct SQLSyntaxEditor: NSViewRepresentable {
         context.coordinator.onSelectionChange = onSelectionChange
         context.coordinator.textView = textView
         context.coordinator.isDarkAppearance = isDark
+        context.coordinator.themeRevision = settings.themeRevision
+        context.coordinator.fontSize = settings.editorFontSize
         context.coordinator.highlight()
         scrollView.documentView = textView
         return scrollView
@@ -1296,12 +1299,17 @@ private struct SQLSyntaxEditor: NSViewRepresentable {
         guard let textView = scrollView.documentView as? SQLTextView else { return }
         let isDark = colorScheme == .dark
         let appearanceChanged = context.coordinator.isDarkAppearance != isDark
+            || context.coordinator.themeRevision != settings.themeRevision
+            || context.coordinator.fontSize != settings.editorFontSize
         context.coordinator.isDarkAppearance = isDark
+        context.coordinator.themeRevision = settings.themeRevision
+        context.coordinator.fontSize = settings.editorFontSize
         context.coordinator.completions = completions
         context.coordinator.onSelectionChange = onSelectionChange
         textView.completionItems = completions
         textView.onRun = onRun
         if appearanceChanged {
+            textView.font = MacIDEATheme.editorFont(size: CGFloat(settings.editorFontSize))
             applyAppearance(to: textView, in: scrollView, isDark: isDark)
             context.coordinator.highlight()
         }
@@ -1316,21 +1324,19 @@ private struct SQLSyntaxEditor: NSViewRepresentable {
     }
 
     private func applyAppearance(to textView: NSTextView, in scrollView: NSScrollView, isDark: Bool) {
-        let background = isDark
-            ? NSColor(srgbRed: 0.075, green: 0.082, blue: 0.102, alpha: 1)
-            : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
-        let foreground = isDark
-            ? NSColor(srgbRed: 0.84, green: 0.84, blue: 0.84, alpha: 1)
-            : NSColor(srgbRed: 0.16, green: 0.17, blue: 0.19, alpha: 1)
-        scrollView.backgroundColor = background
-        textView.backgroundColor = background
-        textView.textColor = foreground
-        textView.insertionPointColor = foreground
+        let palette = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: settings.editorColorSchemeID,
+            importedSchemes: settings.importedEditorColorSchemes
+        )
+        scrollView.backgroundColor = palette.background
+        textView.backgroundColor = palette.background
+        textView.textColor = palette.text
+        textView.insertionPointColor = palette.caret
         textView.selectedTextAttributes = [
-            .backgroundColor: isDark
-                ? NSColor(srgbRed: 0.16, green: 0.31, blue: 0.54, alpha: 1)
-                : NSColor(srgbRed: 0.69, green: 0.82, blue: 0.98, alpha: 1),
-            .foregroundColor: foreground
+            .backgroundColor: palette.selection,
+            .foregroundColor: palette.selectionText
         ]
     }
 
@@ -1343,6 +1349,8 @@ private struct SQLSyntaxEditor: NSViewRepresentable {
         weak var textView: SQLTextView?
         var isApplyingChange = false
         var isDarkAppearance = true
+        var themeRevision: UInt64 = 0
+        var fontSize: Double = 13
 
         init(text: Binding<String>, completions: [String], onRun: @escaping () -> Void, onSelectionChange: @escaping (String) -> Void) {
             self.text = text
@@ -1383,7 +1391,7 @@ private struct SQLSyntaxEditor: NSViewRepresentable {
 
         func highlight() {
             guard let storage = textView?.textStorage else { return }
-            SQLSyntaxHighlighter.apply(to: storage, isDark: isDarkAppearance)
+            SQLSyntaxHighlighter.apply(to: storage, isDark: isDarkAppearance, fontSize: CGFloat(fontSize))
         }
     }
 }
@@ -1418,27 +1426,26 @@ enum SQLSyntaxHighlighter {
         "ROLLBACK", "GRANT", "REVOKE", "CASE", "WHEN", "THEN", "ELSE", "END"
     ]
 
-    static func apply(to storage: NSTextStorage, isDark: Bool) {
+    static func apply(to storage: NSTextStorage, isDark: Bool, fontSize: CGFloat = 13) {
         let range = NSRange(location: 0, length: storage.length)
-        let textColor = isDark
-            ? NSColor(srgbRed: 0.84, green: 0.84, blue: 0.84, alpha: 1)
-            : NSColor(srgbRed: 0.16, green: 0.17, blue: 0.19, alpha: 1)
-        let keywordColor = isDark
-            ? NSColor(srgbRed: 0.43, green: 0.67, blue: 0.98, alpha: 1)
-            : NSColor(srgbRed: 0.10, green: 0.39, blue: 0.72, alpha: 1)
-        let numberColor = isDark
-            ? NSColor(srgbRed: 0.87, green: 0.69, blue: 0.38, alpha: 1)
-            : NSColor(srgbRed: 0.55, green: 0.39, blue: 0.03, alpha: 1)
-        let stringColor = isDark
-            ? NSColor(srgbRed: 0.66, green: 0.80, blue: 0.53, alpha: 1)
-            : NSColor(srgbRed: 0.17, green: 0.48, blue: 0.20, alpha: 1)
-        let commentColor = isDark
-            ? NSColor(srgbRed: 0.48, green: 0.55, blue: 0.61, alpha: 1)
-            : NSColor(srgbRed: 0.38, green: 0.42, blue: 0.46, alpha: 1)
+        let basePalette = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: AppThemeRuntime.shared.editorColorSchemeID
+        )
+        let syntaxPalette = SyntaxHighlightingColorConfiguration.bundled.palette(
+            formatID: nil,
+            base: basePalette
+        )
+        let textColor = syntaxPalette.text
+        let keywordColor = syntaxPalette.keyword
+        let numberColor = syntaxPalette.number
+        let stringColor = syntaxPalette.string
+        let commentColor = syntaxPalette.comment
 
         storage.beginEditing()
         storage.setAttributes([
-            .font: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
+            .font: MacIDEATheme.editorFont(size: fontSize),
             .foregroundColor: textColor
         ], range: range)
 

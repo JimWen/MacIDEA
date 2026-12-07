@@ -1392,22 +1392,39 @@ enum DiffSyntaxHighlighter {
         let color: Color
     }
 
-    private static var keywordColor: Color { MacIDEATheme.skill }
-    private static var typeColor: Color {
+    private static func syntaxColor(_ role: SyntaxHighlightingColorRole) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return SyntaxHighlightingColorConfiguration.bundled.palette(
-                formatID: nil,
-                base: CodeEditorPalette(isDark: isDark, theme: MacIDEATheme.activeTheme)
-            ).type
+            let base = CodeEditorPalette(
+                isDark: isDark,
+                theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+                schemeID: AppThemeRuntime.shared.editorColorSchemeID
+            )
+            return SyntaxHighlightingColorConfiguration.bundled
+                .palette(formatID: nil, base: base)
+                .color(for: role)
         })
     }
-    private static var functionColor: Color { MacIDEATheme.accent }
-    private static var stringColor: Color { MacIDEATheme.success }
-    private static var numberColor: Color { MacIDEATheme.warning }
-    private static var commentColor: Color { MacIDEATheme.secondaryText }
-    private static var tagColor: Color { MacIDEATheme.warning }
-    private static var baseColor: Color { MacIDEATheme.primaryText }
+
+    private static var keywordColor: Color { syntaxColor(.keyword) }
+    private static var typeColor: Color { syntaxColor(.type) }
+    private static var functionColor: Color { syntaxColor(.functionCall) }
+    private static var stringColor: Color { syntaxColor(.string) }
+    private static var numberColor: Color { syntaxColor(.number) }
+    private static var commentColor: Color { syntaxColor(.comment) }
+    private static var tagColor: Color { syntaxColor(.annotation) }
+    private static var baseColor: Color { syntaxColor(.text) }
+
+    private static func diffWordHighlightColor(side: DiffSide) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let scheme = AppThemeRuntime.shared.resolvedEditorColorScheme(isDark: isDark)
+            let hex = side == .left ? scheme.chrome.diffRemovedWord : scheme.chrome.diffAddedWord
+            return NSColor.fromHex(hex) ?? (side == .left
+                ? NSColor.systemRed.withAlphaComponent(0.35)
+                : NSColor.systemGreen.withAlphaComponent(0.32))
+        })
+    }
 
     static func styled(
         _ text: String,
@@ -1418,7 +1435,7 @@ enum DiffSyntaxHighlighter {
     ) -> AttributedString {
         let tokens = tokenize(text, fileExtension: fileExtension.lowercased())
         let highlightRange = highlightsWords ? changedRange(in: text, comparedTo: otherText) : nil
-        let highlightColor = side == .left ? Color.red.opacity(0.38) : Color.green.opacity(0.34)
+        let highlightColor = diffWordHighlightColor(side: side)
         var result = AttributedString()
         var globalOffset = 0
 

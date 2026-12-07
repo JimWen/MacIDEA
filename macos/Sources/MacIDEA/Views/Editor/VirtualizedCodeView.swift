@@ -31,6 +31,8 @@ struct VirtualizedCodeView: View {
                 lineCount: lineCount,
                 fontSize: CGFloat(settings.editorFontSize),
                 colorTheme: settings.colorTheme,
+                editorColorSchemeID: settings.editorColorSchemeID,
+                themeRevision: settings.themeRevision,
                 targetLine: targetLine,
                 highlightMatch: highlightMatch,
                 highlightQueryLength: findQuery.utf8.count
@@ -215,6 +217,8 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
     let lineCount: Int
     let fontSize: CGFloat
     let colorTheme: AppColorTheme
+    let editorColorSchemeID: String
+    let themeRevision: UInt64
     let targetLine: Int?
     let highlightMatch: VirtualizedDocumentBridge.FindMatch?
     let highlightQueryLength: Int
@@ -230,7 +234,8 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             handle: handle,
             lineCount: lineCount,
             fontSize: fontSize,
-            colorTheme: colorTheme
+            colorTheme: colorTheme,
+            editorColorSchemeID: editorColorSchemeID
         )
         scrollView.documentView = docView
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -245,11 +250,13 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let docView = scrollView.documentView as? VirtualizedDocumentNSView else { return }
+        _ = themeRevision
         docView.configure(
             handle: handle,
             lineCount: lineCount,
             fontSize: fontSize,
             colorTheme: colorTheme,
+            editorColorSchemeID: editorColorSchemeID,
             highlightMatch: highlightMatch,
             highlightQueryLength: highlightQueryLength
         )
@@ -271,6 +278,7 @@ private final class VirtualizedDocumentNSView: NSView {
     private var lineCount: Int
     private var fontSize: CGFloat
     private var colorTheme: AppColorTheme
+    private var editorColorSchemeID: String
     private var highlightMatch: VirtualizedDocumentBridge.FindMatch?
     private var highlightQueryLength: Int = 0
     private var selectedLineRange: ClosedRange<Int>?
@@ -288,11 +296,18 @@ private final class VirtualizedDocumentNSView: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    init(handle: UInt64, lineCount: Int, fontSize: CGFloat, colorTheme: AppColorTheme) {
+    init(
+        handle: UInt64,
+        lineCount: Int,
+        fontSize: CGFloat,
+        colorTheme: AppColorTheme,
+        editorColorSchemeID: String
+    ) {
         self.handle = handle
         self.lineCount = max(1, lineCount)
         self.fontSize = fontSize
         self.colorTheme = colorTheme
+        self.editorColorSchemeID = editorColorSchemeID
         super.init(frame: .zero)
         updateDocumentFrame()
         requestPageLoad(0)
@@ -319,6 +334,7 @@ private final class VirtualizedDocumentNSView: NSView {
         lineCount: Int,
         fontSize: CGFloat,
         colorTheme: AppColorTheme,
+        editorColorSchemeID: String,
         highlightMatch: VirtualizedDocumentBridge.FindMatch?,
         highlightQueryLength: Int
     ) {
@@ -338,6 +354,7 @@ private final class VirtualizedDocumentNSView: NSView {
             needsReset = true
         }
         self.colorTheme = colorTheme
+        self.editorColorSchemeID = editorColorSchemeID
         self.highlightMatch = highlightMatch
         self.highlightQueryLength = highlightQueryLength
         if needsReset {
@@ -483,7 +500,12 @@ private final class VirtualizedDocumentNSView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let palette = CodeEditorPalette(isDark: isDark, theme: colorTheme)
+        let resolvedTheme = MacIDEATheme.resolvedUITheme(isDark: isDark)
+        let palette = CodeEditorPalette(
+            isDark: isDark,
+            theme: resolvedTheme,
+            schemeID: editorColorSchemeID
+        )
         palette.background.setFill()
         dirtyRect.fill()
 

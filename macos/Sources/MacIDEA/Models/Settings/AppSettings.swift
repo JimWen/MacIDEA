@@ -9,6 +9,11 @@ final class AppSettings: ObservableObject {
     private enum Key {
         static let colorTheme = "settings.colorTheme"
         static let themePreference = "settings.themePreference"
+        static let syncThemeWithOS = "settings.syncThemeWithOS"
+        static let preferredLightUITheme = "settings.preferredLightUITheme"
+        static let preferredDarkUITheme = "settings.preferredDarkUITheme"
+        static let editorColorSchemeID = "settings.editorColorSchemeID"
+        static let importedEditorColorSchemes = "settings.importedEditorColorSchemes"
         static let language = "settings.language"
         static let dismissedChinesePackPrompt = "settings.dismissedChinesePackPrompt"
         static let editorFontSize = "settings.editorFontSize"
@@ -66,13 +71,57 @@ final class AppSettings: ObservableObject {
 
     @Published var colorTheme: AppColorTheme {
         didSet {
-            AppThemeRuntime.shared.activate(colorTheme)
             defaults.set(colorTheme.rawValue, forKey: Key.colorTheme)
+            syncThemeRuntime()
         }
     }
     @Published var themePreference: AppThemePreference {
-        didSet { defaults.set(themePreference.rawValue, forKey: Key.themePreference) }
+        didSet {
+            defaults.set(themePreference.rawValue, forKey: Key.themePreference)
+            if syncThemeWithOS, themePreference != .system {
+                syncThemeWithOS = false
+            } else {
+                syncThemeRuntime()
+            }
+        }
     }
+    @Published var syncThemeWithOS: Bool {
+        didSet {
+            defaults.set(syncThemeWithOS, forKey: Key.syncThemeWithOS)
+            if syncThemeWithOS, themePreference != .system {
+                themePreference = .system
+            } else {
+                syncThemeRuntime()
+            }
+        }
+    }
+    @Published var preferredLightUITheme: AppColorTheme {
+        didSet {
+            defaults.set(preferredLightUITheme.rawValue, forKey: Key.preferredLightUITheme)
+            syncThemeRuntime()
+        }
+    }
+    @Published var preferredDarkUITheme: AppColorTheme {
+        didSet {
+            defaults.set(preferredDarkUITheme.rawValue, forKey: Key.preferredDarkUITheme)
+            syncThemeRuntime()
+        }
+    }
+    @Published var editorColorSchemeID: String {
+        didSet {
+            defaults.set(editorColorSchemeID, forKey: Key.editorColorSchemeID)
+            syncThemeRuntime()
+        }
+    }
+    @Published private(set) var importedEditorColorSchemes: [EditorColorScheme] {
+        didSet {
+            if let data = try? JSONEncoder().encode(importedEditorColorSchemes) {
+                defaults.set(data, forKey: Key.importedEditorColorSchemes)
+            }
+            syncThemeRuntime()
+        }
+    }
+    @Published private(set) var themeRevision: UInt64 = 0
     @Published var language: AppLanguage {
         didSet {
             guard !isSyncingLanguageSelection else { return }
@@ -209,6 +258,21 @@ final class AppSettings: ObservableObject {
         themePreference = AppThemePreference(
             rawValue: defaults.string(forKey: Key.themePreference) ?? ""
         ) ?? .dark
+        syncThemeWithOS = defaults.object(forKey: Key.syncThemeWithOS) as? Bool ?? false
+        preferredLightUITheme = AppColorTheme(
+            rawValue: defaults.string(forKey: Key.preferredLightUITheme) ?? ""
+        ) ?? .islandsLight
+        preferredDarkUITheme = AppColorTheme(
+            rawValue: defaults.string(forKey: Key.preferredDarkUITheme) ?? ""
+        ) ?? .islandsDark
+        editorColorSchemeID = defaults.string(forKey: Key.editorColorSchemeID)
+            ?? EditorColorSchemeRegistry.followUIThemeID
+        if let data = defaults.data(forKey: Key.importedEditorColorSchemes),
+           let decoded = try? JSONDecoder().decode([EditorColorScheme].self, from: data) {
+            importedEditorColorSchemes = decoded
+        } else {
+            importedEditorColorSchemes = []
+        }
         let savedLanguageRaw = defaults.string(forKey: Key.language) ?? AppLanguage.english.rawValue
         let normalizedLanguageID = savedLanguageRaw.isEmpty ? AppLanguage.english.rawValue : savedLanguageRaw
         language = AppLanguage(rawValue: normalizedLanguageID) ?? .english
@@ -272,7 +336,7 @@ final class AppSettings: ObservableObject {
         } else {
             aiAgent = .default
         }
-        AppThemeRuntime.shared.activate(colorTheme)
+        syncThemeRuntime(postNotification: false)
         updateGitExecutionPreferences()
         localizationObserver = NotificationCenter.default.addObserver(
             forName: MacIDEALocalizationRuntime.didChangeNotification,
@@ -448,8 +512,12 @@ final class AppSettings: ObservableObject {
     }
 
     func restoreDefaults() {
+        syncThemeWithOS = false
+        preferredLightUITheme = .islandsLight
+        preferredDarkUITheme = .islandsDark
         colorTheme = .macidea
         themePreference = .dark
+        editorColorSchemeID = EditorColorSchemeRegistry.followUIThemeID
         language = .english
         editorFontSize = 13
         editorSoftWrapEnabled = false
@@ -477,6 +545,68 @@ final class AppSettings: ObservableObject {
         clearWorkbenchBackground()
         workbenchBackgroundOpacity = 0.22
         setKeyboardShortcutOverrides([:])
+    }
+
+    var availableEditorColorSchemeOptions: [EditorColorSchemeOption] {
+        EditorColorSchemeRegistry.options(including: importedEditorColorSchemes)
+    }
+
+    var activeEditorColorSchemeTitle: String {
+        availableEditorColorSchemeOptions.first(where: { $0.id == editorColorSchemeID })?.title
+            ?? "Follow UI Theme"
+    }
+
+    /// Selects a UI theme from user-facing controls and aligns appearance polarity
+    /// for fixed-polarity presets (for example, choosing `Islands Light` switches to Light).
+    func selectUITheme(_ theme: AppColorTheme) {
+        if syncThemeWithOS {
+            syncThemeWithOS = false
+        }
+        colorTheme = theme
+        if let polarity = theme.preferredPolarity {
+            themePreference = polarity
+        }
+    }
+
+    @discardableResult
+    func importEditorColorScheme(from url: URL) throws -> EditorColorScheme {
+        let imported = try JetBrainsThemeImporter.importScheme(from: url)
+        var updated = importedEditorColorSchemes
+        updated.removeAll { $0.id == imported.id }
+        updated.append(imported)
+        importedEditorColorSchemes = updated
+        editorColorSchemeID = imported.id
+        return imported
+    }
+
+    func removeImportedEditorColorScheme(id: String) {
+        importedEditorColorSchemes.removeAll { $0.id == id }
+        if editorColorSchemeID == id {
+            editorColorSchemeID = EditorColorSchemeRegistry.followUIThemeID
+        }
+    }
+
+    func resolvedEditorColorScheme(isDark: Bool) -> EditorColorScheme {
+        let effectiveTheme = AppThemeRuntime.shared.resolvedUITheme(isDark: isDark)
+        return EditorColorSchemeRegistry.resolve(
+            schemeID: editorColorSchemeID,
+            uiTheme: effectiveTheme,
+            isDark: isDark,
+            imported: importedEditorColorSchemes
+        )
+    }
+
+    private func syncThemeRuntime(postNotification: Bool = true) {
+        let nextRevision = AppThemeRuntime.shared.update(
+            theme: colorTheme,
+            syncWithOS: syncThemeWithOS,
+            preferredLightTheme: preferredLightUITheme,
+            preferredDarkTheme: preferredDarkUITheme,
+            editorColorSchemeID: editorColorSchemeID,
+            importedSchemes: importedEditorColorSchemes,
+            postNotification: postNotification
+        )
+        themeRevision = nextRevision
     }
 
     func setKeyboardShortcutOverrides(_ value: [String: [KeyboardShortcutBinding]]) {
@@ -755,6 +885,11 @@ enum WorkbenchBackgroundPreset: String, CaseIterable, Identifiable {
 
 enum AppColorTheme: String, CaseIterable, Identifiable {
     case macidea
+    case islandsDark
+    case islandsLight
+    case darcula
+    case intellijLight
+    case highContrast
     case codex
     case linear
 
@@ -763,10 +898,45 @@ enum AppColorTheme: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .macidea: "MacIDEA"
+        case .islandsDark: "Islands Dark"
+        case .islandsLight: "Islands Light"
+        case .darcula: "Darcula"
+        case .intellijLight: "IntelliJ Light"
+        case .highContrast: "High Contrast"
         case .codex: "Codex"
         case .linear: "Linear"
         }
     }
+
+    /// Fixed polarity hint applied when chosen interactively from theme pickers.
+    /// Adaptive themes (`macidea`, `codex`, `linear`) return `nil`.
+    var preferredPolarity: AppThemePreference? {
+        switch self {
+        case .islandsDark, .darcula, .highContrast: .dark
+        case .islandsLight, .intellijLight: .light
+        case .macidea, .codex, .linear: nil
+        }
+    }
+
+    /// Enables JetBrains Islands-style inset rounded panes separated by the window frame.
+    var usesIslandsChrome: Bool {
+        switch self {
+        case .islandsDark, .islandsLight: true
+        default: false
+        }
+    }
+
+    static var lightCapableThemes: [AppColorTheme] {
+        [.islandsLight, .intellijLight, .macidea, .codex, .linear]
+    }
+
+    static var darkCapableThemes: [AppColorTheme] {
+        [.islandsDark, .darcula, .highContrast, .macidea, .codex, .linear]
+    }
+}
+
+extension Notification.Name {
+    static let macideaThemeDidChange = Notification.Name("dev.macidea.themeDidChange")
 }
 
 final class AppThemeRuntime: @unchecked Sendable {
@@ -774,19 +944,127 @@ final class AppThemeRuntime: @unchecked Sendable {
 
     private let lock = NSLock()
     private var value: AppColorTheme = .macidea
+    private var syncWithOSValue = false
+    private var preferredLightValue: AppColorTheme = .islandsLight
+    private var preferredDarkValue: AppColorTheme = .islandsDark
+    private var schemeIDValue: String = EditorColorSchemeRegistry.followUIThemeID
+    private var importedSchemesValue: [EditorColorScheme] = []
+    private var revisionValue: UInt64 = 0
 
     private init() {}
 
     func activate(_ theme: AppColorTheme) {
+        _ = update(
+            theme: theme,
+            syncWithOS: syncWithOS,
+            preferredLightTheme: preferredLightTheme,
+            preferredDarkTheme: preferredDarkTheme,
+            editorColorSchemeID: editorColorSchemeID,
+            importedSchemes: importedSchemes,
+            postNotification: true
+        )
+    }
+
+    @discardableResult
+    func update(
+        theme: AppColorTheme,
+        syncWithOS: Bool,
+        preferredLightTheme: AppColorTheme,
+        preferredDarkTheme: AppColorTheme,
+        editorColorSchemeID: String,
+        importedSchemes: [EditorColorScheme],
+        postNotification: Bool = true
+    ) -> UInt64 {
         lock.lock()
         value = theme
+        syncWithOSValue = syncWithOS
+        preferredLightValue = preferredLightTheme
+        preferredDarkValue = preferredDarkTheme
+        schemeIDValue = editorColorSchemeID
+        importedSchemesValue = importedSchemes
+        revisionValue &+= 1
+        let revision = revisionValue
         lock.unlock()
+
+        if postNotification {
+            if Thread.isMainThread {
+                NotificationCenter.default.post(name: .macideaThemeDidChange, object: self)
+            } else {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .macideaThemeDidChange, object: self)
+                }
+            }
+        }
+        return revision
     }
 
     var activeTheme: AppColorTheme {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+
+    var syncWithOS: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return syncWithOSValue
+    }
+
+    var preferredLightTheme: AppColorTheme {
+        lock.lock()
+        defer { lock.unlock() }
+        return preferredLightValue
+    }
+
+    var preferredDarkTheme: AppColorTheme {
+        lock.lock()
+        defer { lock.unlock() }
+        return preferredDarkValue
+    }
+
+    var editorColorSchemeID: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return schemeIDValue
+    }
+
+    var importedSchemes: [EditorColorScheme] {
+        lock.lock()
+        defer { lock.unlock() }
+        return importedSchemesValue
+    }
+
+    var revision: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return revisionValue
+    }
+
+    func resolvedUITheme(isDark: Bool) -> AppColorTheme {
+        lock.lock()
+        defer { lock.unlock() }
+        if syncWithOSValue {
+            return isDark ? preferredDarkValue : preferredLightValue
+        }
+        return value
+    }
+
+    func resolvedEditorColorScheme(
+        isDark: Bool,
+        theme: AppColorTheme? = nil,
+        schemeID: String? = nil
+    ) -> EditorColorScheme {
+        lock.lock()
+        let effectiveTheme = theme ?? (syncWithOSValue ? (isDark ? preferredDarkValue : preferredLightValue) : value)
+        let effectiveSchemeID = schemeID ?? schemeIDValue
+        let imported = importedSchemesValue
+        lock.unlock()
+        return EditorColorSchemeRegistry.resolve(
+            schemeID: effectiveSchemeID,
+            uiTheme: effectiveTheme,
+            isDark: isDark,
+            imported: imported
+        )
     }
 }
 

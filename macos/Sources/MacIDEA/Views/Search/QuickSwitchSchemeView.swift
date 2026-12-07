@@ -2,19 +2,28 @@ import AppKit
 import SwiftUI
 
 /// GoLand-aligned `Switch View or Keymap (⌃\`)` floating quick-switch popup.
-/// Supports instant digit selection (`1`–`6`), arrow navigation, submenu drill-down,
-/// Backspace/Left to go back, Enter to apply, and Esc to dismiss.
+/// Supports instant digit selection, arrow navigation with live theme/scheme
+/// preview, submenu drill-down, Backspace/Left to revert & go back, Enter to
+/// commit, and Esc to revert & dismiss.
 struct QuickSwitchSchemeView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
 
     private enum Submenu {
         case root
-        case colorTheme
+        case uiTheme
+        case editorColorScheme
         case appearance
         case viewMode
         case language
         case fontSize
+    }
+
+    private struct PreviewSnapshot {
+        let colorTheme: AppColorTheme
+        let themePreference: AppThemePreference
+        let syncThemeWithOS: Bool
+        let editorColorSchemeID: String
     }
 
     private struct SwitchRow: Identifiable {
@@ -24,17 +33,20 @@ struct QuickSwitchSchemeView: View {
         let subtitle: String?
         let isActive: Bool
         let hasSubmenu: Bool
+        let onPreview: (() -> Void)?
         let action: () -> Void
     }
 
     @State private var submenu: Submenu = .root
     @State private var selectedIndex = 0
     @State private var hiddenQuery = ""
+    @State private var previewSnapshot: PreviewSnapshot?
 
     private var titleText: String {
         switch submenu {
         case .root: "Switch…"
-        case .colorTheme: "Color Theme"
+        case .uiTheme: "UI Theme"
+        case .editorColorScheme: "Editor Color Scheme"
         case .appearance: "Appearance"
         case .viewMode: "View Mode"
         case .language: "Language"
@@ -47,45 +59,76 @@ struct QuickSwitchSchemeView: View {
         case .root:
             return [
                 SwitchRow(
-                    id: "theme", number: 1, title: "Color Theme",
-                    subtitle: settings.colorTheme.title, isActive: false, hasSubmenu: true
-                ) { submenu = .colorTheme; selectedIndex = 0 },
+                    id: "theme", number: 1, title: "UI Theme",
+                    subtitle: settings.syncThemeWithOS ? "Sync with OS" : settings.colorTheme.title,
+                    isActive: false, hasSubmenu: true, onPreview: nil
+                ) { enterSubmenu(.uiTheme, initialIndex: AppColorTheme.allCases.firstIndex(of: settings.colorTheme) ?? 0) },
                 SwitchRow(
-                    id: "appearance", number: 2, title: "Appearance",
-                    subtitle: settings.themePreference.title, isActive: false, hasSubmenu: true
-                ) { submenu = .appearance; selectedIndex = 0 },
-                SwitchRow(
-                    id: "keymap", number: 3, title: "Keymap & Shortcuts",
-                    subtitle: "Customize shortcuts", isActive: false, hasSubmenu: false
+                    id: "color-scheme", number: 2, title: "Editor Color Scheme",
+                    subtitle: settings.activeEditorColorSchemeTitle,
+                    isActive: false, hasSubmenu: true, onPreview: nil
                 ) {
+                    let options = settings.availableEditorColorSchemeOptions
+                    let idx = options.firstIndex(where: { $0.id == settings.editorColorSchemeID }) ?? 0
+                    enterSubmenu(.editorColorScheme, initialIndex: idx)
+                },
+                SwitchRow(
+                    id: "appearance", number: 3, title: "Appearance",
+                    subtitle: settings.themePreference.title,
+                    isActive: false, hasSubmenu: true, onPreview: nil
+                ) { enterSubmenu(.appearance, initialIndex: AppThemePreference.allCases.firstIndex(of: settings.themePreference) ?? 0) },
+                SwitchRow(
+                    id: "keymap", number: 4, title: "Keymap & Shortcuts",
+                    subtitle: "Customize shortcuts", isActive: false, hasSubmenu: false, onPreview: nil
+                ) {
+                    previewSnapshot = nil
                     model.dismissQuickSwitchScheme()
                     model.showSettings(category: .keymap)
                 },
                 SwitchRow(
-                    id: "view-mode", number: 4, title: "View Mode",
+                    id: "view-mode", number: 5, title: "View Mode",
                     subtitle: settings.editorSoftWrapEnabled ? "Soft Wrap On" : "Soft Wrap Off",
-                    isActive: false, hasSubmenu: true
+                    isActive: false, hasSubmenu: true, onPreview: nil
                 ) { submenu = .viewMode; selectedIndex = 0 },
                 SwitchRow(
-                    id: "language", number: 5, title: "Language",
-                    subtitle: settings.language.title, isActive: false, hasSubmenu: true
+                    id: "language", number: 6, title: "Language",
+                    subtitle: settings.language.title, isActive: false, hasSubmenu: true, onPreview: nil
                 ) { submenu = .language; selectedIndex = 0 },
                 SwitchRow(
-                    id: "font-size", number: 6, title: "Editor Font Size",
-                    subtitle: "\(Int(settings.editorFontSize)) pt", isActive: false, hasSubmenu: true
+                    id: "font-size", number: 7, title: "Editor Font Size",
+                    subtitle: "\(Int(settings.editorFontSize)) pt", isActive: false, hasSubmenu: true, onPreview: nil
                 ) { submenu = .fontSize; selectedIndex = 0 }
             ]
-        case .colorTheme:
+        case .uiTheme:
             return AppColorTheme.allCases.enumerated().map { idx, theme in
                 SwitchRow(
                     id: "theme:\(theme.rawValue)",
                     number: idx + 1,
                     title: theme.title,
-                    subtitle: nil,
-                    isActive: settings.colorTheme == theme,
-                    hasSubmenu: false
+                    subtitle: theme.usesIslandsChrome ? "Islands" : nil,
+                    isActive: !settings.syncThemeWithOS && settings.colorTheme == theme,
+                    hasSubmenu: false,
+                    onPreview: { settings.selectUITheme(theme) }
                 ) {
-                    settings.colorTheme = theme
+                    settings.selectUITheme(theme)
+                    previewSnapshot = nil
+                    model.dismissQuickSwitchScheme()
+                }
+            }
+        case .editorColorScheme:
+            let options = settings.availableEditorColorSchemeOptions
+            return options.enumerated().map { idx, option in
+                SwitchRow(
+                    id: "scheme:\(option.id)",
+                    number: idx + 1,
+                    title: option.title,
+                    subtitle: option.isImported ? "Imported" : (option.isDark.map { $0 ? "Dark" : "Light" }),
+                    isActive: settings.editorColorSchemeID == option.id,
+                    hasSubmenu: false,
+                    onPreview: { settings.editorColorSchemeID = option.id }
+                ) {
+                    settings.editorColorSchemeID = option.id
+                    previewSnapshot = nil
                     model.dismissQuickSwitchScheme()
                 }
             }
@@ -97,9 +140,11 @@ struct QuickSwitchSchemeView: View {
                     title: pref.title,
                     subtitle: nil,
                     isActive: settings.themePreference == pref,
-                    hasSubmenu: false
+                    hasSubmenu: false,
+                    onPreview: { settings.themePreference = pref }
                 ) {
                     settings.themePreference = pref
+                    previewSnapshot = nil
                     model.dismissQuickSwitchScheme()
                 }
             }
@@ -108,14 +153,14 @@ struct QuickSwitchSchemeView: View {
                 SwitchRow(
                     id: "soft-wrap", number: 1, title: "Soft Wrap",
                     subtitle: settings.editorSoftWrapEnabled ? "Enabled" : "Disabled",
-                    isActive: settings.editorSoftWrapEnabled, hasSubmenu: false
+                    isActive: settings.editorSoftWrapEnabled, hasSubmenu: false, onPreview: nil
                 ) {
                     model.toggleSoftWrap()
                     model.dismissQuickSwitchScheme()
                 },
                 SwitchRow(
                     id: "blame", number: 2, title: "Annotate with Git Blame",
-                    subtitle: nil, isActive: model.blameVisibleURL != nil, hasSubmenu: false
+                    subtitle: nil, isActive: model.blameVisibleURL != nil, hasSubmenu: false, onPreview: nil
                 ) {
                     if let url = model.activeDocument?.url { model.toggleBlame(for: url) }
                     model.dismissQuickSwitchScheme()
@@ -123,14 +168,14 @@ struct QuickSwitchSchemeView: View {
                 SwitchRow(
                     id: "hide-tools", number: 3, title: "Hide All Tool Windows",
                     subtitle: model.keyboardShortcutFeature.displayText(for: "hide-all-tool-windows"),
-                    isActive: false, hasSubmenu: false
+                    isActive: false, hasSubmenu: false, onPreview: nil
                 ) {
                     model.hideAllToolWindows()
                     model.dismissQuickSwitchScheme()
                 },
                 SwitchRow(
                     id: "reset-layout", number: 4, title: "Reset Default Layout",
-                    subtitle: nil, isActive: false, hasSubmenu: false
+                    subtitle: nil, isActive: false, hasSubmenu: false, onPreview: nil
                 ) {
                     model.resetWorkbenchLayout()
                     model.dismissQuickSwitchScheme()
@@ -145,7 +190,7 @@ struct QuickSwitchSchemeView: View {
                     title: pack.nativeName,
                     subtitle: pack.isBuiltIn ? "Built-in" : pack.locale,
                     isActive: settings.selectedLanguageID == pack.locale,
-                    hasSubmenu: false
+                    hasSubmenu: false, onPreview: nil
                 ) {
                     settings.selectedLanguageID = pack.locale
                     model.dismissQuickSwitchScheme()
@@ -155,19 +200,19 @@ struct QuickSwitchSchemeView: View {
             return [
                 SwitchRow(
                     id: "zoom-in", number: 1, title: "Increase Font Size",
-                    subtitle: "\(Int(settings.editorFontSize + 1)) pt", isActive: false, hasSubmenu: false
+                    subtitle: "\(Int(settings.editorFontSize + 1)) pt", isActive: false, hasSubmenu: false, onPreview: nil
                 ) {
                     model.increaseEditorFontSize()
                 },
                 SwitchRow(
                     id: "zoom-out", number: 2, title: "Decrease Font Size",
-                    subtitle: "\(Int(max(9, settings.editorFontSize - 1))) pt", isActive: false, hasSubmenu: false
+                    subtitle: "\(Int(max(9, settings.editorFontSize - 1))) pt", isActive: false, hasSubmenu: false, onPreview: nil
                 ) {
                     model.decreaseEditorFontSize()
                 },
                 SwitchRow(
                     id: "zoom-reset", number: 3, title: "Reset Font Size",
-                    subtitle: "13 pt", isActive: Int(settings.editorFontSize) == 13, hasSubmenu: false
+                    subtitle: "13 pt", isActive: Int(settings.editorFontSize) == 13, hasSubmenu: false, onPreview: nil
                 ) {
                     model.resetEditorFontSize()
                     model.dismissQuickSwitchScheme()
@@ -176,17 +221,46 @@ struct QuickSwitchSchemeView: View {
         }
     }
 
+    private func enterSubmenu(_ next: Submenu, initialIndex: Int) {
+        if previewSnapshot == nil {
+            previewSnapshot = PreviewSnapshot(
+                colorTheme: settings.colorTheme,
+                themePreference: settings.themePreference,
+                syncThemeWithOS: settings.syncThemeWithOS,
+                editorColorSchemeID: settings.editorColorSchemeID
+            )
+        }
+        submenu = next
+        selectedIndex = initialIndex
+    }
+
+    private func revertPreviewIfNeeded() {
+        guard let snapshot = previewSnapshot else { return }
+        previewSnapshot = nil
+        settings.syncThemeWithOS = snapshot.syncThemeWithOS
+        settings.colorTheme = snapshot.colorTheme
+        settings.themePreference = snapshot.themePreference
+        settings.editorColorSchemeID = snapshot.editorColorSchemeID
+    }
+
     var body: some View {
         ZStack {
             Color.clear
                 .contentShape(Rectangle())
                 .ignoresSafeArea()
-                .onTapGesture { model.dismissQuickSwitchScheme() }
+                .onTapGesture {
+                    revertPreviewIfNeeded()
+                    model.dismissQuickSwitchScheme()
+                }
 
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     if submenu != .root {
-                        Button(action: { submenu = .root; selectedIndex = 0 }) {
+                        Button(action: {
+                            revertPreviewIfNeeded()
+                            submenu = .root
+                            selectedIndex = 0
+                        }) {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 11, weight: .semibold))
                         }
@@ -215,50 +289,59 @@ struct QuickSwitchSchemeView: View {
 
                 Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    let currentRows = rows
-                    ForEach(Array(currentRows.enumerated()), id: \.element.id) { index, row in
-                        let isSelected = index == selectedIndex
-                        HStack(spacing: 8) {
-                            Text("\(row.number).")
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(isSelected ? Color.white.opacity(0.85) : MacIDEATheme.tertiaryText)
-                                .frame(width: 18, alignment: .trailing)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        let currentRows = rows
+                        ForEach(Array(currentRows.enumerated()), id: \.element.id) { index, row in
+                            let isSelected = index == selectedIndex
+                            HStack(spacing: 8) {
+                                Text(row.number <= 9 ? "\(row.number)." : "·")
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : MacIDEATheme.tertiaryText)
+                                    .frame(width: 18, alignment: .trailing)
 
-                            Text(row.title)
-                                .font(.system(size: 12.5, weight: row.isActive ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
+                                Text(row.title)
+                                    .font(.system(size: 12.5, weight: row.isActive ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
 
-                            Spacer(minLength: 8)
+                                Spacer(minLength: 8)
 
-                            if let subtitle = row.subtitle {
-                                Text(subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(isSelected ? Color.white.opacity(0.82) : MacIDEATheme.secondaryText)
+                                if let subtitle = row.subtitle {
+                                    Text(subtitle)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.82) : MacIDEATheme.secondaryText)
+                                }
+                                if row.isActive {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(isSelected ? Color.white : MacIDEATheme.accent)
+                                } else if row.hasSubmenu {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.tertiaryText)
+                                }
                             }
-                            if row.isActive {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(isSelected ? Color.white : MacIDEATheme.accent)
-                            } else if row.hasSubmenu {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(isSelected ? Color.white.opacity(0.8) : MacIDEATheme.tertiaryText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(isSelected ? MacIDEATheme.accent : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering, selectedIndex != index {
+                                    selectedIndex = index
+                                    row.onPreview?()
+                                }
                             }
+                            .onTapGesture { row.action() }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5)
-                                .fill(isSelected ? MacIDEATheme.accent : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture { row.action() }
                     }
+                    .padding(8)
                 }
-                .padding(8)
+                .frame(maxHeight: 380)
             }
-            .frame(width: 340)
+            .frame(width: 360)
             .macideaPopupChrome()
             .padding(.top, 96)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -270,14 +353,17 @@ struct QuickSwitchSchemeView: View {
         switch event.keyCode {
         case 53: // Escape
             if submenu != .root {
+                revertPreviewIfNeeded()
                 submenu = .root
                 selectedIndex = 0
             } else {
+                revertPreviewIfNeeded()
                 model.dismissQuickSwitchScheme()
             }
             return true
         case 51, 123: // Backspace / Left
             if submenu != .root {
+                revertPreviewIfNeeded()
                 submenu = .root
                 selectedIndex = 0
                 return true
@@ -286,10 +372,12 @@ struct QuickSwitchSchemeView: View {
         case 125: // Down
             guard !currentRows.isEmpty else { return true }
             selectedIndex = (selectedIndex + 1) % currentRows.count
+            currentRows[selectedIndex].onPreview?()
             return true
         case 126: // Up
             guard !currentRows.isEmpty else { return true }
             selectedIndex = (selectedIndex - 1 + currentRows.count) % currentRows.count
+            currentRows[selectedIndex].onPreview?()
             return true
         case 36, 76, 124: // Return / Enter / Right
             if currentRows.indices.contains(selectedIndex) {
@@ -301,7 +389,7 @@ struct QuickSwitchSchemeView: View {
                chars.count == 1,
                let digit = Int(chars),
                digit >= 1,
-               digit <= currentRows.count {
+               digit <= min(9, currentRows.count) {
                 currentRows[digit - 1].action()
                 return true
             }

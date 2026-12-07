@@ -12,6 +12,8 @@ final class SettingsViewState: ObservableObject {
     @Published var aiAPIKeyDraft = ""
     @Published var isFormatPickerPresented = false
     @Published var detectedTerminalShells: [String] = []
+    @Published var colorSchemeImportFeedback: String?
+    @Published var colorSchemeImportIsError = false
 
     init(initialCategory: SettingsCategory) {
         selection = initialCategory
@@ -20,6 +22,7 @@ final class SettingsViewState: ObservableObject {
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var updateChecker: UpdateChecker
@@ -184,9 +187,9 @@ struct SettingsView: View {
     private func searchTerms(for category: SettingsCategory) -> [String] {
         switch category {
         case .general:
-            ["General", "Appearance", "Color theme", "Appearance mode", "Language", "Projects", "Files", "Version control", "Logs", "Log directory"]
+            ["General", "Appearance", "Color theme", "UI Theme", "Islands Dark", "Islands Light", "Darcula", "IntelliJ Light", "High Contrast", "Sync with OS", "Appearance mode", "Language", "Projects", "Files", "Version control", "Logs", "Log directory"]
         case .editor:
-            ["Editor", "Display", "Editor tabs", "Font size", "File tree row height", "Indentation", "Tab width", "Inlay hints", "Format on save", "Code vision"]
+            ["Editor", "Color Scheme", "Syntax", "Import", "icls", "Display", "Editor tabs", "Font size", "File tree row height", "Indentation", "Tab width", "Inlay hints", "Format on save", "Code vision"]
         case .keymap:
             ["Keymap", "Keyboard shortcuts", "Shortcuts", "Actions"]
         case .terminal:
@@ -286,26 +289,59 @@ struct SettingsView: View {
     private var generalSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
             group("Appearance") {
-                row("Color theme") {
+                let uiThemeSelection = Binding<AppColorTheme>(
+                    get: { settings.colorTheme },
+                    set: { settings.selectUITheme($0) }
+                )
+
+                row("UI Theme") {
                     MacIDEASettingsSelect(
-                        selection: $settings.colorTheme,
+                        selection: uiThemeSelection,
                         options: AppColorTheme.allCases,
-                        width: 180,
-                        accessibilityLabel: "Color theme",
+                        width: 200,
+                        accessibilityLabel: "UI Theme",
                         title: \AppColorTheme.title
                     )
                 }
 
-                row("Appearance mode") {
-                    MacIDEASettingsSegmentedControl(
-                        selection: $settings.themePreference,
-                        options: AppThemePreference.allCases,
-                        width: 260,
-                        title: \AppThemePreference.title
-                    )
+                uiThemeSwatchGrid
+
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.syncThemeWithOS,
+                    title: "Sync theme with OS"
+                )
+
+                if settings.syncThemeWithOS {
+                    row("Preferred light theme") {
+                        MacIDEASettingsSelect(
+                            selection: $settings.preferredLightUITheme,
+                            options: AppColorTheme.lightCapableThemes,
+                            width: 200,
+                            accessibilityLabel: "Preferred light theme",
+                            title: \AppColorTheme.title
+                        )
+                    }
+                    row("Preferred dark theme") {
+                        MacIDEASettingsSelect(
+                            selection: $settings.preferredDarkUITheme,
+                            options: AppColorTheme.darkCapableThemes,
+                            width: 200,
+                            accessibilityLabel: "Preferred dark theme",
+                            title: \AppColorTheme.title
+                        )
+                    }
+                } else {
+                    row("Appearance mode") {
+                        MacIDEASettingsSegmentedControl(
+                            selection: $settings.themePreference,
+                            options: AppThemePreference.allCases,
+                            width: 260,
+                            title: \AppThemePreference.title
+                        )
+                    }
                 }
 
-                Text("Choose a color theme and whether MacIDEA follows the system appearance.")
+                Text("Choose an IDE UI theme independently from your Editor Color Scheme, or sync a light/dark pair with macOS.")
                     .font(MacIDEATheme.smallFont)
                     .foregroundStyle(MacIDEATheme.secondaryText)
 
@@ -577,8 +613,63 @@ struct SettingsView: View {
         }
     }
 
+    private var uiThemeSwatchGrid: some View {
+        let columns = [GridItem(.adaptive(minimum: 112), spacing: 8)]
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+            ForEach(AppColorTheme.allCases) { theme in
+                let isSelected = !settings.syncThemeWithOS && settings.colorTheme == theme
+                let previewDark = theme.preferredPolarity.map { $0 == .dark } ?? (colorScheme == .dark)
+                let frameColor = Color(nsColor: MacIDEATheme.nsColor(.window, theme: theme, isDark: previewDark))
+                let canvasColor = Color(nsColor: MacIDEATheme.nsColor(.editor, theme: theme, isDark: previewDark))
+                let accentColor = Color(nsColor: MacIDEATheme.nsColor(.accent, theme: theme, isDark: previewDark))
+                Button {
+                    settings.selectUITheme(theme)
+                } label: {
+                    HStack(spacing: 7) {
+                        ZStack(alignment: .bottomTrailing) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(frameColor)
+                                .frame(width: 22, height: 16)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: theme.usesIslandsChrome ? 3 : 1)
+                                        .fill(canvasColor)
+                                        .padding(theme.usesIslandsChrome ? 2.5 : 1)
+                                }
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .stroke(MacIDEATheme.panelBorder, lineWidth: 0.75)
+                                }
+                            Circle()
+                                .fill(accentColor)
+                                .frame(width: 5, height: 5)
+                                .padding(2)
+                        }
+                        Text(theme.title)
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                            .fill(isSelected ? MacIDEATheme.subtleSelection : MacIDEATheme.settingsControlBackground)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                            .stroke(isSelected ? MacIDEATheme.accent : MacIDEATheme.inputBorder, lineWidth: isSelected ? 1.5 : 1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .macideaPointer()
+            }
+        }
+    }
+
     private var editorSettings: some View {
         VStack(alignment: .leading, spacing: 12) {
+            editorColorSchemeSettingsGroup
             group("Display") {
                 row("Font size") {
                     MacIDEASettingsStepper(
@@ -635,6 +726,78 @@ struct SettingsView: View {
                     )
                 }
             }
+        }
+    }
+
+    private var editorColorSchemeSettingsGroup: some View {
+        let options = settings.availableEditorColorSchemeOptions
+        let optionIDs = options.map(\.id)
+        let titleByID = Dictionary(uniqueKeysWithValues: options.map { ($0.id, $0.title) })
+        let activeScheme = settings.resolvedEditorColorScheme(isDark: colorScheme == .dark)
+        let isSelectedImported = !activeScheme.isBuiltIn && settings.editorColorSchemeID == activeScheme.id
+
+        return group("Color Scheme") {
+            row("Editor color scheme") {
+                MacIDEASettingsSelect(
+                    selection: $settings.editorColorSchemeID,
+                    options: optionIDs,
+                    width: 240,
+                    accessibilityLabel: "Editor color scheme",
+                    title: { titleByID[$0] ?? $0 }
+                )
+            }
+
+            HStack(spacing: 8) {
+                Button("Import .icls / .theme.json…") {
+                    importJetBrainsColorScheme()
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle(horizontalPadding: 12, height: 26, fontSize: 12))
+
+                if isSelectedImported {
+                    Button("Remove") {
+                        settings.removeImportedEditorColorScheme(id: activeScheme.id)
+                        viewState.colorSchemeImportFeedback = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(MacIDEATheme.error)
+                    .macideaPointer()
+                }
+
+                Spacer()
+
+                Text(activeScheme.isDark ? "Dark scheme" : "Light scheme")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+            }
+
+            if let feedback = viewState.colorSchemeImportFeedback {
+                Text(feedback)
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(viewState.colorSchemeImportIsError ? MacIDEATheme.error : MacIDEATheme.success)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            EditorColorSchemePreviewCard(scheme: activeScheme)
+
+            Text("Pair any Editor Color Scheme with any UI Theme, or choose Follow UI Theme to match automatically.")
+                .font(MacIDEATheme.smallFont)
+                .foregroundStyle(MacIDEATheme.secondaryText)
+        }
+    }
+
+    private func importJetBrainsColorScheme() {
+        guard let url = model.platformUI.chooseFile(
+            title: "Import JetBrains Color Scheme",
+            prompt: "Import"
+        ) else { return }
+        do {
+            let imported = try settings.importEditorColorScheme(from: url)
+            viewState.colorSchemeImportIsError = false
+            viewState.colorSchemeImportFeedback = "Imported \"\(imported.name)\"."
+        } catch {
+            viewState.colorSchemeImportIsError = true
+            viewState.colorSchemeImportFeedback = error.localizedDescription
         }
     }
 

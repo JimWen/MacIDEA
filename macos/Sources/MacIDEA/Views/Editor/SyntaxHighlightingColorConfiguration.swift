@@ -164,27 +164,33 @@ struct SyntaxHighlightingColorConfiguration {
             guard let url = SyntaxHighlightingResources.colorConfigurationURL else {
                 throw SyntaxHighlightingColorConfigurationError.missingBundledConfiguration
             }
-            return try SyntaxHighlightingColorConfiguration(data: Data(contentsOf: url))
+            return try SyntaxHighlightingColorConfiguration(data: Data(contentsOf: url), isBundled: true)
         } catch {
             // Invalid packaged colors must not prevent the editor from rendering text.
             NSLog("Syntax highlighting color configuration could not be loaded: %@", String(describing: error))
-            return SyntaxHighlightingColorConfiguration()
+            return SyntaxHighlightingColorConfiguration(isBundled: true)
         }
     }()
 
     let defaults: SyntaxHighlightingColorOverrides
     let formats: [String: SyntaxHighlightingColorOverrides]
+    private let isBundled: Bool
 
     var formatIDs: Set<String> {
         Set(formats.keys)
     }
 
-    private init() {
+    private init(isBundled: Bool = false) {
         defaults = SyntaxHighlightingColorOverrides()
         formats = [:]
+        self.isBundled = isBundled
     }
 
     init(data: Data) throws {
+        try self.init(data: data, isBundled: false)
+    }
+
+    private init(data: Data, isBundled: Bool) throws {
         let configuration = try JSONDecoder().decode(Configuration.self, from: data)
         guard configuration.version == 1 else {
             throw SyntaxHighlightingColorConfigurationError.unsupportedVersion(configuration.version)
@@ -195,10 +201,14 @@ struct SyntaxHighlightingColorConfiguration {
         }
         defaults = configuration.defaults
         formats = configuration.formats
+        self.isBundled = isBundled
     }
 
     func palette(formatID: String?, base: CodeEditorPalette) -> SyntaxHighlightingPalette {
-        SyntaxHighlightingPalette(
+        if isBundled, base.usesCustomSchemeSyntax {
+            return SyntaxHighlightingPalette(scheme: base.resolvedScheme)
+        }
+        return SyntaxHighlightingPalette(
             base: base,
             defaults: defaults,
             overrides: formatID.flatMap { formats[$0] }
@@ -251,6 +261,33 @@ struct SyntaxHighlightingPalette {
     let comment: NSColor
     let typeParameter: NSColor
     let variable: NSColor
+    let tokenStyles: EditorSyntaxTokens?
+
+    init(scheme: EditorColorScheme) {
+        let s = scheme.syntax
+        let fallback = NSColor.fromHex(scheme.chrome.text) ?? .labelColor
+        text = NSColor.fromHex(s.text.foreground) ?? fallback
+        keyword = NSColor.fromHex(s.keyword.foreground) ?? fallback
+        annotation = NSColor.fromHex(s.annotation.foreground) ?? fallback
+        type = NSColor.fromHex(s.type.foreground) ?? fallback
+        property = NSColor.fromHex(s.property.foreground) ?? fallback
+        boolean = NSColor.fromHex(s.boolean.foreground) ?? keyword
+        constant = NSColor.fromHex(s.constant.foreground) ?? property
+        documentationComment = NSColor.fromHex(s.documentationComment.foreground) ?? (NSColor.fromHex(s.comment.foreground) ?? fallback)
+        field = NSColor.fromHex(s.field.foreground) ?? property
+        functionCall = NSColor.fromHex(s.functionCall.foreground) ?? type
+        functionDeclaration = NSColor.fromHex(s.functionDeclaration.foreground) ?? functionCall
+        null = NSColor.fromHex(s.null.foreground) ?? keyword
+        number = NSColor.fromHex(s.number.foreground) ?? fallback
+        `operator` = NSColor.fromHex(s.operator.foreground) ?? text
+        parameter = NSColor.fromHex(s.parameter.foreground) ?? text
+        punctuation = NSColor.fromHex(s.punctuation.foreground) ?? text
+        string = NSColor.fromHex(s.string.foreground) ?? fallback
+        comment = NSColor.fromHex(s.comment.foreground) ?? fallback
+        typeParameter = NSColor.fromHex(s.typeParameter.foreground) ?? type
+        variable = NSColor.fromHex(s.variable.foreground) ?? text
+        tokenStyles = s
+    }
 
     init(
         base: CodeEditorPalette,
@@ -277,6 +314,11 @@ struct SyntaxHighlightingPalette {
         punctuation = Self.resolve(.punctuation, base: base, defaults: defaults, overrides: overrides) ?? text
         typeParameter = Self.resolve(.typeParameter, base: base, defaults: defaults, overrides: overrides) ?? type
         variable = Self.resolve(.variable, base: base, defaults: defaults, overrides: overrides) ?? text
+        tokenStyles = nil
+    }
+
+    func tokenStyle(for role: SyntaxHighlightingColorRole) -> SyntaxTokenStyle? {
+        tokenStyles?.style(for: role)
     }
 
     func color(for role: SyntaxHighlightingColorRole) -> NSColor {

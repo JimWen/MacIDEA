@@ -58,7 +58,11 @@ enum SyntaxHighlighter {
         lineRange: ClosedRange<Int>? = nil
     ) {
         guard storage.length > 0, !tokens.isEmpty else { return }
-        let basePalette = CodeEditorPalette(isDark: isDark, theme: MacIDEATheme.activeTheme)
+        let basePalette = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: AppThemeRuntime.shared.editorColorSchemeID
+        )
         let format = SyntaxHighlightingRegistry.bundled.format(
             fileName: fileName,
             fileExtension: fileExtension
@@ -67,6 +71,7 @@ enum SyntaxHighlighter {
             formatID: format?.id,
             base: basePalette
         )
+        let baseFont = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
         let totalLength = storage.length
         storage.beginEditing()
         for token in tokens {
@@ -80,11 +85,11 @@ enum SyntaxHighlighter {
             }
             let start = lineOffset(token.line) + token.utf16Column
             guard start >= 0, start + token.length <= totalLength else { continue }
-            storage.addAttribute(
-                .foregroundColor,
-                value: palette.color(for: role),
-                range: NSRange(location: start, length: token.length)
-            )
+            let range = NSRange(location: start, length: token.length)
+            storage.addAttribute(.foregroundColor, value: palette.color(for: role), range: range)
+            if let style = palette.tokenStyle(for: role) {
+                applyTokenDecorations(style, baseFont: baseFont, to: storage, range: range)
+            }
         }
         storage.endEditing()
     }
@@ -95,7 +100,11 @@ enum SyntaxHighlighter {
         isDark: Bool
     ) {
         guard storage.length > 0, !highlights.isEmpty else { return }
-        let basePalette = CodeEditorPalette(isDark: isDark, theme: MacIDEATheme.activeTheme)
+        let basePalette = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: AppThemeRuntime.shared.editorColorSchemeID
+        )
         let palette = SyntaxHighlightingColorConfiguration.bundled.palette(
             formatID: SyntaxHighlightingRegistry.bundled.format(
                 fileName: nil,
@@ -144,7 +153,11 @@ enum SyntaxHighlighter {
         range target: NSRange
     ) {
         guard target.length > 0 else { return }
-        let basePalette = CodeEditorPalette(isDark: isDark, theme: MacIDEATheme.activeTheme)
+        let basePalette = CodeEditorPalette(
+            isDark: isDark,
+            theme: MacIDEATheme.resolvedUITheme(isDark: isDark),
+            schemeID: AppThemeRuntime.shared.editorColorSchemeID
+        )
         let format = SyntaxHighlightingRegistry.bundled.format(
             fileName: fileName,
             fileExtension: fileExtension
@@ -195,7 +208,78 @@ enum SyntaxHighlighter {
         case .yaml:
             YAMLSyntaxHighlightingAdapter.apply(to: storage, palette: palette, range: target)
         }
+        applySchemeFontTraits(palette: palette, baseFont: font, to: storage, range: target)
         storage.endEditing()
+    }
+
+    private static func applyTokenDecorations(
+        _ style: SyntaxTokenStyle,
+        baseFont: NSFont?,
+        to storage: NSTextStorage,
+        range: NSRange
+    ) {
+        if let baseFont, style.isBold || style.isItalic {
+            var traits: NSFontTraitMask = []
+            if style.isBold { traits.insert(.boldFontMask) }
+            if style.isItalic { traits.insert(.italicFontMask) }
+            let styledFont = NSFontManager.shared.convert(baseFont, toHaveTrait: traits)
+            storage.addAttribute(.font, value: styledFont, range: range)
+        }
+        if style.isUnderlined {
+            storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+        }
+        if style.isStrikethrough {
+            storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+        }
+    }
+
+    /// Applies scheme-level font traits and text decorations (bold, italic,
+    /// underline, strikethrough) across all syntax roles configured on the active
+    /// `EditorColorScheme` in a single attribute pass.
+    private static func applySchemeFontTraits(
+        palette: SyntaxHighlightingPalette,
+        baseFont: NSFont,
+        to storage: NSTextStorage,
+        range: NSRange
+    ) {
+        guard let styles = palette.tokenStyles else { return }
+        var decoratedRoles: [(color: NSColor, style: SyntaxTokenStyle)] = []
+        for role in SyntaxHighlightingColorRole.allCases {
+            let style = styles.style(for: role)
+            if style.isBold || style.isItalic || style.isUnderlined || style.isStrikethrough {
+                decoratedRoles.append((palette.color(for: role), style))
+            }
+        }
+        guard !decoratedRoles.isEmpty else { return }
+        var fontCache: [UInt8: NSFont] = [:]
+        func resolvedFont(bold: Bool, italic: Bool) -> NSFont {
+            let key: UInt8 = (bold ? 1 : 0) | (italic ? 2 : 0)
+            if let cached = fontCache[key] { return cached }
+            var traits: NSFontTraitMask = []
+            if bold { traits.insert(.boldFontMask) }
+            if italic { traits.insert(.italicFontMask) }
+            let font = NSFontManager.shared.convert(baseFont, toHaveTrait: traits)
+            fontCache[key] = font
+            return font
+        }
+        storage.enumerateAttribute(.foregroundColor, in: range, options: []) { value, subRange, _ in
+            guard let color = value as? NSColor,
+                  let match = decoratedRoles.first(where: { $0.color == color }) else { return }
+            let style = match.style
+            if style.isBold || style.isItalic {
+                storage.addAttribute(
+                    .font,
+                    value: resolvedFont(bold: style.isBold, italic: style.isItalic),
+                    range: subRange
+                )
+            }
+            if style.isUnderlined {
+                storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: subRange)
+            }
+            if style.isStrikethrough {
+                storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: subRange)
+            }
+        }
     }
 
     /// Re-color the edited lines plus a small pad so a token that crosses the

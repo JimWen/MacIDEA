@@ -15,6 +15,7 @@ struct OutputTextView: View {
     let emptyMessage: String
     let onOpenLocation: (URL, Int, Int?) -> Void
 
+    @EnvironmentObject private var settings: AppSettings
     @State private var isAtBottom = true
     @State private var scrollToLatestRequest = 0
 
@@ -26,7 +27,8 @@ struct OutputTextView: View {
             searchRoots: searchRoots,
             fileExists: fileExists,
             emptyMessage: emptyMessage,
-            theme: MacIDEATheme.activeTheme,
+            theme: settings.colorTheme,
+            themeRevision: settings.themeRevision,
             scrollToLatestRequest: scrollToLatestRequest,
             bottomThreshold: Self.bottomThreshold,
             render: Self.renderOutput,
@@ -55,18 +57,28 @@ struct OutputTextView: View {
         isDark: Bool,
         theme: AppColorTheme
     ) -> NSAttributedString {
-        let defaultForeground = MacIDEATheme.nsColor(.primaryText, theme: theme, isDark: isDark)
-        let parsed = ANSIOutputRenderer.parse(source, defaultForeground: defaultForeground)
+        let resolvedTheme = MacIDEATheme.resolvedUITheme(isDark: isDark)
+        let effectiveTheme = theme == AppThemeRuntime.shared.activeTheme ? resolvedTheme : theme
+        let ansiPalette = AppThemeRuntime.shared.resolvedEditorColorScheme(
+            isDark: isDark,
+            theme: effectiveTheme
+        ).ansi
+        let defaultForeground = MacIDEATheme.nsColor(.primaryText, theme: effectiveTheme, isDark: isDark)
+        let parsed = ANSIOutputRenderer.parse(
+            source,
+            defaultForeground: defaultForeground,
+            ansiPalette: ansiPalette
+        )
         guard !parsed.cleanText.isEmpty else { return NSAttributedString() }
         var result = ANSIOutputRenderer.render(parsed, fontSize: 11.5)
         applySeverityColors(
             to: &result,
             text: parsed.cleanText,
             ansiStyled: parsed.hasStyling,
-            theme: theme,
+            theme: effectiveTheme,
             isDark: isDark
         )
-        dimTimestamps(in: &result, text: parsed.cleanText, theme: theme, isDark: isDark)
+        dimTimestamps(in: &result, text: parsed.cleanText, theme: effectiveTheme, isDark: isDark)
         var existsCache: [URL: Bool] = [:]
         let cachedFileExists: (URL) -> Bool = { url in
             if let cached = existsCache[url] { return cached }
@@ -83,7 +95,7 @@ struct OutputTextView: View {
             )
             result.addAttribute(.foregroundColor, value: resolvedColor(
                 location.kind == .warning ? .warning : .error,
-                theme: theme,
+                theme: effectiveTheme,
                 isDark: isDark
             ), range: range)
         }
@@ -107,7 +119,7 @@ struct OutputTextView: View {
             switch self {
             case .error: resolvedColor(.error, theme: theme, isDark: isDark)
             case .warning: resolvedColor(.warning, theme: theme, isDark: isDark)
-            case .info: NSColor(srgbRed: 0.55, green: 0.72, blue: 0.95, alpha: 1)
+            case .info: resolvedColor(.link, theme: theme, isDark: isDark)
             case .debug: resolvedColor(.secondaryText, theme: theme, isDark: isDark)
             }
         }
@@ -493,6 +505,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
     let fileExists: (URL) -> Bool
     let emptyMessage: String
     let theme: AppColorTheme
+    let themeRevision: UInt64
     let scrollToLatestRequest: Int
     let bottomThreshold: CGFloat
     let render: (String, [URL], @escaping (URL) -> Bool, Bool, AppColorTheme) -> NSAttributedString
@@ -550,6 +563,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
             emptyMessage: emptyMessage,
             isDark: colorScheme == .dark,
             theme: theme,
+            themeRevision: themeRevision,
             searchRoots: searchRoots,
             fileExists: fileExists,
             render: render
@@ -573,6 +587,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
         private var sourceEndsWithDefaultANSIStyle = true
         private var showingEmptyMessage = false
         private var renderedTheme: AppColorTheme?
+        private var renderedThemeRevision: UInt64?
         private var renderedIsDark: Bool?
         private var renderedSearchRoots: [URL] = []
         private var isAtBottom = true
@@ -595,13 +610,16 @@ private struct OutputTextStorageView: NSViewRepresentable {
             emptyMessage: String,
             isDark: Bool,
             theme: AppColorTheme,
+            themeRevision: UInt64,
             searchRoots: [URL],
             fileExists: @escaping (URL) -> Bool,
             render: (String, [URL], @escaping (URL) -> Bool, Bool, AppColorTheme) -> NSAttributedString
         ) {
             guard let storage = textView?.textStorage else { return }
             let wasAtBottom = isAtBottom
-            let appearanceChanged = renderedTheme != theme || renderedIsDark != isDark
+            let appearanceChanged = renderedTheme != theme
+                || renderedThemeRevision != themeRevision
+                || renderedIsDark != isDark
                 || renderedSearchRoots != searchRoots
             if output.isEmpty {
                 guard appearanceChanged || !showingEmptyMessage || storage.string != emptyMessage else { return }
@@ -676,6 +694,7 @@ private struct OutputTextStorageView: NSViewRepresentable {
                 showingEmptyMessage = false
             }
             renderedTheme = theme
+            renderedThemeRevision = themeRevision
             renderedIsDark = isDark
             renderedSearchRoots = searchRoots
             if wasAtBottom { scrollToBottom() }
@@ -800,7 +819,8 @@ enum ANSIOutputRenderer {
 
     static func parse(
         _ source: String,
-        defaultForeground: NSColor = .labelColor
+        defaultForeground: NSColor = .labelColor,
+        ansiPalette: ANSIColorPalette? = nil
     ) -> ParsedOutput {
         let scalars = Array(source.unicodeScalars)
         var cleanText = ""
@@ -848,7 +868,12 @@ enum ANSIOutputRenderer {
                     if end < scalars.count {
                         if scalars[end] == "m" {
                             let parameters = String(String.UnicodeScalarView(scalars[(index + 2)..<end]))
-                            applySGR(parameters, defaultForeground: defaultForeground, to: &style)
+                            applySGR(
+                                parameters,
+                                defaultForeground: defaultForeground,
+                                ansiPalette: ansiPalette,
+                                to: &style
+                            )
                             if parameters != "0" && !parameters.isEmpty { sawColorCode = true }
                         }
                         index = end + 1
@@ -894,6 +919,7 @@ enum ANSIOutputRenderer {
     private static func applySGR(
         _ parameters: String,
         defaultForeground: NSColor,
+        ansiPalette: ANSIColorPalette?,
         to style: inout Style
     ) {
         let codes = parameters.isEmpty ? [0] : parameters.split(separator: ";").compactMap { Int($0) }
@@ -905,17 +931,17 @@ enum ANSIOutputRenderer {
             case 1: style.bold = true
             case 22: style.bold = false
             case 30...37, 90...97:
-                style.foreground = paletteColor(code)
+                style.foreground = paletteColor(code, ansiPalette: ansiPalette)
                 style.hasCustomForeground = true
             case 39:
                 style.foreground = defaultForeground
                 style.hasCustomForeground = false
-            case 40...47, 100...107: style.background = paletteColor(code - 10)
+            case 40...47, 100...107: style.background = paletteColor(code - 10, ansiPalette: ansiPalette)
             case 49: style.background = nil
             case 38, 48:
                 let isForeground = code == 38
                 if index + 2 < codes.count, codes[index + 1] == 5 {
-                    setColor(color256(codes[index + 2]), foreground: isForeground, style: &style)
+                    setColor(color256(codes[index + 2], ansiPalette: ansiPalette), foreground: isForeground, style: &style)
                     index += 2
                 } else if index + 4 < codes.count, codes[index + 1] == 2 {
                     let color = NSColor(
@@ -942,9 +968,15 @@ enum ANSIOutputRenderer {
         }
     }
 
-    private static func paletteColor(_ code: Int) -> NSColor {
+    private static func paletteColor(_ code: Int, ansiPalette: ANSIColorPalette? = nil) -> NSColor {
+        let paletteIndex = code >= 90 ? (8 + (code - 90)) : (code - 30)
+        if let ansiPalette,
+           let resolved = NSColor.fromHex(ansiPalette.colorHex(ansiIndex: paletteIndex)) {
+            return resolved
+        }
         let values: [NSColor] = [
-            .black, NSColor(srgbRed: 0.80, green: 0.27, blue: 0.29, alpha: 1),
+            NSColor(srgbRed: 0.33, green: 0.35, blue: 0.38, alpha: 1),
+            NSColor(srgbRed: 0.80, green: 0.27, blue: 0.29, alpha: 1),
             NSColor(srgbRed: 0.31, green: 0.72, blue: 0.39, alpha: 1),
             NSColor(srgbRed: 0.86, green: 0.68, blue: 0.31, alpha: 1),
             NSColor(srgbRed: 0.35, green: 0.55, blue: 0.90, alpha: 1),
@@ -955,8 +987,8 @@ enum ANSIOutputRenderer {
         return values[(code >= 90 ? code - 90 : code - 30) % values.count]
     }
 
-    private static func color256(_ value: Int) -> NSColor {
-        if value < 16 { return paletteColor(value < 8 ? value + 30 : value - 8 + 90) }
+    private static func color256(_ value: Int, ansiPalette: ANSIColorPalette? = nil) -> NSColor {
+        if value < 16 { return paletteColor(value < 8 ? value + 30 : value - 8 + 90, ansiPalette: ansiPalette) }
         if value >= 232 {
             let component = Double(8 + (value - 232) * 10) / 255
             return NSColor(srgbRed: component, green: component, blue: component, alpha: 1)

@@ -93,6 +93,16 @@ enum MacIDEATheme {
             switch (theme, isDark) {
             case (.macidea, _):
                 return macidea(isDark: isDark)
+            case (.islandsDark, true), (.islandsLight, true):
+                return islandsDark()
+            case (.islandsDark, false), (.islandsLight, false):
+                return islandsLight()
+            case (.darcula, true), (.intellijLight, true):
+                return darcula()
+            case (.darcula, false), (.intellijLight, false):
+                return intellijLight()
+            case (.highContrast, _):
+                return highContrast()
             case (.codex, true):
                 surface = RGBA(0x111111)
                 ink = RGBA(0xfcfcfc)
@@ -222,21 +232,272 @@ enum MacIDEATheme {
                 activeGuide: adaptive(light: (0.682, 0.706, 0.745, 1), dark: (1, 1, 1, 0.24))
             )
         }
+
+        private static func islandsDark() -> Palette {
+            let island = RGBA(0x191a1c)
+            let frame = RGBA(0x26282c)
+            let ink = RGBA(0xdfe1e5)
+            let accent = RGBA(0x3574f0)
+            return Palette(
+                window: frame,
+                titlebar: frame,
+                toolHeader: island,
+                toolHeaderInactive: island,
+                sidebar: island,
+                editor: island,
+                raised: RGBA(0x2b2d30),
+                notification: RGBA(0x2b2d30),
+                selection: RGBA(0x2e436e),
+                subtleSelection: RGBA(0x25324d),
+                hoverBackground: RGBA(0xffffff, alpha: 0.06),
+                pressedBackground: RGBA(0xffffff, alpha: 0.10),
+                activeTabBackground: island,
+                tabUnderline: accent,
+                diffInformationBackground: RGBA(0x22334d),
+                diffInformationText: RGBA(0x6ea8fe),
+                divider: RGBA(0x2e3138),
+                panelBorder: RGBA(0x393b40),
+                inputBackground: RGBA(0x1e1f22),
+                inputBorder: RGBA(0x43454a),
+                inputFocusBorder: accent,
+                popupBackground: RGBA(0x2b2d30),
+                popupShadow: RGBA(0x000000, alpha: 0.60),
+                badgeBackground: RGBA(0x393b40),
+                primaryText: ink,
+                secondaryText: RGBA(0x9da0a8),
+                tertiaryText: RGBA(0x6f737a),
+                toolWindowText: ink,
+                toolWindowSelectedText: RGBA(0xffffff),
+                accent: accent,
+                runAction: RGBA(0x57965c),
+                success: RGBA(0x6aab73),
+                warning: RGBA(0xf2c55c),
+                error: RGBA(0xf75464),
+                skill: RGBA(0xc77dbb),
+                link: RGBA(0x548af7),
+                guide: RGBA(0x2b2d30),
+                activeGuide: RGBA(0x4e5157)
+            )
+        }
+
+        private static func islandsLight() -> Palette {
+            let island = RGBA(0xffffff)
+            let frame = RGBA(0xebecf0)
+            let ink = RGBA(0x080808)
+            let accent = RGBA(0x3574f0)
+            return Palette(
+                window: frame,
+                titlebar: frame,
+                toolHeader: island,
+                toolHeaderInactive: island,
+                sidebar: island,
+                editor: island,
+                raised: RGBA(0xf7f8fa),
+                notification: RGBA(0xffffff),
+                selection: accent,
+                subtleSelection: RGBA(0xd4e2ff),
+                hoverBackground: RGBA(0x000000, alpha: 0.05),
+                pressedBackground: RGBA(0x000000, alpha: 0.09),
+                activeTabBackground: island,
+                tabUnderline: accent,
+                diffInformationBackground: RGBA(0xe8f1ff),
+                diffInformationText: RGBA(0x1c59b5),
+                divider: RGBA(0xdfe1e5),
+                panelBorder: RGBA(0xd3d5db),
+                inputBackground: RGBA(0xffffff),
+                inputBorder: RGBA(0xc9ccd6),
+                inputFocusBorder: accent,
+                popupBackground: RGBA(0xffffff),
+                popupShadow: RGBA(0x000000, alpha: 0.16),
+                badgeBackground: RGBA(0xebecf0),
+                primaryText: ink,
+                secondaryText: RGBA(0x6c707e),
+                tertiaryText: RGBA(0x8c909e),
+                toolWindowText: RGBA(0x27282e),
+                toolWindowSelectedText: RGBA(0xffffff),
+                accent: accent,
+                runAction: RGBA(0x208a3c),
+                success: RGBA(0x208a3c),
+                warning: RGBA(0xa96500),
+                error: RGBA(0xd6333f),
+                skill: RGBA(0x871094),
+                link: RGBA(0x006dcc),
+                guide: RGBA(0xebecf0),
+                activeGuide: RGBA(0xb4b8bf)
+            )
+        }
+
+        private static func darcula() -> Palette {
+            let canvas = RGBA(0x2b2b2b)
+            let frame = RGBA(0x3c3f41)
+            let ink = RGBA(0xbbbbbb)
+            let accent = RGBA(0x4a88c7)
+            return Palette(
+                window: frame,
+                titlebar: frame,
+                toolHeader: canvas,
+                toolHeaderInactive: canvas,
+                sidebar: canvas,
+                editor: canvas,
+                raised: RGBA(0x3c3f41),
+                notification: RGBA(0x3c3f41),
+                selection: RGBA(0x2f65ca),
+                subtleSelection: RGBA(0x214283),
+                hoverBackground: RGBA(0xffffff, alpha: 0.06),
+                pressedBackground: RGBA(0xffffff, alpha: 0.11),
+                activeTabBackground: RGBA(0x4e5254),
+                tabUnderline: accent,
+                diffInformationBackground: RGBA(0x293b52),
+                diffInformationText: RGBA(0x6897bb),
+                divider: RGBA(0x323232),
+                panelBorder: RGBA(0x515151),
+                inputBackground: RGBA(0x45494a),
+                inputBorder: RGBA(0x646464),
+                inputFocusBorder: accent,
+                popupBackground: RGBA(0x3c3f41),
+                popupShadow: RGBA(0x000000, alpha: 0.58),
+                badgeBackground: RGBA(0x4e5254),
+                primaryText: ink,
+                secondaryText: RGBA(0x8c8c8c),
+                tertiaryText: RGBA(0x6d6d6d),
+                toolWindowText: ink,
+                toolWindowSelectedText: RGBA(0xffffff),
+                accent: accent,
+                runAction: RGBA(0x499c54),
+                success: RGBA(0x6a8759),
+                warning: RGBA(0xbbb529),
+                error: RGBA(0xff6b68),
+                skill: RGBA(0x9876aa),
+                link: RGBA(0x589df6),
+                guide: RGBA(0x373737),
+                activeGuide: RGBA(0x555555)
+            )
+        }
+
+        private static func intellijLight() -> Palette {
+            let canvas = RGBA(0xffffff)
+            let frame = RGBA(0xf2f2f2)
+            let ink = RGBA(0x000000)
+            let accent = RGBA(0x3574f0)
+            return Palette(
+                window: frame,
+                titlebar: frame,
+                toolHeader: canvas,
+                toolHeaderInactive: canvas,
+                sidebar: canvas,
+                editor: canvas,
+                raised: RGBA(0xf7f8fa),
+                notification: RGBA(0xffffff),
+                selection: RGBA(0x2675bf),
+                subtleSelection: RGBA(0xd4e2ff),
+                hoverBackground: RGBA(0x000000, alpha: 0.05),
+                pressedBackground: RGBA(0x000000, alpha: 0.09),
+                activeTabBackground: canvas,
+                tabUnderline: accent,
+                diffInformationBackground: RGBA(0xe6f0ff),
+                diffInformationText: RGBA(0x1658b3),
+                divider: RGBA(0xd1d1d1),
+                panelBorder: RGBA(0xc4c4c4),
+                inputBackground: RGBA(0xffffff),
+                inputBorder: RGBA(0xc4c4c4),
+                inputFocusBorder: accent,
+                popupBackground: RGBA(0xffffff),
+                popupShadow: RGBA(0x000000, alpha: 0.16),
+                badgeBackground: RGBA(0xe6e6e6),
+                primaryText: ink,
+                secondaryText: RGBA(0x6e6e6e),
+                tertiaryText: RGBA(0x8c8c8c),
+                toolWindowText: RGBA(0x1f1f1f),
+                toolWindowSelectedText: RGBA(0xffffff),
+                accent: accent,
+                runAction: RGBA(0x2e7d32),
+                success: RGBA(0x067d17),
+                warning: RGBA(0xa96500),
+                error: RGBA(0xc81e1e),
+                skill: RGBA(0x660e7a),
+                link: RGBA(0x006dcc),
+                guide: RGBA(0xe6e6e6),
+                activeGuide: RGBA(0xb8b8b8)
+            )
+        }
+
+        private static func highContrast() -> Palette {
+            let black = RGBA(0x000000)
+            let white = RGBA(0xffffff)
+            let accent = RGBA(0x1aebff)
+            return Palette(
+                window: black,
+                titlebar: black,
+                toolHeader: black,
+                toolHeaderInactive: black,
+                sidebar: black,
+                editor: black,
+                raised: RGBA(0x141414),
+                notification: RGBA(0x141414),
+                selection: RGBA(0x1b5e8a),
+                subtleSelection: RGBA(0x163d5c),
+                hoverBackground: RGBA(0xffffff, alpha: 0.14),
+                pressedBackground: RGBA(0xffffff, alpha: 0.22),
+                activeTabBackground: RGBA(0x1a1a1a),
+                tabUnderline: accent,
+                diffInformationBackground: RGBA(0x163d5c),
+                diffInformationText: accent,
+                divider: RGBA(0x666666),
+                panelBorder: RGBA(0x999999),
+                inputBackground: black,
+                inputBorder: RGBA(0xb3b3b3),
+                inputFocusBorder: accent,
+                popupBackground: RGBA(0x0d0d0d),
+                popupShadow: RGBA(0x000000, alpha: 0.85),
+                badgeBackground: RGBA(0x262626),
+                primaryText: white,
+                secondaryText: RGBA(0xd0d0d0),
+                tertiaryText: RGBA(0xa6a6a6),
+                toolWindowText: white,
+                toolWindowSelectedText: white,
+                accent: accent,
+                runAction: RGBA(0x54b33e),
+                success: RGBA(0x54b33e),
+                warning: RGBA(0xffd566),
+                error: RGBA(0xff6b6b),
+                skill: RGBA(0xff96ff),
+                link: accent,
+                guide: RGBA(0x4d4d4d),
+                activeGuide: RGBA(0x999999)
+            )
+        }
     }
 
     static var activeTheme: AppColorTheme { AppThemeRuntime.shared.activeTheme }
 
+    static func resolvedUITheme(isDark: Bool) -> AppColorTheme {
+        AppThemeRuntime.shared.resolvedUITheme(isDark: isDark)
+    }
+
+    static func usesIslandsChrome(isDark: Bool) -> Bool {
+        resolvedUITheme(isDark: isDark).usesIslandsChrome
+    }
+
     enum ResolvedColorToken {
+        case window
+        case titlebar
         case editor
         case sidebar
         case toolHeader
+        case raised
+        case selection
+        case subtleSelection
+        case popupBackground
+        case panelBorder
         case primaryText
         case secondaryText
+        case tertiaryText
         case accent
         case success
         case warning
         case error
         case skill
+        case link
         case guide
         case activeGuide
         case divider
@@ -244,21 +505,31 @@ enum MacIDEATheme {
 
     static func nsColor(
         _ token: ResolvedColorToken,
-        theme: AppColorTheme = activeTheme,
+        theme: AppColorTheme? = nil,
         isDark: Bool
     ) -> NSColor {
-        let palette = Palette.make(theme: theme, isDark: isDark)
+        let resolvedTheme = theme ?? AppThemeRuntime.shared.resolvedUITheme(isDark: isDark)
+        let palette = Palette.make(theme: resolvedTheme, isDark: isDark)
         return switch token {
+        case .window: palette.window.nsColor
+        case .titlebar: palette.titlebar.nsColor
         case .editor: palette.editor.nsColor
         case .sidebar: palette.sidebar.nsColor
         case .toolHeader: palette.toolHeader.nsColor
+        case .raised: palette.raised.nsColor
+        case .selection: palette.selection.nsColor
+        case .subtleSelection: palette.subtleSelection.nsColor
+        case .popupBackground: palette.popupBackground.nsColor
+        case .panelBorder: palette.panelBorder.nsColor
         case .primaryText: palette.primaryText.nsColor
         case .secondaryText: palette.secondaryText.nsColor
+        case .tertiaryText: palette.tertiaryText.nsColor
         case .accent: palette.accent.nsColor
         case .success: palette.success.nsColor
         case .warning: palette.warning.nsColor
         case .error: palette.error.nsColor
         case .skill: palette.skill.nsColor
+        case .link: palette.link.nsColor
         case .guide: palette.guide.nsColor
         case .activeGuide: palette.activeGuide.nsColor
         case .divider: palette.divider.nsColor
@@ -275,45 +546,38 @@ enum MacIDEATheme {
     }
     static func settingsSurfaceNSColor(for appearance: NSAppearance) -> NSColor {
         let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return isDark
-            ? NSColor(srgbRed: 0.157, green: 0.161, blue: 0.173, alpha: 1)
-            : NSColor(srgbRed: 0.910, green: 0.922, blue: 0.937, alpha: 1)
+        return Palette.make(theme: resolvedUITheme(isDark: isDark), isDark: isDark).titlebar.nsColor
     }
-    static let settingsPrimaryAction = Color(
-        red: 56.0 / 255.0,
-        green: 113.0 / 255.0,
-        blue: 225.0 / 255.0
-    )
-    static let settingsSelection = Color(
-        red: 43.0 / 255.0,
-        green: 66.0 / 255.0,
-        blue: 113.0 / 255.0
-    )
+    static var settingsPrimaryAction: Color { adaptive(\.accent) }
+    /// Saturated theme-adaptive selection surface that preserves white foreground contrast.
+    static var settingsSelection: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let palette = Palette.make(theme: resolvedUITheme(isDark: isDark), isDark: isDark)
+            if isDark {
+                return palette.accent.mixed(with: RGBA(0x000000), amount: 0.42).nsColor
+            }
+            return palette.selection.nsColor
+        })
+    }
     static var settingsControlBackground: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return isDark
-                ? NSColor(srgbRed: 43.0 / 255.0, green: 45.0 / 255.0, blue: 48.0 / 255.0, alpha: 1)
-                : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+            let palette = Palette.make(theme: resolvedUITheme(isDark: isDark), isDark: isDark)
+            return isDark ? palette.raised.nsColor : palette.inputBackground.nsColor
         })
     }
     static var toolHeader: Color { adaptive(\.toolHeader) }
-    /// Git's trees and history form one tool surface, separate from the
-    /// editor canvas. Keep selection readable on that surface in both modes.
+    /// Git's trees and history form one tool surface, adapting cleanly to the active UI theme.
     static var gitToolBackground: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                ? RGBA(0x2b2d30).nsColor
-                : RGBA(0xf7f8fa).nsColor
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let theme = resolvedUITheme(isDark: isDark)
+            let palette = Palette.make(theme: theme, isDark: isDark)
+            return theme.usesIslandsChrome ? palette.sidebar.nsColor : palette.raised.nsColor
         })
     }
-    static var gitSelection: Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                ? RGBA(0x2f436f).nsColor
-                : RGBA(0xd4e2ff).nsColor
-        })
-    }
+    static var gitSelection: Color { adaptive(\.subtleSelection) }
     static var toolHeaderInactive: Color { adaptive(\.toolHeaderInactive) }
     static var sidebar: Color { adaptive(\.sidebar) }
     static var editor: Color { adaptive(\.editor) }
@@ -322,10 +586,11 @@ enum MacIDEATheme {
     static var contextMenuBackground: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            if activeTheme == .macidea, isDark {
+            let theme = resolvedUITheme(isDark: isDark)
+            if theme == .macidea, isDark {
                 return NSColor(srgbRed: 38.0 / 255.0, green: 39.0 / 255.0, blue: 44.0 / 255.0, alpha: 1)
             }
-            return Palette.make(theme: activeTheme, isDark: isDark).popupBackground.nsColor
+            return Palette.make(theme: theme, isDark: isDark).popupBackground.nsColor
         })
     }
 
@@ -384,7 +649,7 @@ enum MacIDEATheme {
     private static func adaptive(_ keyPath: KeyPath<Palette, RGBA>) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            let palette = Palette.make(theme: activeTheme, isDark: isDark)
+            let palette = Palette.make(theme: resolvedUITheme(isDark: isDark), isDark: isDark)
             return palette[keyPath: keyPath].nsColor
         })
     }

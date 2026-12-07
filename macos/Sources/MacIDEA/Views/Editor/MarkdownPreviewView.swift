@@ -16,6 +16,7 @@ enum MarkdownPreviewDebounce {
 
 struct MarkdownPreviewView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var settings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var document: EditorDocument
     var scrollPosition: Binding<MarkdownScrollPosition>? = nil
@@ -26,13 +27,23 @@ struct MarkdownPreviewView: View {
     @State private var requestedRevision = 0
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let resolvedTheme = MacIDEATheme.resolvedUITheme(isDark: isDark)
+        let resolvedScheme = settings.resolvedEditorColorScheme(isDark: isDark)
+        let cssVariables = resolvedScheme.markdownCSSVariables(
+            uiTheme: resolvedTheme,
+            isDarkAppearance: isDark
+        )
+        let themeKey = "\(resolvedTheme.rawValue)|\(resolvedScheme.id)|\(settings.themeRevision)|\(isDark ? "dark" : "light")"
         ZStack {
             MarkdownPreviewWebView(
                 payload: .init(
                     html: html,
                     documentURL: document.url,
                     workspaceURL: model.workspaceURL,
-                    appearance: colorScheme == .dark ? "dark" : "light"
+                    appearance: resolvedScheme.isDark ? "dark" : "light",
+                    themeKey: themeKey,
+                    cssVariables: cssVariables
                 ),
                 scrollPosition: scrollPosition
             )
