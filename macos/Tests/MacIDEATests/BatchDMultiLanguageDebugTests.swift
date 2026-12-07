@@ -8,6 +8,7 @@ import MacIDEAGoSupportModule
 import MacIDEAModuleAPI
 import MacIDEAPythonSupportModule
 import MacIDEARustSupportModule
+import MacIDEAWebSupportModule
 import Testing
 @testable import MacIDEA
 
@@ -341,18 +342,10 @@ struct BatchDMultiLanguageDebugTests {
         ) {
             PythonExecutionModule(executionHost: execHost)
         })
-        let nodeModule = BundledLanguageExecutionModule(
-            languageID: "node",
-            executionHost: execHost
-        )
         try runtime.register(ModuleFactory(
-            manifest: nodeModule.manifest,
-            contributions: BundledLanguagePluginCatalog.executionContributions(languageID: "node")
+            manifest: WebExecutionModule.moduleManifest
         ) {
-            BundledLanguageExecutionModule(
-                languageID: "node",
-                executionHost: execHost
-            )
+            WebExecutionModule(executionHost: execHost)
         })
 
         // Go execution module exports `.languageDebugExtension("go")` when enabled.

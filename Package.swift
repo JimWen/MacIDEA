@@ -28,6 +28,7 @@ let package = Package(
         .library(name: "MacIDEARustSupportModule", targets: ["MacIDEARustSupportModule"]),
         .library(name: "MacIDEAPythonSupportModule", targets: ["MacIDEAPythonSupportModule"]),
         .library(name: "MacIDEAHTTPSupportModule", targets: ["MacIDEAHTTPSupportModule"]),
+        .library(name: "MacIDEAWebSupportModule", targets: ["MacIDEAWebSupportModule"]),
         .executable(name: "MacIDEACoreVerifier", targets: ["MacIDEACoreVerifier"]),
         .executable(name: "MacIDEAGitGraphVerifier", targets: ["MacIDEAGitGraphVerifier"]),
         .executable(name: "MacIDEAGitPerformanceVerifier", targets: ["MacIDEAGitPerformanceVerifier"]),
@@ -100,6 +101,7 @@ let package = Package(
         .target(name: "MacIDEARustSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"], path: "Plugins/mac/Official/RustSupport/Sources/MacIDEARustSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "MacIDEAPythonSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"], path: "Plugins/mac/Official/PythonSupport/Sources/MacIDEAPythonSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(name: "MacIDEAHTTPSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts"], path: "Plugins/mac/Official/HTTPSupport/Sources/MacIDEAHTTPSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
+        .target(name: "MacIDEAWebSupportModule", dependencies: ["MacIDEAModuleAPI", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"], path: "Plugins/mac/Official/WebSupport/Sources/MacIDEAWebSupportModule", swiftSettings: [.swiftLanguageMode(.v6)]),
         .target(
             name: "MacIDEARustCore",
             path: "macos/Sources/MacIDEARustCore",
@@ -146,7 +148,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MacIDEATests",
-            dependencies: ["MacIDEA", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", "MacIDEAGitModule", "MacIDEADatabaseModule", "MacIDEAAIAgentModule", "MacIDEAAIAssistanceModule", "MacIDEALanguageIntelligenceModule", "MacIDEAGoSupportModule", "MacIDEARustSupportModule", "MacIDEAPythonSupportModule", "MacIDEAHTTPSupportModule", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEA", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", "MacIDEAGitModule", "MacIDEADatabaseModule", "MacIDEAAIAgentModule", "MacIDEAAIAssistanceModule", "MacIDEALanguageIntelligenceModule", "MacIDEAGoSupportModule", "MacIDEARustSupportModule", "MacIDEAPythonSupportModule", "MacIDEAHTTPSupportModule", "MacIDEAWebSupportModule", .product(name: "Testing", package: "swift-testing")],
             path: "macos/Tests/MacIDEATests",
             resources: [
                 .copy("Fixtures")
@@ -284,6 +286,18 @@ let package = Package(
                 .product(name: "Testing", package: "swift-testing")
             ],
             path: "Plugins/mac/Official/PythonSupport/Tests/MacIDEAPythonSupportModuleTests",
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
+        .testTarget(
+            name: "MacIDEAWebSupportModuleTests",
+            dependencies: [
+                "MacIDEAWebSupportModule",
+                "MacIDEAApplicationKernel",
+                "MacIDEACoreContracts",
+                "MacIDEAModuleAPI",
+                .product(name: "Testing", package: "swift-testing")
+            ],
+            path: "Plugins/mac/Official/WebSupport/Tests/MacIDEAWebSupportModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .executableTarget(

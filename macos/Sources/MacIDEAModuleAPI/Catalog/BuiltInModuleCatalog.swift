@@ -220,6 +220,7 @@ public enum OfficialPluginCatalog {
     private static let goLanguageID = "go"
     private static let rustLanguageID = "rust"
     private static let pythonLanguageID = "python"
+    private static let webLanguageID = "node"
 
     // Installed 0.3.0 bundles resolve moduleManifest(for:) against the host with
     // dynamic_lookup. Preserve these declarations even when the current package
@@ -341,6 +342,32 @@ public enum OfficialPluginCatalog {
         sleepPolicy: .whenIdle(afterSeconds: 10 * 60),
         dependencies: [.module(.workspace)],
         providedCapabilities: [.languageServerExtension(pythonLanguageID)]
+    )
+
+    private static let webExecutionManifestV2 = ModuleManifest(
+        id: .languageExecutionExtension(webLanguageID),
+        displayName: "Web Execution",
+        scope: .workspace,
+        defaultState: .enabled,
+        activationPolicy: .onDemand,
+        sleepPolicy: .whenIdle(afterSeconds: 10 * 60),
+        dependencies: [.module(.workspace)],
+        providedCapabilities: [
+            .languageExecutionExtension(webLanguageID),
+            .languageTestingExtension(webLanguageID),
+            .languageDebugExtension(webLanguageID)
+        ]
+    )
+
+    private static let webLanguageServerManifestV2 = ModuleManifest(
+        id: .languageServerExtension(webLanguageID),
+        displayName: "Web Language Server",
+        scope: .workspace,
+        defaultState: .enabled,
+        activationPolicy: .onDemand,
+        sleepPolicy: .whenIdle(afterSeconds: 10 * 60),
+        dependencies: [.module(.workspace)],
+        providedCapabilities: [.languageServerExtension(webLanguageID)]
     )
 
     public static let httpClientPluginID = PluginID("dev.macidea.plugin.http-client")
@@ -511,6 +538,57 @@ public enum OfficialPluginCatalog {
                 iconSystemName: "gearshape.2.fill",
                 category: "official-language"
             )
+        ),
+        PluginManifest(
+            id: PluginID("dev.macidea.plugin.web-support"),
+            displayName: "Web Support",
+            version: BuiltInPluginCatalog.hostVersion,
+            hostCompatibility: PluginHostCompatibility(
+                minimum: BuiltInPluginCatalog.hostVersion,
+                maximumExclusive: PluginVersion(major: 0, minor: 4, patch: 0)
+            ),
+            vendor: BuiltInPluginCatalog.vendor,
+            entrypoint: PluginEntrypoint(
+                kind: .nativeBundle,
+                bundleIdentifier: "dev.macidea.plugin.web-support.bundle",
+                principalClass: "MacIDEAWebSupportPluginEntrypoint",
+                bundlePath: "WebSupport.bundle"
+            ),
+            modules: [
+                PluginModuleDeclaration(manifest: webExecutionManifestV2),
+                PluginModuleDeclaration(manifest: webLanguageServerManifestV2)
+            ],
+            languageSupports: [LanguageSupportDeclaration(
+                id: webLanguageID,
+                displayName: "TypeScript / JavaScript",
+                fileExtensions: ["cjs", "cts", "js", "jsx", "mjs", "mts", "ts", "tsx"],
+                projectFileNames: [
+                    "index.html",
+                    "jsconfig.json",
+                    "next.config.cjs",
+                    "next.config.js",
+                    "next.config.mjs",
+                    "next.config.ts",
+                    "package.json",
+                    "pnpm-workspace.yaml",
+                    "tsconfig.json",
+                    "vite.config.cjs",
+                    "vite.config.js",
+                    "vite.config.mjs",
+                    "vite.config.mts",
+                    "vite.config.ts"
+                ],
+                languageServerModuleID: .languageServerExtension(webLanguageID),
+                executionModuleID: .languageExecutionExtension(webLanguageID),
+                testingModuleID: .languageExecutionExtension(webLanguageID),
+                debugModuleID: .languageExecutionExtension(webLanguageID),
+                syntaxProfilePath: "Resources/syntax.json"
+            )],
+            metadata: PluginMetadata(
+                summary: "Official Web plugin providing TypeScript/JavaScript LSP (typescript-language-server/vtsls), Node.js/TSX/Bun execution, package.json scripts, Vitest/Jest/Node testing, debugging, and syntax profile.",
+                iconSystemName: "hexagon.fill",
+                category: "official-language"
+            )
         )
     ].sorted { $0.id < $1.id }
 
@@ -536,6 +614,8 @@ public enum OfficialPluginCatalog {
         case rustLanguageServerManifestV2.id: rustLanguageServerManifestV2
         case pythonExecutionManifestV2.id: pythonExecutionManifestV2
         case pythonLanguageServerManifestV2.id: pythonLanguageServerManifestV2
+        case webExecutionManifestV2.id: webExecutionManifestV2
+        case webLanguageServerManifestV2.id: webLanguageServerManifestV2
         default: nil
         }
     }

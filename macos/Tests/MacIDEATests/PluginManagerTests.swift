@@ -9,7 +9,7 @@ struct PluginManagerTests {
     @Test
     func bundledLanguageCatalogOnlyCreatesPluginsForImplementedProcessFeatures() throws {
         let expectedIDs: Set<String> = [
-            "node", "clangd", "csharp", "fsharp", "swift", "kotlin", "scala", "groovy",
+            "clangd", "csharp", "fsharp", "swift", "kotlin", "scala", "groovy",
             "ruby", "php", "dart", "lua", "shell", "powershell", "html", "css", "vue", "svelte", "astro",
             "json", "yaml", "xml", "markdown", "sql", "terraform", "dockerfile", "cmake", "make", "toml",
             "graphql", "protobuf", "prisma", "elixir", "erlang", "haskell", "ocaml", "clojure", "julia",
@@ -41,11 +41,11 @@ struct PluginManagerTests {
         let officialLanguagePlugins = OfficialPluginCatalog.manifests.filter {
             !($0.languageSupports ?? []).isEmpty
         }
-        #expect(Set(officialLanguagePlugins.compactMap { $0.languageSupports?.first?.id }) == ["go", "rust", "python"])
+        #expect(Set(officialLanguagePlugins.compactMap { $0.languageSupports?.first?.id }) == ["go", "rust", "python", "node"])
         let officialModuleStates = Dictionary(uniqueKeysWithValues: officialLanguagePlugins
             .flatMap(\.modules)
             .map { ($0.manifest.id, $0.manifest.defaultState) })
-        for languageID in ["go", "rust", "python"] {
+        for languageID in ["go", "rust", "python", "node"] {
             #expect(officialModuleStates[.languageExecutionExtension(languageID)] == .enabled)
             #expect(officialModuleStates[.languageServerExtension(languageID)] == .enabled)
         }

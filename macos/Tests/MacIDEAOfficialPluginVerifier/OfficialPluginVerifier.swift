@@ -106,6 +106,8 @@ struct OfficialPluginVerifier {
                 try await exerciseRust(runtime: runtime, services: services)
             case "dev.macidea.plugin.python-support":
                 try await exercisePython(runtime: runtime, services: services)
+            case "dev.macidea.plugin.web-support":
+                try await exerciseWeb(runtime: runtime, services: services)
             case "dev.macidea.plugin.http-client":
                 try await exerciseHTTPClient(runtime: runtime, services: services)
             default:
@@ -531,6 +533,137 @@ struct OfficialPluginVerifier {
               debug.debugAdapterLaunch.adapterID == "python",
               debug.debugAdapterLaunch.transport == .stdio else {
             throw VerificationError.behavior("Python debug extension capability is unavailable")
+        }
+        try await runtime.setEnabled(false, for: executionID)
+    }
+
+    @MainActor
+    private static func exerciseWeb(
+        runtime: ModuleRuntime, services: VerificationHostServices
+    ) async throws {
+        let executionID = ModuleID.languageExecutionExtension("node")
+        let lspID = ModuleID.languageServerExtension("node")
+        try await runtime.setEnabled(true, for: executionID)
+        try await runtime.setEnabled(true, for: lspID)
+        guard let execution = try await runtime.activateCapability(.languageExecutionExtension("node"))
+            as? any LanguageRunExtensionProviding,
+              let testing = try await runtime.activateCapability(.languageTestingExtension("node"))
+            as? any LanguageTestExtensionProviding,
+              let lsp = try await runtime.activateCapability(.languageServerExtension("node"))
+            as? any LanguageServerExtensionProviding else {
+            throw VerificationError.behavior("Web Run, Test, or LSP capability is unavailable")
+        }
+        guard let syntax = lsp as? any LanguageSyntaxExtensionProviding,
+              syntax.syntaxProfile.languageID == "node",
+              syntax.syntaxProfile.fileExtensions.contains("ts"),
+              syntax.syntaxProfile.fileExtensions.contains("tsx"),
+              syntax.syntaxProfile.supportsBacktickMultilineStrings else {
+            throw VerificationError.behavior("Web syntax profile capability is unavailable")
+        }
+        guard let initProvider = lsp as? any LanguageServerInitializationOptionsProviding,
+              initProvider.initializationOptions != nil else {
+            throw VerificationError.behavior("Web LSP initializationOptions is unavailable")
+        }
+        guard let docIDProvider = lsp as? any LanguageServerDocumentLanguageIdentifiersProviding,
+              docIDProvider.languageIdentifiersByExtension["js"] == "javascript",
+              docIDProvider.languageIdentifiersByExtension["jsx"] == "javascriptreact",
+              docIDProvider.languageIdentifiersByExtension["ts"] == "typescript",
+              docIDProvider.languageIdentifiersByExtension["tsx"] == "typescriptreact" else {
+            throw VerificationError.behavior("Web LSP per-extension language identifiers are missing or invalid")
+        }
+        let tsPlan = try execution.launchPlan(for: LanguageRunExtensionRequest(
+            relativeFilePath: "src/index.ts", arguments: ["--fixture"],
+            environment: ["FIXTURE": "web-run"]
+        ))
+        guard tsPlan.executable == .toolchain("project-tsx"),
+              tsPlan.arguments == ["src/index.ts", "--fixture"],
+              tsPlan.environment == ["FIXTURE": "web-run"] else {
+            throw VerificationError.behavior("Web TS run plan changed across the native Bundle boundary")
+        }
+        let jsPlan = try execution.launchPlan(for: LanguageRunExtensionRequest(
+            relativeFilePath: "scripts/build.mjs", arguments: ["--prod"]
+        ))
+        guard jsPlan.executable == .toolchain("project-node"),
+              jsPlan.arguments == ["scripts/build.mjs", "--prod"] else {
+            throw VerificationError.behavior("Web JS run plan changed across the native Bundle boundary")
+        }
+        guard let toolProvider = execution as? any ProjectToolActionProviding else {
+            throw VerificationError.behavior("Web execution capability does not expose ProjectToolActionProviding")
+        }
+        let buildToolPlan = try toolProvider.toolPlan(for: ProjectToolActionRequest(action: .build, directory: "."))
+        guard buildToolPlan.executable == .companion("tsc"),
+              buildToolPlan.arguments == ["--noEmit"] else {
+            throw VerificationError.behavior("Web project tool plan changed across the native Bundle boundary")
+        }
+        guard let runnableProvider = execution as? any DocumentRunnableProviding else {
+            throw VerificationError.behavior("Web execution capability does not expose DocumentRunnableProviding")
+        }
+        var verifiedRunnables: [DocumentRunnable] = []
+        runnableProvider.runnables(
+            documentURL: URL(fileURLWithPath: "/fixture/web/package.json"),
+            text: #"{"name":"demo","scripts":{"dev":"vite","test":"vitest run"}}"#,
+            revision: 1
+        ) { result in
+            if case .success(let set) = result { verifiedRunnables = set.runnables }
+        }
+        guard Set(verifiedRunnables.map(\.displayName)) == ["dev", "test"] else {
+            throw VerificationError.behavior("Web document runnable discovery changed across the native Bundle boundary")
+        }
+        let testPlan = try testing.testPlan(for: LanguageTestExtensionRequest(
+            scope: .file(relativePath: "src/math.test.ts"),
+            relativeProjectFilePaths: ["package.json", "pnpm-lock.yaml", "vitest.config.ts", "src/math.test.ts"]
+        ))
+        guard testPlan.frameworkID == "vitest",
+              testPlan.launchPlan.executable == .command("pnpm"),
+              testPlan.launchPlan.arguments == ["exec", "vitest", "run", "src/math.test.ts"] else {
+            throw VerificationError.behavior("Web test plan changed across the native Bundle boundary")
+        }
+        guard let manifestAware = testing as? any LanguageTestManifestAwareExtensionProviding,
+              manifestAware.testManifestFileNames.contains("package.json") else {
+            throw VerificationError.behavior("Web testing capability does not expose manifest-aware planning")
+        }
+        let manifestTestPlan = try manifestAware.testPlan(
+            for: LanguageTestExtensionRequest(
+                scope: .file(relativePath: "src/math.test.ts"),
+                relativeProjectFilePaths: ["package.json", "src/math.test.ts"]
+            ),
+            manifestFiles: [
+                "package.json": Data(#"{"packageManager":"yarn@4.5.0","devDependencies":{"vitest":"^2.0.0"}}"#.utf8)
+            ]
+        )
+        guard manifestTestPlan.frameworkID == "vitest",
+              manifestTestPlan.launchPlan.executable == .command("yarn"),
+              manifestTestPlan.launchPlan.arguments == ["vitest", "run", "src/math.test.ts"] else {
+            throw VerificationError.behavior("Web manifest-aware test plan changed across the native Bundle boundary")
+        }
+        let runSession = execution.makeExecutionSession()
+        try runSession.start(LanguageExecutionProcessRequest(
+            operationID: "bundle-web-run", executablePath: "/fixture/node", arguments: jsPlan.arguments
+        ))
+        guard runSession.isRunning, services.execution.owners == [executionID],
+              await runSession.stopAndWait(), !runSession.isRunning else {
+            throw VerificationError.behavior("Web run session could not start and stop through the host")
+        }
+        guard lsp.configuration.languageID == "node",
+              lsp.configuration.executableNames == ["typescript-language-server", "vtsls"],
+              lsp.configuration.arguments == ["--stdio"] else {
+            throw VerificationError.behavior("Web LSP configuration changed across the native Bundle boundary")
+        }
+        let lspState = VerificationLSPState()
+        lsp.lifecycle.attach(isRunning: { lspState.isRunning }, stop: {
+            lspState.isRunning = false
+            lspState.stopCalls += 1
+        })
+        try await runtime.setEnabled(false, for: lspID)
+        guard !lspState.isRunning, lspState.stopCalls > 0 else {
+            throw VerificationError.behavior("Disabling Web LSP did not stop its owned lifecycle")
+        }
+        guard let debug = try await runtime.activateCapability(.languageDebugExtension("node"))
+            as? any LanguageDebugExtensionProviding,
+              debug.languageID == "node",
+              debug.debugAdapterLaunch.adapterID == "pwa-node",
+              debug.debugAdapterLaunch.transport == .nodeServer else {
+            throw VerificationError.behavior("Web debug extension capability is unavailable")
         }
         try await runtime.setEnabled(false, for: executionID)
     }

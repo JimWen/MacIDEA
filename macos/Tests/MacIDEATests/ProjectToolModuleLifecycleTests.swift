@@ -48,14 +48,11 @@ struct ProjectToolModuleLifecycleTests {
 
     @Test
     func onlyGoAndRustDeclareProjectToolCapture() {
-        for language in ["go", "rust", "python"] {
+        for language in ["go", "rust", "python", "node"] {
             let manifest = OfficialPluginCatalog.manifests.flatMap(\.modules)
                 .first { $0.manifest.id == .languageExecutionExtension(language) }?.manifest
             #expect(manifest?.providedCapabilities.contains(.languageProjectTools(language)) == (language == "go" || language == "rust"))
         }
-        let nodeManifest = BundledLanguagePluginCatalog.manifests.flatMap(\.modules)
-            .first { $0.manifest.id == .languageExecutionExtension("node") }?.manifest
-        #expect(nodeManifest?.providedCapabilities.contains(.languageProjectTools("node")) == false)
     }
 }
 

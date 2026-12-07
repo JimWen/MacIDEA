@@ -299,7 +299,13 @@ package final class LanguageServerToolService: ObservableObject {
         let operationID = "lsp-validate-\(descriptor.id)-\(UUID().uuidString)"
         let runner = commandRunner
         let executableURL = candidate.executableURL
-        let environment = runtimeService.languageToolProcessEnvironment()
+        let environment = LanguageServerLaunchEnvironment.enriched(
+            base: runtimeService.languageToolProcessEnvironment(),
+            launchEnvironment: descriptor.languageServerLaunch?.environment ?? [:],
+            executableURL: executableURL,
+            providerID: descriptor.id,
+            runtimeService: runtimeService
+        )
         let result = await Task.detached(priority: .userInitiated) {
             runner.runLanguageToolCommand(
                 operationID: operationID,

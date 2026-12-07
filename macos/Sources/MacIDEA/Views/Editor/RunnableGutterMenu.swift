@@ -1,14 +1,18 @@
 import SwiftUI
 import MacIDEACoreContracts
 
-/// Deterministic line-level runnable discovery for Go, Rust, and Python source files.
+/// Deterministic line-level runnable discovery for Go, Rust, Python, and Web/JS/TS source files.
 enum DocumentRunnableDiscovery {
     static func languageID(for url: URL) -> String? {
+        if url.lastPathComponent.lowercased() == "package.json" {
+            return "node"
+        }
         switch url.pathExtension.lowercased() {
-        case "go": "go"
-        case "rs": "rust"
-        case "py": "python"
-        default: nil
+        case "go": return "go"
+        case "rs": return "rust"
+        case "py": return "python"
+        case "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs": return "node"
+        default: return nil
         }
     }
 
@@ -17,16 +21,18 @@ enum DocumentRunnableDiscovery {
         url: URL,
         isLanguageEnabled: (String) -> Bool = { _ in true }
     ) -> [DocumentRunnable] {
-        switch url.pathExtension.lowercased() {
+        guard let language = languageID(for: url), isLanguageEnabled(language) else {
+            return []
+        }
+        switch language {
         case "go":
-            guard isLanguageEnabled("go") else { return [] }
             return discoverGoRunnables(in: text, url: url)
-        case "rs":
-            guard isLanguageEnabled("rust") else { return [] }
+        case "rust":
             return discoverRustRunnables(in: text, url: url)
-        case "py":
-            guard isLanguageEnabled("python") else { return [] }
+        case "python":
             return discoverPythonRunnables(in: text, url: url)
+        case "node":
+            return discoverWebRunnables(in: text, url: url)
         default:
             return []
         }
@@ -331,6 +337,266 @@ enum DocumentRunnableDiscovery {
             }
         }
         return results
+    }
+
+    static func discoverWebRunnables(in text: String, url: URL) -> [DocumentRunnable] {
+        let fileName = url.lastPathComponent.lowercased()
+        if fileName == "package.json" {
+            return discoverWebPackageScripts(in: text)
+        }
+        let ext = url.pathExtension.lowercased()
+        guard ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"].contains(ext) else {
+            return []
+        }
+        let pathComponents = url.standardizedFileURL.pathComponents.map { $0.lowercased() }
+        let isTestFile = fileName.contains(".test.")
+            || fileName.contains(".spec.")
+            || fileName.contains(".bench.")
+            || pathComponents.dropLast().contains("__tests__")
+        if isTestFile {
+            return discoverWebTestRunnables(in: text)
+        }
+        return discoverWebEntryRunnables(in: text, fileName: fileName)
+    }
+
+    private static func discoverWebPackageScripts(in text: String) -> [DocumentRunnable] {
+        guard let root = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: []) as? [String: Any],
+              let rawScripts = root["scripts"] as? [String: Any],
+              !rawScripts.isEmpty else {
+            return []
+        }
+        let scriptLines = locatePackageJSONScriptLines(in: text)
+        let sortedScripts = rawScripts.compactMap { name, value -> (name: String, command: String)? in
+            guard let command = value as? String,
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return (name, command)
+        }.sorted { $0.name < $1.name }
+
+        return sortedScripts.map { entry in
+            let line = scriptLines[entry.name] ?? 1
+            let position = LanguageServerPosition(line: max(0, line - 1), utf16Column: 0)
+            let lowerName = entry.name.lowercased()
+            let lowerCmd = entry.command.lowercased()
+            let isTest = lowerName == "test"
+                || lowerName.hasPrefix("test:")
+                || lowerName.hasSuffix(":test")
+                || lowerCmd.contains("vitest")
+                || lowerCmd.contains("jest")
+                || lowerCmd.contains("node --test")
+                || lowerCmd.contains("bun test")
+            return DocumentRunnable(
+                id: "web:script:\(entry.name):\(line)",
+                configurationID: "npm:\(entry.name)",
+                displayName: entry.name,
+                kind: isTest ? .test : .application,
+                line: line,
+                symbolRange: LanguageServerRange(start: position, end: position)
+            )
+        }
+    }
+
+    private static func discoverWebTestRunnables(in text: String) -> [DocumentRunnable] {
+        let lines = text.components(separatedBy: .newlines)
+        var results: [DocumentRunnable] = []
+        let candidates: [(prefix: String, kind: DocumentRunnable.Kind)] = [
+            ("describe", .test),
+            ("it", .test),
+            ("test", .test),
+            ("bench", .benchmark)
+        ]
+        for (index, raw) in lines.enumerated() {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("//"), !trimmed.hasPrefix("/*"), !trimmed.hasPrefix("*") else {
+                continue
+            }
+            var normalized = trimmed
+            if normalized.hasPrefix("await ") {
+                normalized = String(normalized.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            }
+            if normalized.hasPrefix("Deno.test") {
+                normalized = String(normalized.dropFirst(5))
+            }
+            for candidate in candidates {
+                guard normalized.hasPrefix(candidate.prefix) else { continue }
+                var rest = normalized.dropFirst(candidate.prefix.count)
+                while rest.hasPrefix(".") {
+                    rest = rest.dropFirst()
+                    while let ch = rest.first, ch.isLetter || ch == "_" {
+                        rest = rest.dropFirst()
+                    }
+                }
+                rest = rest.drop(while: { $0.isWhitespace })
+                guard rest.hasPrefix("(") else { continue }
+                let afterParen = rest.dropFirst().drop(while: { $0.isWhitespace })
+                guard let name = extractWebQuotedLiteral(from: afterParen), !name.isEmpty else {
+                    continue
+                }
+                let position = LanguageServerPosition(line: index, utf16Column: 0)
+                results.append(DocumentRunnable(
+                    id: "web:\(candidate.kind.rawValue):\(name):\(index + 1)",
+                    configurationID: nil,
+                    displayName: name,
+                    kind: candidate.kind,
+                    line: index + 1,
+                    symbolRange: LanguageServerRange(start: position, end: position)
+                ))
+                break
+            }
+        }
+        return results
+    }
+
+    private static func discoverWebEntryRunnables(in text: String, fileName: String) -> [DocumentRunnable] {
+        let lines = text.components(separatedBy: .newlines)
+        if let firstLine = lines.first?.trimmingCharacters(in: .whitespaces),
+           firstLine.hasPrefix("#!"),
+           (firstLine.contains("node") || firstLine.contains("tsx") || firstLine.contains("ts-node") || firstLine.contains("bun")) {
+            let position = LanguageServerPosition(line: 0, utf16Column: 0)
+            return [DocumentRunnable(
+                id: "web:application:\(fileName):1",
+                configurationID: nil,
+                displayName: fileName,
+                kind: .application,
+                line: 1,
+                symbolRange: LanguageServerRange(start: position, end: position)
+            )]
+        }
+        let mainPrefixes = [
+            "function main(",
+            "async function main(",
+            "export function main(",
+            "export async function main(",
+            "export default function main(",
+            "export default async function main(",
+            "const main =",
+            "const main=",
+            "export const main =",
+            "export const main="
+        ]
+        for (index, raw) in lines.enumerated() {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if mainPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
+                let position = LanguageServerPosition(line: index, utf16Column: 0)
+                return [DocumentRunnable(
+                    id: "web:application:main:\(index + 1)",
+                    configurationID: nil,
+                    displayName: "main",
+                    kind: .application,
+                    line: index + 1,
+                    symbolRange: LanguageServerRange(start: position, end: position)
+                )]
+            }
+        }
+        let stem = (fileName as NSString).deletingPathExtension
+        let standardEntryStems: Set<String> = ["index", "main", "server", "app", "cli"]
+        let hasExecutableContent = lines.contains { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return !trimmed.isEmpty && !trimmed.hasPrefix("//") && !trimmed.hasPrefix("/*")
+        }
+        if standardEntryStems.contains(stem), hasExecutableContent {
+            let position = LanguageServerPosition(line: 0, utf16Column: 0)
+            return [DocumentRunnable(
+                id: "web:application:\(fileName):1",
+                configurationID: nil,
+                displayName: fileName,
+                kind: .application,
+                line: 1,
+                symbolRange: LanguageServerRange(start: position, end: position)
+            )]
+        }
+        return []
+    }
+
+    private static func extractWebQuotedLiteral(from slice: Substring) -> String? {
+        guard let quote = slice.first, quote == "\"" || quote == "'" || quote == "`" else {
+            return nil
+        }
+        var result = ""
+        var escaped = false
+        for ch in slice.dropFirst() {
+            if escaped {
+                result.append(ch)
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == quote {
+                return result
+            } else {
+                result.append(ch)
+            }
+        }
+        return nil
+    }
+
+    private static func locatePackageJSONScriptLines(in text: String) -> [String: Int] {
+        var result: [String: Int] = [:]
+        let chars = Array(text)
+        let count = chars.count
+        var index = 0
+        var line = 1
+        var depth = 0
+        var awaitingScriptsBrace = false
+        var inScriptsObject = false
+        var scriptsDepth = 0
+
+        while index < count {
+            let ch = chars[index]
+            if ch == "\n" {
+                line += 1
+                index += 1
+                continue
+            }
+            if ch == "\"" {
+                awaitingScriptsBrace = false
+                let startLine = line
+                var token = ""
+                var escaped = false
+                index += 1
+                while index < count {
+                    let c = chars[index]
+                    if c == "\n" { line += 1 }
+                    if escaped {
+                        token.append(c)
+                        escaped = false
+                    } else if c == "\\" {
+                        escaped = true
+                    } else if c == "\"" {
+                        index += 1
+                        break
+                    } else {
+                        token.append(c)
+                    }
+                    index += 1
+                }
+                var lookahead = index
+                while lookahead < count, chars[lookahead].isWhitespace { lookahead += 1 }
+                if lookahead < count, chars[lookahead] == ":" {
+                    if !inScriptsObject, depth == 1, token == "scripts" {
+                        awaitingScriptsBrace = true
+                    } else if inScriptsObject, depth == scriptsDepth, result[token] == nil {
+                        result[token] = startLine
+                    }
+                }
+                continue
+            }
+            if ch == "{" {
+                depth += 1
+                if awaitingScriptsBrace {
+                    inScriptsObject = true
+                    scriptsDepth = depth
+                    awaitingScriptsBrace = false
+                }
+            } else if ch == "}" {
+                depth -= 1
+                if inScriptsObject, depth < scriptsDepth { break }
+            } else if awaitingScriptsBrace, !ch.isWhitespace, ch != ":" {
+                awaitingScriptsBrace = false
+            }
+            index += 1
+        }
+        return result
     }
 
     private static func rustAttributeRunnableKind(_ trimmed: String) -> DocumentRunnable.Kind? {

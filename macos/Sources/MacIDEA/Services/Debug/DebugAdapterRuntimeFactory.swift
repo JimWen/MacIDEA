@@ -78,7 +78,7 @@ final class DebugAdapterRuntimeFactory {
             transport: transportFactory(
                 executableURL,
                 arguments,
-                enrichedEnvironment(for: descriptor.id)
+                enrichedEnvironment(for: descriptor.id, executableURL: executableURL)
             )
         )
     }
@@ -100,8 +100,9 @@ final class DebugAdapterRuntimeFactory {
             guard let executableURL = launch.executableNames.lazy.compactMap({
                 self.runtimeService.executableOnPath($0)
             }).first else { return nil }
-            let transport = nodeTransportFactory?(executableURL, environment)
-                ?? transportFactory(executableURL, launch.arguments, environment)
+            let nodeEnvironment = enrichedEnvironment(for: languageID, executableURL: executableURL)
+            let transport = nodeTransportFactory?(executableURL, nodeEnvironment)
+                ?? transportFactory(executableURL, launch.arguments, nodeEnvironment)
             return DebugAdapterProtocolSession(adapterID: launch.adapterID, transport: transport)
         case .stdio:
             let direct = launch.executableNames.lazy.compactMap { name in
@@ -115,14 +116,32 @@ final class DebugAdapterRuntimeFactory {
             guard let (executableURL, arguments) = direct ?? fallback else { return nil }
             return DebugAdapterProtocolSession(
                 adapterID: launch.adapterID,
-                transport: transportFactory(executableURL, arguments, environment)
+                transport: transportFactory(
+                    executableURL,
+                    arguments,
+                    enrichedEnvironment(for: languageID, executableURL: executableURL)
+                )
             )
         }
     }
 
     /// Ensures toolchains spawned by adapters (for example `go` invoked by `dlv dap`
-    /// from a Finder-launched app) appear ahead of system PATH.
-    private func enrichedEnvironment(for languageID: String) -> [String: String] {
+    /// or `node` invoked by `js-debug-dap` from a Finder-launched app) appear on PATH.
+    private func enrichedEnvironment(
+        for languageID: String,
+        executableURL: URL? = nil
+    ) -> [String: String] {
+        if languageID == "node" {
+            if let executableURL {
+                return runtimeService.processEnvironment(
+                    forExecutable: executableURL,
+                    companionCommands: ["node"]
+                )
+            }
+            if let nodeExecutable = runtimeService.executableOnPath("node") {
+                return runtimeService.processEnvironment(forExecutable: nodeExecutable)
+            }
+        }
         var environment = runtimeService.processEnvironment()
         if languageID == "go",
            let goExecutable = runtimeService.executableOnPath("go") {

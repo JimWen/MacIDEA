@@ -343,10 +343,14 @@ extension AppModel {
     /// Resolve an editor gutter entry against the active language test runner or
     /// generated project inventory before launching.
     func runDocumentRunnable(_ runnable: DocumentRunnable, in fileURL: URL, debug: Bool) {
-        if runnable.kind != .application {
+        let isPackageManifest = fileURL.lastPathComponent.lowercased() == "package.json"
+        if !isPackageManifest && runnable.kind != .application {
             guard let providerID = languageProviderID(for: fileURL) else { return }
+            let identifier = (providerID == "node" && runnable.kind == .benchmark)
+                ? "bench:\(runnable.displayName)"
+                : runnable.displayName
             let scope = LanguageTestScope.testCase(
-                identifier: runnable.displayName,
+                identifier: identifier,
                 fileURL: fileURL.standardizedFileURL
             )
             if debug {
@@ -364,28 +368,46 @@ extension AppModel {
                 showNotification("运行配置仍在生成，请稍后重试。", severity: .warning, title: runnable.displayName)
                 return
             }
-            let applicationExecution: RunConfigurationExecution = .application
-            let fileDirectoryPath = fileURL.deletingLastPathComponent().standardizedFileURL.path
-            let configuration = feature.configurations.first {
-                $0.name == runnable.displayName
-                    && $0.execution == applicationExecution
-                    && ($0.modulePath == nil || fileURL.path.contains($0.modulePath ?? ""))
-            } ?? feature.configurations.first {
-                $0.name == runnable.displayName && $0.execution == applicationExecution
-            } ?? feature.configurations.first { config in
-                guard config.execution == applicationExecution,
-                      config.kind.languageID == self.languageProviderID(for: fileURL) else {
-                    return false
+            let configuration: RunConfiguration?
+            if isPackageManifest {
+                configuration = Self.matchingPackageScriptConfiguration(
+                    in: feature.configurations,
+                    scriptName: runnable.displayName,
+                    manifestURL: fileURL,
+                    workspaceURL: identity.url
+                )
+                if configuration == nil && runnable.kind == .test {
+                    if debug {
+                        debugTest(providerID: "node", scope: .workspace)
+                    } else {
+                        runTest(providerID: "node", scope: .workspace)
+                    }
+                    return
                 }
-                guard let modulePath = config.modulePath, !modulePath.isEmpty else {
-                    return fileDirectoryPath == identity.url.standardizedFileURL.path
-                }
-                let configDirectory = identity.url
-                    .appendingPathComponent(modulePath, isDirectory: true)
-                    .standardizedFileURL.path
-                return fileDirectoryPath == configDirectory
-                    || fileDirectoryPath.hasPrefix(configDirectory + "/")
-            } ?? feature.configurations.first(where: \.usesCurrentEditorFile)
+            } else {
+                let applicationExecution: RunConfigurationExecution = .application
+                let fileDirectoryPath = fileURL.deletingLastPathComponent().standardizedFileURL.path
+                configuration = feature.configurations.first {
+                    $0.name == runnable.displayName
+                        && $0.execution == applicationExecution
+                        && ($0.modulePath == nil || fileURL.path.contains($0.modulePath ?? ""))
+                } ?? feature.configurations.first {
+                    $0.name == runnable.displayName && $0.execution == applicationExecution
+                } ?? feature.configurations.first { config in
+                    guard config.execution == applicationExecution,
+                          config.kind.languageID == self.languageProviderID(for: fileURL) else {
+                        return false
+                    }
+                    guard let modulePath = config.modulePath, !modulePath.isEmpty else {
+                        return fileDirectoryPath == identity.url.standardizedFileURL.path
+                    }
+                    let configDirectory = identity.url
+                        .appendingPathComponent(modulePath, isDirectory: true)
+                        .standardizedFileURL.path
+                    return fileDirectoryPath == configDirectory
+                        || fileDirectoryPath.hasPrefix(configDirectory + "/")
+                } ?? feature.configurations.first(where: \.usesCurrentEditorFile)
+            }
             guard let configuration else {
                 showNotification("未找到该入口的运行配置，请先重新生成运行配置。", severity: .error, title: runnable.displayName)
                 return
@@ -412,6 +434,7 @@ extension AppModel {
     }
 
     func modifyDocumentRunnable(_ runnable: DocumentRunnable, in fileURL: URL) {
+        let isPackageManifest = fileURL.lastPathComponent.lowercased() == "package.json"
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard let identity = currentWorkspaceIdentity else { return }
@@ -420,16 +443,57 @@ extension AppModel {
                 showNotification("运行配置仍在生成，请稍后重试。", severity: .warning, title: runnable.displayName)
                 return
             }
-            let applicationExecution: RunConfigurationExecution = .application
-            guard let configuration = feature.configurations.first(where: {
-                $0.name == runnable.displayName && $0.execution == applicationExecution
-            }) else {
+            let configuration: RunConfiguration?
+            if isPackageManifest {
+                configuration = Self.matchingPackageScriptConfiguration(
+                    in: feature.configurations,
+                    scriptName: runnable.displayName,
+                    manifestURL: fileURL,
+                    workspaceURL: identity.url
+                )
+            } else {
+                let applicationExecution: RunConfigurationExecution = .application
+                configuration = feature.configurations.first(where: {
+                    $0.name == runnable.displayName && $0.execution == applicationExecution
+                })
+            }
+            guard let configuration else {
                 showNotification("未找到该入口的运行配置，请先重新生成运行配置。", severity: .error, title: runnable.displayName)
                 return
             }
             selectRunConfiguration(configuration)
             showRunConfigurationEditor()
         }
+    }
+
+    private static func matchingPackageScriptConfiguration(
+        in configurations: [RunConfiguration],
+        scriptName: String,
+        manifestURL: URL,
+        workspaceURL: URL
+    ) -> RunConfiguration? {
+        let manifestDirectory = manifestURL.deletingLastPathComponent().standardizedFileURL.path
+        let rootDirectory = workspaceURL.standardizedFileURL.path
+        let npmConfigurations = configurations.filter { $0.kind.providerID == "npm" }
+
+        func matchesDirectory(_ config: RunConfiguration) -> Bool {
+            guard let modulePath = config.modulePath, !modulePath.isEmpty, modulePath != "." else {
+                return manifestDirectory == rootDirectory
+            }
+            let configDirectory = workspaceURL
+                .appendingPathComponent(modulePath, isDirectory: true)
+                .standardizedFileURL.path
+            return configDirectory == manifestDirectory
+        }
+
+        func matchesScriptName(_ config: RunConfiguration) -> Bool {
+            config.name == scriptName
+                || config.name.hasSuffix(": \(scriptName)")
+                || config.name.hasSuffix("/\(scriptName)")
+        }
+
+        return npmConfigurations.first(where: { matchesDirectory($0) && matchesScriptName($0) })
+            ?? npmConfigurations.first(where: matchesScriptName)
     }
 
     func openRunConfiguration(relativePath: String?) {
@@ -1322,7 +1386,7 @@ extension AppModel {
     func debugTest(providerID: String, scope: LanguageTestScope) {
         guard let workspaceURL else { return }
         if providerID != "java" {
-            guard ["go", "rust", "python"].contains(providerID) else {
+            guard ["go", "rust", "python", "node"].contains(providerID) else {
                 showNotification("Test debugging is not supported for \(providerID) yet")
                 return
             }
@@ -1436,10 +1500,21 @@ extension AppModel {
                   let genericDebugFeature = await activateDebugModule()?.genericFeature,
                   isCurrentWorkspace(identity),
                   !Task.isCancelled else { return }
-            guard await activateLanguageDebugExtensionIfNeeded(for: fileURL, debugFeature: genericDebugFeature),
+            let debugExtensionReady: Bool
+            if let ownership = services.pluginCatalog.languageSupport(for: fileURL)
+                ?? services.pluginCatalog.languageSupports[providerID] {
+                debugExtensionReady = await activateLanguageDebugExtension(
+                    ownership.declaration,
+                    debugFeature: genericDebugFeature
+                )
+            } else {
+                debugExtensionReady = true
+            }
+            guard debugExtensionReady,
                   isCurrentWorkspace(identity),
                   !Task.isCancelled else { return }
-            guard let provider = languageProviderCatalog.provider(for: fileURL),
+            guard let provider = languageProviderCatalog.provider(for: fileURL)
+                ?? languageProviderCatalog.descriptors.first(where: { $0.id == providerID }),
                   provider.capabilities.contains(.debugAdapter) else {
                 showNotification("Debug support is not available for \(fileURL.lastPathComponent)")
                 isDebugVisible = true

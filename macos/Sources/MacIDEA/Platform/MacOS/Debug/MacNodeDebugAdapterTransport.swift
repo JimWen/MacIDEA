@@ -49,17 +49,53 @@ struct MacJavaScriptDebugAdapterLocator {
             return ServerDebugAdapterProcessLaunch(
                 executableURL: nodeExecutableURL,
                 arguments: [script.path, "0", "127.0.0.1"],
-                environment: environment
+                environment: enrichedEnvironment(
+                    for: nodeExecutableURL,
+                    nodeExecutableURL: nodeExecutableURL
+                )
             )
         }
         if let command = executableOnPath("js-debug-dap") {
             return ServerDebugAdapterProcessLaunch(
                 executableURL: command,
                 arguments: ["0", "127.0.0.1"],
-                environment: environment
+                environment: enrichedEnvironment(
+                    for: command,
+                    nodeExecutableURL: nodeExecutableURL
+                )
             )
         }
         throw LocatorError.adapterNotFound
+    }
+
+    private func enrichedEnvironment(
+        for executableURL: URL,
+        nodeExecutableURL: URL
+    ) -> [String: String] {
+        var result = environment
+        let executableDirectory = executableURL.standardizedFileURL.deletingLastPathComponent()
+        let executableDirPath = executableDirectory.path
+        let nodeDirPath = nodeExecutableURL.standardizedFileURL.deletingLastPathComponent().path
+        let existingEntries = (result["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var seen = Set(existingEntries)
+        var prefix: [String] = []
+        if !executableDirPath.isEmpty && seen.insert(executableDirPath).inserted {
+            prefix.append(executableDirPath)
+        }
+        var suffix: [String] = []
+        let siblingNode = executableDirectory.appendingPathComponent("node")
+        if !fileExists(siblingNode),
+           !nodeDirPath.isEmpty,
+           seen.insert(nodeDirPath).inserted {
+            suffix.append(nodeDirPath)
+        }
+        if !prefix.isEmpty || !suffix.isEmpty {
+            result["PATH"] = (prefix + existingEntries + suffix).joined(separator: ":")
+        }
+        return result
     }
 
     private func configuredPath(_ path: String, relativeTo rootURL: URL) -> URL? {

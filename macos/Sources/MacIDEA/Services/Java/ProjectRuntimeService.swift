@@ -277,6 +277,53 @@ final class ProjectRuntimeService: ObservableObject {
         return environment.merging(overrides) { _, override in override }
     }
 
+    /// Returns a child process environment with `executableURL`'s bin directory prepended
+    /// to `PATH` when absent, and any required companion tool directories (such as `node`
+    /// for env-shebang wrappers) appended as a fallback so they never shadow a runtime
+    /// already selected by `executableURL` or `PATH`.
+    func processEnvironment(
+        forExecutable executableURL: URL,
+        companionCommands: [String] = [],
+        projectURL explicitProjectURL: URL? = nil,
+        searchDirectoryURL: URL? = nil,
+        overrides: [String: String] = [:]
+    ) -> [String: String] {
+        var environment = processEnvironment(overrides: overrides)
+        let executableDirectory = executableURL.standardizedFileURL.deletingLastPathComponent().path
+        let existingEntries = (environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var seen = Set(existingEntries)
+        var prefix: [String] = []
+        if !executableDirectory.isEmpty && seen.insert(executableDirectory).inserted {
+            prefix.append(executableDirectory)
+        }
+        var suffix: [String] = []
+        for companion in companionCommands {
+            let siblingURL = executableURL.standardizedFileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(companion)
+            if runtimeLocator.isExecutable(at: siblingURL) {
+                continue
+            }
+            if let companionURL = executableOnPath(
+                companion,
+                projectURL: explicitProjectURL,
+                searchDirectoryURL: searchDirectoryURL
+            ) {
+                let companionDirectory = companionURL.standardizedFileURL.deletingLastPathComponent().path
+                if !companionDirectory.isEmpty && seen.insert(companionDirectory).inserted {
+                    suffix.append(companionDirectory)
+                }
+            }
+        }
+        if !prefix.isEmpty || !suffix.isEmpty {
+            environment["PATH"] = (prefix + existingEntries + suffix).joined(separator: ":")
+        }
+        return environment
+    }
+
     func customExecutablePath(for command: String) -> String? { executableOverrides[command] }
     func customEnvironmentValue(for key: String) -> String? { environmentOverrides[key] }
     var customEnvironmentOverrides: [String: String] { environmentOverrides }
@@ -345,11 +392,20 @@ final class ProjectRuntimeService: ObservableObject {
     /// the locator fallback keeps existing non-platform implementations fully
     /// compatible.
     func executableCandidates(_ command: String) -> [RuntimeToolCandidate] {
+        executableCandidates(command, projectURL: nil, searchDirectoryURL: nil)
+    }
+
+    func executableCandidates(
+        _ command: String,
+        projectURL explicitProjectURL: URL?,
+        searchDirectoryURL: URL?
+    ) -> [RuntimeToolCandidate] {
         guard !command.isEmpty, !command.contains("/") else { return [] }
         let environment = processEnvironment()
         let discovered = toolDiscovery.candidates(
             for: command,
-            projectURL: projectURL,
+            projectURL: explicitProjectURL ?? projectURL,
+            searchDirectoryURL: searchDirectoryURL,
             environment: environment
         )
         var candidates: [RuntimeToolCandidate] = []
@@ -420,6 +476,18 @@ final class ProjectRuntimeService: ObservableObject {
     /// when no candidate is executable.
     func executableOnPath(_ command: String) -> URL? {
         executableCandidates(command).first?.executableURL
+    }
+
+    func executableOnPath(
+        _ command: String,
+        projectURL explicitProjectURL: URL?,
+        searchDirectoryURL: URL?
+    ) -> URL? {
+        executableCandidates(
+            command,
+            projectURL: explicitProjectURL,
+            searchDirectoryURL: searchDirectoryURL
+        ).first?.executableURL
     }
 
     func executableURL(at path: String) -> URL? {

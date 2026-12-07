@@ -3,6 +3,7 @@ import MacIDEAApplicationKernel
 import MacIDEACoreContracts
 import MacIDEALanguageExtensionSupport
 import MacIDEAModuleAPI
+import MacIDEAWebSupportModule
 import Testing
 @testable import MacIDEA
 
@@ -108,7 +109,8 @@ struct AIAgentMarkdownAndPluginIsolationTests {
         let cases: [(folder: String, expectedProfile: LanguageSyntaxProfile)] = [
             ("GoSupport", .go),
             ("RustSupport", .rust),
-            ("PythonSupport", .python)
+            ("PythonSupport", .python),
+            ("WebSupport", WebSyntaxProfiles.node)
         ]
 
         let decoder = JSONDecoder()

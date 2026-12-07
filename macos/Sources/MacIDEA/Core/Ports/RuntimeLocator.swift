@@ -35,11 +35,29 @@ protocol RuntimeToolDiscovery: Sendable {
         environment: [String: String]
     ) -> [RuntimeToolCandidate]
 
+    func candidates(
+        for command: String,
+        projectURL: URL?,
+        searchDirectoryURL: URL?,
+        environment: [String: String]
+    ) -> [RuntimeToolCandidate]
+
     func guidance(
         for command: String,
         projectURL: URL?,
         environment: [String: String]
     ) -> RuntimeToolGuidance
+}
+
+extension RuntimeToolDiscovery {
+    func candidates(
+        for command: String,
+        projectURL: URL?,
+        searchDirectoryURL _: URL?,
+        environment: [String: String]
+    ) -> [RuntimeToolCandidate] {
+        candidates(for: command, projectURL: projectURL, environment: environment)
+    }
 }
 
 /// Safe no-op default used by non-platform composition roots.  The core

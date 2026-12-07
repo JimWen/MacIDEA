@@ -172,6 +172,12 @@ package final class LanguageToolingSessionManager: ObservableObject,
             initializationOptions: (provider as? any LanguageServerInitializationOptionsProviding)?.initializationOptions
                 ?? base?.languageServerLaunch?.initializationOptions
         )
+        var mergedLanguageIdentifiersByExtension = base?.languageIdentifiersByExtension ?? [:]
+        if let docIDProvider = provider as? any LanguageServerDocumentLanguageIdentifiersProviding {
+            for (ext, langID) in docIDProvider.languageIdentifiersByExtension {
+                mergedLanguageIdentifiersByExtension[ext.lowercased()] = langID
+            }
+        }
         let descriptor = LanguageProviderDescriptor(
             id: support.id,
             displayName: configuration.displayName,
@@ -181,7 +187,7 @@ package final class LanguageToolingSessionManager: ObservableObject,
             capabilities: (base?.capabilities ?? []).union(.languageServer),
             activationPolicy: base?.activationPolicy ?? .onDemand,
             languageIdentifier: configuration.languageIdentifier,
-            languageIdentifiersByExtension: base?.languageIdentifiersByExtension ?? [:],
+            languageIdentifiersByExtension: mergedLanguageIdentifiersByExtension,
             languageIdentifiersByFileName: base?.languageIdentifiersByFileName ?? [:],
             languageServerLaunch: launch,
             languageServerInstallation: base?.languageServerInstallation
@@ -288,20 +294,22 @@ package final class LanguageToolingSessionManager: ObservableObject,
             rootURL: normalizedRoot,
             operationID: nil
         )
+        let documentLanguageID = resolvedSynchronizationLanguageID(
+            for: fileURL,
+            descriptor: descriptor
+        )
         if let incremental = session as? LanguageServerRuntimeSession {
             try incremental.synchronize(
                 fileURL: fileURL,
                 text: text,
-                languageID: extensionLanguageIdentifiers[descriptor.id]
-                    ?? descriptor.languageIdentifier(for: fileURL),
+                languageID: documentLanguageID,
                 changes: changes
             )
         } else {
             try session.synchronize(
                 fileURL: fileURL,
                 text: text,
-                languageID: extensionLanguageIdentifiers[descriptor.id]
-                    ?? descriptor.languageIdentifier(for: fileURL)
+                languageID: documentLanguageID
             )
         }
     }
@@ -342,8 +350,24 @@ package final class LanguageToolingSessionManager: ObservableObject,
             throw unavailableLanguageServerError(for: fileURL)
         }
         try session.synchronize(fileURL: fileURL, text: text,
-                                languageID: extensionLanguageIdentifiers[token.providerID]
-                                    ?? descriptor.languageIdentifier(for: fileURL))
+                                languageID: resolvedSynchronizationLanguageID(
+                                    for: fileURL,
+                                    descriptor: descriptor
+                                ))
+    }
+
+    private func resolvedSynchronizationLanguageID(
+        for fileURL: URL,
+        descriptor: LanguageProviderDescriptor
+    ) -> String {
+        let fileName = fileURL.lastPathComponent.lowercased()
+        let extensionName = fileURL.pathExtension.lowercased()
+        if let specific = descriptor.languageIdentifiersByFileName[fileName]
+            ?? descriptor.languageIdentifiersByExtension[extensionName] {
+            return specific
+        }
+        return extensionLanguageIdentifiers[descriptor.id]
+            ?? descriptor.languageIdentifier(for: fileURL)
     }
 
     /// Starts one workspace-owned session without opening a document.

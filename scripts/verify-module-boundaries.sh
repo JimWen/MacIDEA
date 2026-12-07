@@ -396,7 +396,7 @@ if awk '
     in_exec && /name:/ { in_exec = 0 }
     in_macidea { print }
     in_macidea && /path: "macos\/Sources\/MacIDEA"/ { exit }
-' Package.swift | rg -q 'MacIDEA(Go|Rust|Python|HTTP)SupportModule'; then
+' Package.swift | rg -q 'MacIDEA(Go|Rust|Python|HTTP|Web)SupportModule'; then
     print -u2 "Executable target MacIDEA must not statically link official plugin bundles"
     exit 1
 fi

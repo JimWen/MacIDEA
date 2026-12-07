@@ -99,8 +99,13 @@ package final class StdioLanguageProviderRuntime: LanguageProviderRuntime {
             runtimeUnavailableMessage = message
             return nil
         }
-        var environment = runtimeService.languageToolProcessEnvironment()
-        environment.merge(languageServerLaunch.environment) { _, configured in configured }
+        let environment = LanguageServerLaunchEnvironment.enriched(
+            base: runtimeService.languageToolProcessEnvironment(),
+            launchEnvironment: languageServerLaunch.environment,
+            executableURL: executableURL,
+            providerID: descriptor.id,
+            runtimeService: runtimeService
+        )
         return LanguageServerRuntimeSession(
             providerID: descriptor.id,
             executableURL: executableURL,
@@ -193,5 +198,52 @@ package final class StdioLanguageProviderRuntimeFactory: LanguageProviderRuntime
             processRegistry: processRegistry,
             moduleID: ownerModuleID
         )
+    }
+}
+
+/// Shared launch & validation environment enrichment for stdio language servers so
+/// both `--version` probing and server startup resolve wrapper runtimes consistently.
+@MainActor
+package enum LanguageServerLaunchEnvironment {
+    package static func enriched(
+        base: [String: String],
+        launchEnvironment: [String: String] = [:],
+        executableURL: URL,
+        providerID: String,
+        runtimeService: any LanguageToolRuntimePort
+    ) -> [String: String] {
+        var environment = base
+        environment.merge(launchEnvironment) { _, configured in configured }
+        let executableDirectory = executableURL.standardizedFileURL.deletingLastPathComponent().path
+        let existingPathEntries = (environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var seenPathEntries = Set(existingPathEntries)
+        var pathPrefix: [String] = []
+        if !executableDirectory.isEmpty && seenPathEntries.insert(executableDirectory).inserted {
+            pathPrefix.append(executableDirectory)
+        }
+        // Append the discovered `node` runtime directory only as a fallback when no
+        // sibling `node` exists beside the selected wrapper and the directory is not
+        // already in `PATH`, so a fallback manager never overrides a user-selected Node.
+        var pathSuffix: [String] = []
+        if providerID == "node" || providerID == "html" || providerID == "css" {
+            let siblingNodePath = executableURL.standardizedFileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("node")
+                .path
+            let hasSiblingNode = runtimeService.executableURL(at: siblingNodePath) != nil
+            if !hasSiblingNode, let nodeURL = runtimeService.executableOnPath("node") {
+                let nodeDirectory = nodeURL.standardizedFileURL.deletingLastPathComponent().path
+                if !nodeDirectory.isEmpty && seenPathEntries.insert(nodeDirectory).inserted {
+                    pathSuffix.append(nodeDirectory)
+                }
+            }
+        }
+        if !pathPrefix.isEmpty || !pathSuffix.isEmpty {
+            environment["PATH"] = (pathPrefix + existingPathEntries + pathSuffix).joined(separator: ":")
+        }
+        return environment
     }
 }

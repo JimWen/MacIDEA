@@ -25,6 +25,20 @@ struct MacRuntimeToolDiscovery: RuntimeToolDiscovery {
         projectURL: URL?,
         environment: [String: String]
     ) -> [RuntimeToolCandidate] {
+        candidates(
+            for: command,
+            projectURL: projectURL,
+            searchDirectoryURL: nil,
+            environment: environment
+        )
+    }
+
+    func candidates(
+        for command: String,
+        projectURL: URL?,
+        searchDirectoryURL: URL?,
+        environment: [String: String]
+    ) -> [RuntimeToolCandidate] {
         guard !command.isEmpty, !command.contains("/") else { return [] }
         var result: [RuntimeToolCandidate] = []
         var seen = Set<String>()
@@ -66,6 +80,22 @@ struct MacRuntimeToolDiscovery: RuntimeToolDiscovery {
                         root.appendingPathComponent("\(relativeVenv)/bin/\(command)"),
                         source: .project,
                         detail: "\(relativeVenv)/bin/\(command)"
+                    )
+                }
+            }
+            if shouldSearchNodeUserBin(for: command) {
+                for directory in nodeProjectSearchDirectories(
+                    projectRoot: root,
+                    searchDirectoryURL: searchDirectoryURL
+                ) {
+                    let relativeDir = relativePath(of: directory, inside: root)
+                    let detail = relativeDir.isEmpty
+                        ? "node_modules/.bin/\(command)"
+                        : "\(relativeDir)/node_modules/.bin/\(command)"
+                    add(
+                        directory.appendingPathComponent("node_modules/.bin/\(command)"),
+                        source: .project,
+                        detail: detail
                     )
                 }
             }
@@ -145,6 +175,16 @@ struct MacRuntimeToolDiscovery: RuntimeToolDiscovery {
             }
         }
 
+        if shouldSearchNodeUserBin(for: command) {
+            for entry in nodeManagerBinDirectories(environment: environment) {
+                add(
+                    entry.directory.appendingPathComponent(command),
+                    source: .environment,
+                    detail: entry.detail
+                )
+            }
+        }
+
         let standardUserBin = homeDirectoryURL.appendingPathComponent(".local/bin")
         add(
             standardUserBin.appendingPathComponent(command),
@@ -216,12 +256,16 @@ struct MacRuntimeToolDiscovery: RuntimeToolDiscovery {
                 summary: "Python tooling (\(command)) was not found.",
                 recovery: "Select a Python interpreter or virtual environment, install the provider there, and ensure its bin directory is on PATH."
             )
-        case "node", "npm", "npx", "tsx", "ts-node":
+        case "node", "npm", "pnpm", "yarn", "bun", "bunx", "npx", "tsc", "tsx", "ts-node",
+             "vitest", "jest", "js-debug-dap",
+             "typescript-language-server", "vtsls",
+             "vscode-html-language-server", "vscode-css-language-server",
+             "prettier", "biome", "eslint":
             return RuntimeToolGuidance(
                 command: command,
-                displayName: "Node.js toolchain",
-                summary: "Node.js tooling (\(command)) was not found.",
-                recovery: "Install Node.js and the required npm package, then restart MacIDEA or add the Node bin directory to PATH."
+                displayName: "Node.js / Web toolchain",
+                summary: "Node.js / Web tooling (\(command)) was not found.",
+                recovery: "Install Node.js (or NVM/fnm/Volta/Bun) and the required package, then restart MacIDEA or add its bin directory to PATH."
             )
         case "cargo", "rustc", "lldb-dap":
             return RuntimeToolGuidance(
@@ -322,6 +366,207 @@ struct MacRuntimeToolDiscovery: RuntimeToolDiscovery {
         default:
             return false
         }
+    }
+
+    private func shouldSearchNodeUserBin(for command: String) -> Bool {
+        switch command {
+        case "node", "npm", "pnpm", "yarn", "bun", "bunx", "npx", "tsc", "tsx", "ts-node",
+             "vitest", "jest", "js-debug-dap",
+             "typescript-language-server", "vtsls",
+             "vscode-html-language-server", "vscode-css-language-server",
+             "prettier", "biome", "eslint":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Node version managers (NVM, fnm, Volta, Bun) install binaries outside launchd's
+    /// default GUI PATH. Enumerate them deterministically with newest semver first.
+    private func nodeManagerBinDirectories(
+        environment: [String: String]
+    ) -> [(directory: URL, detail: String)] {
+        var directories: [(URL, String)] = []
+        let nvmRoot: URL
+        if let configuredNVM = configuredURL(environment["NVM_DIR"] ?? "", projectURL: nil) {
+            nvmRoot = configuredNVM.appendingPathComponent("versions/node", isDirectory: true)
+        } else {
+            nvmRoot = homeDirectoryURL.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        }
+        for versionURL in sortedVersionDirectories(at: nvmRoot) {
+            directories.append((
+                versionURL.appendingPathComponent("bin", isDirectory: true),
+                "NVM \(versionURL.lastPathComponent)"
+            ))
+        }
+
+        var fnmRoots: [URL] = []
+        if let configuredFNM = configuredURL(environment["FNM_DIR"] ?? "", projectURL: nil) {
+            fnmRoots.append(configuredFNM.appendingPathComponent("node-versions", isDirectory: true))
+        }
+        fnmRoots.append(homeDirectoryURL.appendingPathComponent(".fnm/node-versions", isDirectory: true))
+        fnmRoots.append(homeDirectoryURL.appendingPathComponent(".local/share/fnm/node-versions", isDirectory: true))
+        fnmRoots.append(homeDirectoryURL.appendingPathComponent("Library/Application Support/fnm/node-versions", isDirectory: true))
+        for fnmRoot in fnmRoots {
+            for versionURL in sortedVersionDirectories(at: fnmRoot) {
+                directories.append((
+                    versionURL.appendingPathComponent("installation/bin", isDirectory: true),
+                    "fnm \(versionURL.lastPathComponent)"
+                ))
+            }
+        }
+
+        let voltaRoot = configuredURL(environment["VOLTA_HOME"] ?? "", projectURL: nil)
+            ?? homeDirectoryURL.appendingPathComponent(".volta", isDirectory: true)
+        directories.append((voltaRoot.appendingPathComponent("bin", isDirectory: true), "Volta"))
+
+        let bunRoot = configuredURL(environment["BUN_INSTALL"] ?? "", projectURL: nil)
+            ?? homeDirectoryURL.appendingPathComponent(".bun", isDirectory: true)
+        directories.append((bunRoot.appendingPathComponent("bin", isDirectory: true), "Bun"))
+
+        return directories
+    }
+
+    private func sortedVersionDirectories(at root: URL) -> [URL] {
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return entries.sorted { lhs, rhs in
+            let left = parseSemver(lhs.lastPathComponent)
+            let right = parseSemver(rhs.lastPathComponent)
+            if left != right { return left > right }
+            return lhs.lastPathComponent > rhs.lastPathComponent
+        }
+    }
+
+    private func parseSemver(_ name: String) -> (Int, Int, Int) {
+        let stripped = name.hasPrefix("v") || name.hasPrefix("V") ? String(name.dropFirst()) : name
+        let core = stripped.split(separator: "-", maxSplits: 1).first.map(String.init) ?? stripped
+        let parts = core.split(separator: ".").compactMap { Int($0) }
+        return (
+            parts.indices.contains(0) ? parts[0] : -1,
+            parts.indices.contains(1) ? parts[1] : -1,
+            parts.indices.contains(2) ? parts[2] : -1
+        )
+    }
+
+    /// Walks ancestor directories from `searchDirectoryURL` up to `projectRoot`
+    /// without escaping the workspace, so monorepo packages (e.g. `packages/foo`)
+    /// resolve their own `node_modules/.bin` before workspace-root or global tools.
+    /// When no `searchDirectoryURL` is provided (for example workspace-level LSP
+    /// discovery), checks `projectRoot` first and then performs a bounded depth-2
+    /// scan of non-hidden workspace subdirectories.
+    private func nodeProjectSearchDirectories(
+        projectRoot: URL,
+        searchDirectoryURL: URL?
+    ) -> [URL] {
+        let root = projectRoot.standardizedFileURL
+        guard let searchDirectoryURL else {
+            return [root] + boundedNestedPackageDirectories(under: root)
+        }
+
+        let candidate = searchDirectoryURL.standardizedFileURL
+        let effectiveRoot: URL
+        var current: URL
+        if candidate.path == root.path || candidate.path.hasPrefix(root.path + "/") {
+            effectiveRoot = root
+            current = candidate
+        } else {
+            let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+            let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
+            guard resolvedCandidate.path == resolvedRoot.path
+                || resolvedCandidate.path.hasPrefix(resolvedRoot.path + "/") else {
+                return [root] + boundedNestedPackageDirectories(under: root)
+            }
+            effectiveRoot = resolvedRoot
+            current = resolvedCandidate
+        }
+
+        var directories: [URL] = []
+        var seen = Set<String>()
+        var remainingSteps = 64
+        while remainingSteps > 0 {
+            remainingSteps -= 1
+            if seen.insert(current.path).inserted {
+                directories.append(current)
+            }
+            if current.path == effectiveRoot.path {
+                break
+            }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            if parent.path == current.path || (!parent.path.hasPrefix(effectiveRoot.path + "/") && parent.path != effectiveRoot.path) {
+                break
+            }
+            current = parent
+        }
+        if seen.insert(effectiveRoot.path).inserted {
+            directories.append(effectiveRoot)
+        }
+        return directories
+    }
+
+    private func boundedNestedPackageDirectories(under projectRoot: URL) -> [URL] {
+        let skippedNames: Set<String> = [
+            "node_modules", ".git", ".build", ".swiftpm", "build", "dist", "out",
+            "target", "vendor", "Pods", "DerivedData", "coverage", "__pycache__"
+        ]
+        let maxDirectories = 64
+        var result: [URL] = []
+
+        func childDirectories(of directory: URL) -> [URL] {
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return []
+            }
+            return entries
+                .filter { url in
+                    let name = url.lastPathComponent
+                    guard !name.hasPrefix("."), !skippedNames.contains(name) else { return false }
+                    guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                          values.isDirectory == true,
+                          values.isSymbolicLink != true else {
+                        return false
+                    }
+                    return true
+                }
+                .map(\.standardizedFileURL)
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+
+        let depthOne = childDirectories(of: projectRoot)
+        for first in depthOne {
+            guard result.count < maxDirectories else { return result }
+            result.append(first)
+        }
+        for first in depthOne {
+            guard result.count < maxDirectories else { return result }
+            for second in childDirectories(of: first) {
+                guard result.count < maxDirectories else { return result }
+                result.append(second)
+            }
+        }
+        return result
+    }
+
+    private func relativePath(of directory: URL, inside root: URL) -> String {
+        let dirPath = directory.standardizedFileURL.path
+        let rootPath = root.standardizedFileURL.path
+        if dirPath == rootPath { return "" }
+        if dirPath.hasPrefix(rootPath + "/") {
+            return String(dirPath.dropFirst(rootPath.count + 1))
+        }
+        let resolvedDirPath = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedRootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        if resolvedDirPath == resolvedRootPath { return "" }
+        if resolvedDirPath.hasPrefix(resolvedRootPath + "/") {
+            return String(resolvedDirPath.dropFirst(resolvedRootPath.count + 1))
+        }
+        return ""
     }
 
     /// rustup installs its proxies into `$CARGO_HOME/bin`, which defaults to

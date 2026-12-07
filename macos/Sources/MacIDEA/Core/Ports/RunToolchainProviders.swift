@@ -23,6 +23,13 @@ protocol RunToolchainProvider: AnyObject {
         runtimeService: ProjectRuntimeService
     ) throws -> ResolvedRunToolchain
 
+    func resolve(
+        projectURL: URL,
+        searchDirectoryURL: URL?,
+        options: RunOptions,
+        runtimeService: ProjectRuntimeService
+    ) throws -> ResolvedRunToolchain
+
     func candidates(
         projectURL: URL,
         runtimeService: ProjectRuntimeService
@@ -31,6 +38,15 @@ protocol RunToolchainProvider: AnyObject {
 
 extension RunToolchainProvider {
     var languageProviderID: String? { nil }
+
+    func resolve(
+        projectURL: URL,
+        searchDirectoryURL _: URL?,
+        options: RunOptions,
+        runtimeService: ProjectRuntimeService
+    ) throws -> ResolvedRunToolchain {
+        try resolve(projectURL: projectURL, options: options, runtimeService: runtimeService)
+    }
 
     func candidates(
         projectURL: URL,
@@ -73,6 +89,7 @@ final class RunToolchainRegistry {
     func resolve(
         identifier: String,
         projectURL: URL,
+        searchDirectoryURL: URL? = nil,
         options: RunOptions,
         runtimeService: ProjectRuntimeService
     ) throws -> ResolvedRunToolchain {
@@ -83,6 +100,7 @@ final class RunToolchainRegistry {
         }
         return try provider.resolve(
             projectURL: projectURL,
+            searchDirectoryURL: searchDirectoryURL,
             options: options,
             runtimeService: runtimeService
         )
@@ -152,6 +170,27 @@ final class RunToolchainRegistry {
                 identifiers: ["tsx", "project-tsx"],
                 command: "tsx",
                 fallbackCommand: "ts-node",
+                toolchainType: "typescript",
+                languageProviderID: "node"),
+            PathRunToolchainProvider(
+                identifiers: ["npm", "project-npm"],
+                command: "npm",
+                languageProviderID: "node"),
+            PathRunToolchainProvider(
+                identifiers: ["pnpm", "project-pnpm"],
+                command: "pnpm",
+                languageProviderID: "node"),
+            PathRunToolchainProvider(
+                identifiers: ["yarn", "project-yarn"],
+                command: "yarn",
+                languageProviderID: "node"),
+            PathRunToolchainProvider(
+                identifiers: ["bun", "project-bun"],
+                command: "bun",
+                languageProviderID: "node"),
+            PathRunToolchainProvider(
+                identifiers: ["tsc", "project-tsc"],
+                command: "tsc",
                 toolchainType: "typescript",
                 languageProviderID: "node"),
             PathRunToolchainProvider(
@@ -240,8 +279,31 @@ private final class PathRunToolchainProvider: RunToolchainProvider {
         options: RunOptions,
         runtimeService: ProjectRuntimeService
     ) throws -> ResolvedRunToolchain {
-        let executable = runtimeService.executableOnPath(command)
-            ?? fallbackCommand.flatMap(runtimeService.executableOnPath)
+        try resolve(
+            projectURL: projectURL,
+            searchDirectoryURL: nil,
+            options: options,
+            runtimeService: runtimeService
+        )
+    }
+
+    func resolve(
+        projectURL: URL,
+        searchDirectoryURL: URL?,
+        options: RunOptions,
+        runtimeService: ProjectRuntimeService
+    ) throws -> ResolvedRunToolchain {
+        let executable = runtimeService.executableOnPath(
+            command,
+            projectURL: projectURL,
+            searchDirectoryURL: searchDirectoryURL
+        ) ?? fallbackCommand.flatMap {
+            runtimeService.executableOnPath(
+                $0,
+                projectURL: projectURL,
+                searchDirectoryURL: searchDirectoryURL
+            )
+        }
         guard let executable else {
             throw RunExecutableResolutionError(
                 message: runtimeService.missingToolMessage(command)
@@ -249,7 +311,12 @@ private final class PathRunToolchainProvider: RunToolchainProvider {
         }
         return ResolvedRunToolchain(
             executableURL: executable,
-            environment: runtimeService.processEnvironment()
+            environment: runtimeService.processEnvironment(
+                forExecutable: executable,
+                companionCommands: languageProviderID == "node" ? ["node"] : [],
+                projectURL: projectURL,
+                searchDirectoryURL: searchDirectoryURL
+            )
         )
     }
 }

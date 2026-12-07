@@ -132,6 +132,14 @@ public protocol LanguageSyntaxExtensionProviding: AnyObject {
     var syntaxProfile: LanguageSyntaxProfile { get }
 }
 
+/// Optional per-file-extension LSP `textDocument.languageId` overrides exported
+/// by multi-language server plugins (such as TypeScript/JavaScript) without
+/// altering the frozen v1 `LanguageServerExtensionConfiguration` ABI.
+@MainActor
+public protocol LanguageServerDocumentLanguageIdentifiersProviding: AnyObject {
+    var languageIdentifiersByExtension: [String: String] { get }
+}
+
 @MainActor
 public protocol LanguageServerExtensionLifecycle: AnyObject {
     var isRunning: Bool { get }
@@ -277,6 +285,18 @@ public protocol LanguageTestExtensionProviding: AnyObject {
     ) throws -> [LanguageTestExtensionItem]
     func testPlan(
         for request: LanguageTestExtensionRequest
+    ) throws -> LanguageTestExtensionPlan
+}
+
+/// Optional manifest-aware test planning exported by language test extensions
+/// that inspect workspace metadata files (such as `package.json`) without
+/// performing direct filesystem I/O or mutating the frozen v1 request ABI.
+@MainActor
+public protocol LanguageTestManifestAwareExtensionProviding: AnyObject {
+    var testManifestFileNames: [String] { get }
+    func testPlan(
+        for request: LanguageTestExtensionRequest,
+        manifestFiles: [String: Data]
     ) throws -> LanguageTestExtensionPlan
 }
 

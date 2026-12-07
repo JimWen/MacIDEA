@@ -393,7 +393,18 @@ final class MacServiceContainer {
                             registry: languagePackRegistry.testProviders,
                             executableResolver: executableResolver,
                             processFactory: { MacStreamingProcess(processRegistry: processRegistry, moduleID: .execution) },
-                            extensionRequiredLanguageIDs: pluginLanguageIDs
+                            extensionRequiredLanguageIDs: pluginLanguageIDs,
+                            manifestFileReader: { url, maxBytes in
+                                guard let metadata = fileStorage.metadata(for: url),
+                                      metadata.isRegularFile,
+                                      !metadata.isDirectory,
+                                      (metadata.byteCount ?? 0) <= maxBytes,
+                                      let data = try? fileStorage.readPrefix(from: url, byteCount: maxBytes + 1),
+                                      data.count <= maxBytes else {
+                                    return nil
+                                }
+                                return data
+                            }
                         ),
                         cargoProject: MacCargoProjectComposition.makeFeature(
                             runtime: runtimeService, moduleRuntime: moduleRuntime, core: rustCore

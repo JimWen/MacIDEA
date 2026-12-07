@@ -31,7 +31,9 @@ enum DebugLaunchConfigurationResolutionError: LocalizedError, Equatable {
 /// arguments. It contains no process or UI code, so platform composition can
 /// supply only the executable naming convention and file-system capability.
 struct DebugLaunchConfigurationResolver {
+    private static let maximumManifestBytes = 2 * 1024 * 1024
     private let fileExists: (URL) -> Bool
+    private let readData: (URL) -> Data?
     private let executableSuffix: String
     private let javaTestLaunchResolver: (any JavaTestDebugLaunchResolving)?
 
@@ -41,6 +43,17 @@ struct DebugLaunchConfigurationResolver {
         javaTestLaunchResolver: (any JavaTestDebugLaunchResolving)? = nil
     ) {
         self.fileExists = { fileStorage.fileExists(at: $0) }
+        self.readData = { url in
+            guard let metadata = fileStorage.metadata(for: url),
+                  metadata.isRegularFile,
+                  !metadata.isDirectory,
+                  (metadata.byteCount ?? 0) <= Self.maximumManifestBytes,
+                  let data = try? fileStorage.readPrefix(from: url, byteCount: Self.maximumManifestBytes + 1),
+                  data.count <= Self.maximumManifestBytes else {
+                return nil
+            }
+            return data
+        }
         self.executableSuffix = executableSuffix
         self.javaTestLaunchResolver = javaTestLaunchResolver
     }
@@ -48,9 +61,11 @@ struct DebugLaunchConfigurationResolver {
     init(
         executableSuffix: String = "",
         fileExists: @escaping (URL) -> Bool,
+        readData: @escaping (URL) -> Data? = { _ in nil },
         javaTestLaunchResolver: (any JavaTestDebugLaunchResolving)? = nil
     ) {
         self.fileExists = fileExists
+        self.readData = readData
         self.executableSuffix = executableSuffix
         self.javaTestLaunchResolver = javaTestLaunchResolver
     }
@@ -248,6 +263,16 @@ struct DebugLaunchConfigurationResolver {
                 request: .launch,
                 arguments: launchArgs
             )
+        case "node":
+            return nodeTestConfiguration(
+                scope: scope,
+                fileURL: fileURL,
+                rawTestIdentifier: testIdentifier,
+                workspaceURL: normalizedWorkspace,
+                configurations: configurations,
+                selectedConfiguration: selectedConfiguration,
+                options: options
+            )
         default:
             throw DebugLaunchConfigurationResolutionError.unsupportedProvider(provider.displayName)
         }
@@ -362,11 +387,19 @@ struct DebugLaunchConfigurationResolver {
         ]
         if let configuration {
             let runOptions = options(configuration)
-            arguments["runtimeExecutable"] = .string("npm")
-            arguments["runtimeArgs"] = .array([
-                .string("run"),
-                .string(configuration.name)
-            ])
+            let manager = resolveNodePackageManager(
+                packageDirectory: moduleURL,
+                workspaceURL: workspaceURL.standardizedFileURL
+            )
+            let scriptName = resolvedScriptName(
+                for: configuration,
+                packageDirectory: moduleURL
+            )
+            arguments["runtimeExecutable"] = .string(manager)
+            let runtimeArgs: [String] = manager == "yarn"
+                ? [scriptName]
+                : ["run", scriptName]
+            arguments["runtimeArgs"] = .array(runtimeArgs.map(ToolingJSONValue.string))
             let programArguments = RunArgumentParser.parse(runOptions.arguments)
             if !programArguments.isEmpty {
                 arguments["args"] = .array(programArguments.map(ToolingJSONValue.string))
@@ -382,6 +415,337 @@ struct DebugLaunchConfigurationResolver {
             request: .launch,
             arguments: arguments
         )
+    }
+
+    private func nodeTestConfiguration(
+        scope: LanguageTestScope,
+        fileURL: URL,
+        rawTestIdentifier: String?,
+        workspaceURL: URL,
+        configurations: [RunConfiguration],
+        selectedConfiguration: RunConfiguration?,
+        options: (RunConfiguration) -> RunOptions
+    ) -> DebugLaunchConfiguration {
+        let packageDir = enclosingNodePackageDirectory(for: fileURL, workspaceURL: workspaceURL)
+        let manager = resolveNodePackageManager(packageDirectory: packageDir, workspaceURL: workspaceURL)
+        let relativeFile: String?
+        switch scope {
+        case .workspace:
+            relativeFile = nil
+        case .file, .testCase:
+            if fileURL.path.hasPrefix(packageDir.path + "/") {
+                relativeFile = String(fileURL.path.dropFirst(packageDir.path.count + 1))
+            } else if fileURL.path != packageDir.path {
+                relativeFile = fileURL.lastPathComponent
+            } else {
+                relativeFile = nil
+            }
+        }
+
+        let isBenchmark: Bool
+        let testName: String?
+        if let raw = rawTestIdentifier, raw.hasPrefix("bench:") {
+            let stripped = String(raw.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+            isBenchmark = true
+            testName = stripped.isEmpty ? nil : stripped
+        } else {
+            isBenchmark = relativeFile?.lowercased().contains(".bench.") == true
+            testName = rawTestIdentifier.flatMap { $0.isEmpty ? nil : $0 }
+        }
+
+        let framework = detectNodeTestFramework(
+            packageDirectory: packageDir,
+            workspaceURL: workspaceURL,
+            packageManager: manager
+        )
+        let runtimeExecutable: String
+        let runtimeArgs: [String]
+        switch framework {
+        case "vitest":
+            var args = isBenchmark ? ["bench", "--run"] : ["run"]
+            if let relativeFile { args.append(relativeFile) }
+            if let testName { args.append(contentsOf: ["-t", testName]) }
+            (runtimeExecutable, runtimeArgs) = localNodeBinaryCommand(
+                "vitest",
+                arguments: args,
+                packageManager: manager,
+                packageDirectory: packageDir,
+                workspaceURL: workspaceURL
+            )
+        case "jest":
+            var args = ["--runInBand"]
+            if let relativeFile { args.append(relativeFile) }
+            if let testName { args.append(contentsOf: ["-t", testName]) }
+            (runtimeExecutable, runtimeArgs) = localNodeBinaryCommand(
+                "jest",
+                arguments: args,
+                packageManager: manager,
+                packageDirectory: packageDir,
+                workspaceURL: workspaceURL
+            )
+        case "bun":
+            var args = ["test"]
+            if let relativeFile { args.append(relativeFile) }
+            if let testName { args.append(contentsOf: ["-t", testName]) }
+            runtimeExecutable = "bun"
+            runtimeArgs = args
+        case "package-script":
+            var args = manager == "bun" ? ["run", "test"] : ["test"]
+            if let relativeFile {
+                if manager == "npm" { args.append("--") }
+                args.append(relativeFile)
+            }
+            if let testName {
+                if manager == "npm" && relativeFile == nil { args.append("--") }
+                args.append(contentsOf: ["-t", testName])
+            }
+            runtimeExecutable = manager
+            runtimeArgs = args
+        default:
+            var args = ["--test"]
+            if let testName {
+                args.append(contentsOf: ["--test-name-pattern", testName])
+            }
+            if let relativeFile { args.append(relativeFile) }
+            let lowerFile = (relativeFile ?? "").lowercased()
+            let needsTranspile = lowerFile.hasSuffix(".ts")
+                || lowerFile.hasSuffix(".tsx")
+                || lowerFile.hasSuffix(".mts")
+                || lowerFile.hasSuffix(".cts")
+                || lowerFile.hasSuffix(".jsx")
+            runtimeExecutable = needsTranspile
+                ? localNodeBinaryPath("tsx", packageDirectory: packageDir, workspaceURL: workspaceURL)
+                : "node"
+            runtimeArgs = args
+        }
+
+        var arguments: [String: ToolingJSONValue] = [
+            "type": .string("pwa-node"),
+            "cwd": .string(packageDir.path),
+            "console": .string("internalConsole"),
+            "skipFiles": .array([.string("<node_internals>/**")]),
+            "runtimeExecutable": .string(runtimeExecutable),
+            "runtimeArgs": .array(runtimeArgs.map(ToolingJSONValue.string))
+        ]
+        let matchingConfig = configurations
+            .filter { $0.kind.providerID == "npm" && contains(fileURL, inModule: $0.modulePath, workspaceURL: workspaceURL) }
+            .max { moduleDepth($0.modulePath) < moduleDepth($1.modulePath) }
+            ?? selectedConfiguration
+        if let runOptions = matchingConfig.map(options), !runOptions.environment.isEmpty {
+            arguments["env"] = .object(runOptions.environment.mapValues(ToolingJSONValue.string))
+        }
+        return DebugLaunchConfiguration(
+            name: testName ?? relativeFile ?? fileURL.lastPathComponent,
+            request: .launch,
+            arguments: arguments
+        )
+    }
+
+    private func enclosingNodePackageDirectory(for fileURL: URL, workspaceURL: URL) -> URL {
+        let root = workspaceURL.standardizedFileURL
+        let start = (fileURL.hasDirectoryPath ? fileURL : fileURL.deletingLastPathComponent()).standardizedFileURL
+        guard start.path == root.path || start.path.hasPrefix(root.path + "/") else {
+            return root
+        }
+        var current = start
+        var remaining = 32
+        while remaining > 0 {
+            remaining -= 1
+            if fileExists(current.appendingPathComponent("package.json")) {
+                return current
+            }
+            if current.path == root.path { break }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            if parent.path == current.path || (!parent.path.hasPrefix(root.path + "/") && parent.path != root.path) {
+                break
+            }
+            current = parent
+        }
+        return root
+    }
+
+    /// Resolves the Node package manager using the exact same precedence as Rust Core's
+    /// `detectors/npm.rs` `manager_for`: explicit `packageManager` field first, then
+    /// nearest ancestor lockfile in `bun` -> `pnpm` -> `yarn` -> `npm` order.
+    private func resolveNodePackageManager(packageDirectory: URL, workspaceURL: URL) -> String {
+        let root = workspaceURL.standardizedFileURL
+        let pkgDir = packageDirectory.standardizedFileURL
+        if let field = parsedPackageManagerField(in: pkgDir) {
+            return field
+        }
+        if let lockManager = lockfileManager(in: pkgDir) {
+            return lockManager
+        }
+        if pkgDir.path != root.path {
+            var current = pkgDir.deletingLastPathComponent().standardizedFileURL
+            var remaining = 32
+            while remaining > 0 && (current.path == root.path || current.path.hasPrefix(root.path + "/")) {
+                remaining -= 1
+                if let field = parsedPackageManagerField(in: current) {
+                    return field
+                }
+                if let lockManager = lockfileManager(in: current) {
+                    return lockManager
+                }
+                if current.path == root.path { break }
+                let parent = current.deletingLastPathComponent().standardizedFileURL
+                if parent.path == current.path { break }
+                current = parent
+            }
+        }
+        if fileExists(root.appendingPathComponent("pnpm-workspace.yaml")) {
+            return "pnpm"
+        }
+        return "npm"
+    }
+
+    private func parsedPackageManagerField(in directory: URL) -> String? {
+        guard let root = parsedPackageJSON(in: directory),
+              let raw = root["packageManager"] as? String else {
+            return nil
+        }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "@", maxSplits: 1)
+            .first
+            .map { String($0).lowercased() } ?? ""
+        switch name {
+        case "npm", "pnpm", "yarn", "bun":
+            return name
+        default:
+            return nil
+        }
+    }
+
+    private func lockfileManager(in directory: URL) -> String? {
+        let lockfiles: [(String, String)] = [
+            ("bun.lockb", "bun"),
+            ("bun.lock", "bun"),
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("package-lock.json", "npm"),
+            ("npm-shrinkwrap.json", "npm")
+        ]
+        for (fileName, manager) in lockfiles where fileExists(directory.appendingPathComponent(fileName)) {
+            return manager
+        }
+        return nil
+    }
+
+    private func parsedPackageJSON(in directory: URL) -> [String: Any]? {
+        let url = directory.appendingPathComponent("package.json")
+        guard let data = readData(url),
+              let object = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return nil
+        }
+        return object
+    }
+
+    private func resolvedScriptName(for configuration: RunConfiguration, packageDirectory: URL) -> String {
+        let scripts = (parsedPackageJSON(in: packageDirectory)?["scripts"] as? [String: Any]) ?? [:]
+        if scripts[configuration.name] != nil {
+            return configuration.name
+        }
+        if let separator = configuration.name.range(of: ": ") {
+            let candidate = String(configuration.name[separator.upperBound...])
+            if !candidate.isEmpty, scripts.isEmpty || scripts[candidate] != nil {
+                return candidate
+            }
+        }
+        return configuration.name
+    }
+
+    private func detectNodeTestFramework(
+        packageDirectory: URL,
+        workspaceURL: URL,
+        packageManager: String
+    ) -> String {
+        let pkg = parsedPackageJSON(in: packageDirectory)
+        if let explicit = explicitNodeTestFramework(in: packageDirectory, manifest: pkg) {
+            return explicit
+        }
+        if packageDirectory.standardizedFileURL.path != workspaceURL.standardizedFileURL.path {
+            let rootPkg = parsedPackageJSON(in: workspaceURL)
+            if let hoisted = explicitNodeTestFramework(in: workspaceURL, manifest: rootPkg),
+               hoisted == "vitest" || hoisted == "jest" || hoisted == "bun" {
+                return hoisted
+            }
+        }
+        return packageManager == "bun" ? "bun" : "node-test"
+    }
+
+    private func explicitNodeTestFramework(in directory: URL, manifest: [String: Any]?) -> String? {
+        let deps = Set(((manifest?["dependencies"] as? [String: Any]).map { Array($0.keys) } ?? [])
+            + ((manifest?["devDependencies"] as? [String: Any]).map { Array($0.keys) } ?? []))
+        let testScript = ((manifest?["scripts"] as? [String: Any])?["test"] as? String)?.lowercased() ?? ""
+        let vitestConfigs = ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cjs"]
+        if deps.contains("vitest")
+            || vitestConfigs.contains(where: { fileExists(directory.appendingPathComponent($0)) })
+            || testScript.contains("vitest") {
+            return "vitest"
+        }
+        let jestConfigs = ["jest.config.ts", "jest.config.mts", "jest.config.js", "jest.config.mjs", "jest.config.cjs", "jest.config.json"]
+        if deps.contains("jest")
+            || jestConfigs.contains(where: { fileExists(directory.appendingPathComponent($0)) })
+            || testScript.contains("jest") {
+            return "jest"
+        }
+        if testScript.contains("bun test") {
+            return "bun"
+        }
+        if testScript.contains("node --test") {
+            return "node-test"
+        }
+        if !testScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "package-script"
+        }
+        return nil
+    }
+
+    private func localNodeBinaryCommand(
+        _ binary: String,
+        arguments: [String],
+        packageManager: String,
+        packageDirectory: URL,
+        workspaceURL: URL
+    ) -> (String, [String]) {
+        switch packageManager {
+        case "pnpm":
+            return ("pnpm", ["exec", binary] + arguments)
+        case "yarn":
+            return ("yarn", [binary] + arguments)
+        default:
+            let resolved = localNodeBinaryPath(
+                binary,
+                packageDirectory: packageDirectory,
+                workspaceURL: workspaceURL
+            )
+            return (resolved, arguments)
+        }
+    }
+
+    /// Resolves `<packageDir>/node_modules/.bin/<binary>` walking up to `workspaceURL`
+    /// so `pwa-node` launches find locally installed `vitest`/`jest`/`tsx` without
+    /// requiring global installation or invoking registry-fetching `npx`/`bunx`.
+    private func localNodeBinaryPath(
+        _ binary: String,
+        packageDirectory: URL,
+        workspaceURL: URL
+    ) -> String {
+        let root = workspaceURL.standardizedFileURL
+        var current = packageDirectory.standardizedFileURL
+        var remaining = 32
+        while remaining > 0 && (current.path == root.path || current.path.hasPrefix(root.path + "/")) {
+            remaining -= 1
+            let candidate = current.appendingPathComponent("node_modules/.bin/\(binary)").standardizedFileURL
+            if fileExists(candidate) {
+                return candidate.path
+            }
+            if current.path == root.path { break }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            if parent.path == current.path { break }
+            current = parent
+        }
+        return binary
     }
 
     private func pythonConfiguration(

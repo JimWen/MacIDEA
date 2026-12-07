@@ -185,6 +185,7 @@ jobs:
             dev.macidea.plugin.go-support/GoSupport.bundle \
             dev.macidea.plugin.rust-support/RustSupport.bundle \
             dev.macidea.plugin.python-support/PythonSupport.bundle \
+            dev.macidea.plugin.web-support/WebSupport.bundle \
             dev.macidea.plugin.http-client/HTTPSupport.bundle; do
             test -d "$app_path/Contents/Resources/OfficialPlugins/$plugin"
           done

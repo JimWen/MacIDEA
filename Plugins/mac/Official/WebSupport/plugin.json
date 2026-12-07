@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.macidea.plugin.web-support",
+  "displayName": "Web Support",
+  "version": "0.3.1",
+  "apiVersion": 1,
+  "hostCompatibility": {
+    "minimum": "0.3.1",
+    "maximumExclusive": "0.4.0"
+  },
+  "vendor": {
+    "id": "dev.macidea",
+    "displayName": "MacIDEA",
+    "signatureRequirement": "sameTeamAsHost"
+  },
+  "entrypoint": {
+    "kind": "nativeBundle",
+    "bundleIdentifier": "dev.macidea.plugin.web-support.bundle",
+    "principalClass": "MacIDEAWebSupportPluginEntrypoint",
+    "bundlePath": "WebSupport.bundle"
+  },
+  "modules": [
+    {
+      "id": "dev.macidea.language.node.execution",
+      "displayName": "Web Execution",
+      "scope": "workspace",
+      "defaultState": "enabled",
+      "activationPolicy": "onDemand",
+      "sleepPolicy": {
+        "kind": "whenIdle",
+        "afterSeconds": 600
+      },
+      "moduleDependencies": [
+        "dev.macidea.workspace"
+      ],
+      "capabilityDependencies": [],
+      "providedCapabilities": [
+        "dev.macidea.capability.language.node.debug",
+        "dev.macidea.capability.language.node.execution",
+        "dev.macidea.capability.language.node.testing"
+      ],
+      "contributions": [],
+      "required": false
+    },
+    {
+      "id": "dev.macidea.language.node.language-server",
+      "displayName": "Web Language Server",
+      "scope": "workspace",
+      "defaultState": "enabled",
+      "activationPolicy": "onDemand",
+      "sleepPolicy": {
+        "kind": "whenIdle",
+        "afterSeconds": 600
+      },
+      "moduleDependencies": [
+        "dev.macidea.workspace"
+      ],
+      "capabilityDependencies": [],
+      "providedCapabilities": [
+        "dev.macidea.capability.language.node.language-server"
+      ],
+      "contributions": [],
+      "required": false
+    }
+  ],
+  "languageSupports": [
+    {
+      "id": "node",
+      "displayName": "TypeScript / JavaScript",
+      "fileExtensions": [
+        "cjs",
+        "cts",
+        "js",
+        "jsx",
+        "mjs",
+        "mts",
+        "ts",
+        "tsx"
+      ],
+      "fileNames": [],
+      "projectFileNames": [
+        "index.html",
+        "jsconfig.json",
+        "next.config.cjs",
+        "next.config.js",
+        "next.config.mjs",
+        "next.config.ts",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "tsconfig.json",
+        "vite.config.cjs",
+        "vite.config.js",
+        "vite.config.mjs",
+        "vite.config.mts",
+        "vite.config.ts"
+      ],
+      "languageServerModuleID": "dev.macidea.language.node.language-server",
+      "executionModuleID": "dev.macidea.language.node.execution",
+      "testingModuleID": "dev.macidea.language.node.execution",
+      "debugModuleID": "dev.macidea.language.node.execution",
+      "syntaxProfilePath": "Resources/syntax.json"
+    }
+  ],
+  "metadata": {
+    "summary": "Official Web plugin providing TypeScript/JavaScript LSP (typescript-language-server/vtsls), Node.js/TSX/Bun execution, package.json scripts, Vitest/Jest/Node testing, debugging, and syntax profile.",
+    "iconSystemName": "hexagon.fill",
+    "category": "official-language"
+  }
+}

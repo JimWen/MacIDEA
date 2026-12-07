@@ -24,24 +24,28 @@ package final class LanguageTestService: ObservableObject {
     private let executableResolver: any RunExecutableResolving
     private let processFactory: () -> any StreamingProcess
     private let extensionRequiredLanguageIDs: Set<String>
+    private let manifestFileReader: (URL, Int) -> Data?
     private var process: (any StreamingProcess)?
     private var extensionSession: (any LanguageExecutionSession)?
     private var languageTestExtensions: [String: RegisteredLanguageTestExtension] = [:]
     private var activeOperationID: String?
     private let maximumOutputCharacters = 400_000
+    private let maximumManifestFileBytes = 2 * 1024 * 1024
 
     package init(
         catalog: LanguageProviderCatalog = .compatibilityFallback,
         registry: LanguageTestProviderRegistry? = nil,
         executableResolver: any RunExecutableResolving,
         processFactory: @escaping () -> any StreamingProcess,
-        extensionRequiredLanguageIDs: Set<String> = []
+        extensionRequiredLanguageIDs: Set<String> = [],
+        manifestFileReader: @escaping (URL, Int) -> Data? = { _, _ in nil }
     ) {
         self.catalog = catalog
         self.registry = registry ?? .standard(catalog: catalog)
         self.executableResolver = executableResolver
         self.processFactory = processFactory
         self.extensionRequiredLanguageIDs = extensionRequiredLanguageIDs
+        self.manifestFileReader = manifestFileReader
     }
 
     package var isRunning: Bool { state == .running }
@@ -131,13 +135,31 @@ package final class LanguageTestService: ObservableObject {
                 throw LanguageTestPlanError.extensionNotActive(providerID)
             }
             if let extensionProvider {
-                let extensionPlan = try extensionProvider.testPlan(for: LanguageTestExtensionRequest(
+                let request = LanguageTestExtensionRequest(
                     scope: try extensionScope(scope, workspaceURL: root),
                     relativeProjectFilePaths: relativeProjectPaths(
                         projectFiles,
                         workspaceURL: root
                     )
-                ))
+                )
+                let extensionPlan: LanguageTestExtensionPlan
+                if let manifestAware = extensionProvider as? any LanguageTestManifestAwareExtensionProviding {
+                    var manifestFiles: [String: Data] = [:]
+                    for relativeManifestPath in Self.manifestRelativePaths(
+                        fileNames: manifestAware.testManifestFileNames,
+                        scope: request.scope
+                    ) {
+                        let manifestURL = root.appendingPathComponent(relativeManifestPath).standardizedFileURL
+                        guard manifestURL.path.hasPrefix(root.path + "/") else { continue }
+                        if let data = manifestFileReader(manifestURL, maximumManifestFileBytes),
+                           data.count <= maximumManifestFileBytes {
+                            manifestFiles[relativeManifestPath] = data
+                        }
+                    }
+                    extensionPlan = try manifestAware.testPlan(for: request, manifestFiles: manifestFiles)
+                } else {
+                    extensionPlan = try extensionProvider.testPlan(for: request)
+                }
                 plan = LanguageTestPlan(
                     providerID: providerID,
                     label: extensionPlan.label,
@@ -370,6 +392,59 @@ package final class LanguageTestService: ObservableObject {
             }
             return .testCase(identifier: identifier, relativeFilePath: path)
         }
+    }
+
+    private static func manifestRelativePaths(
+        fileNames: [String],
+        scope: LanguageTestExtensionScope
+    ) -> [String] {
+        let validFileNames = fileNames.compactMap { raw -> String? in
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty,
+                  !normalized.contains("/"),
+                  !normalized.contains("\\"),
+                  !normalized.contains("\0"),
+                  normalized != ".",
+                  normalized != ".." else {
+                return nil
+            }
+            return normalized
+        }
+        guard !validFileNames.isEmpty else { return [] }
+
+        var ancestorDirectories: [String] = []
+        let targetRelativePath: String?
+        switch scope {
+        case .workspace:
+            targetRelativePath = nil
+        case .file(let path):
+            targetRelativePath = path
+        case .testCase(_, let path):
+            targetRelativePath = path
+        }
+        if let targetRelativePath {
+            let components = targetRelativePath.split(separator: "/").map(String.init)
+            if components.count > 1 {
+                for depth in stride(from: components.count - 1, through: 1, by: -1) {
+                    let prefix = components.prefix(depth)
+                    guard !prefix.contains(".."), !prefix.contains(".") else { continue }
+                    ancestorDirectories.append(prefix.joined(separator: "/"))
+                }
+            }
+        }
+        ancestorDirectories.append("")
+
+        var result: [String] = []
+        var seen = Set<String>()
+        for directory in ancestorDirectories {
+            for fileName in validFileNames {
+                let relative = directory.isEmpty ? fileName : "\(directory)/\(fileName)"
+                if seen.insert(relative).inserted {
+                    result.append(relative)
+                }
+            }
+        }
+        return result
     }
 
     private static func sharedLaunchPlan(
