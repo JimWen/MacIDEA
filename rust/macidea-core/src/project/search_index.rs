@@ -3,7 +3,7 @@
 use crate::project::files::{
     read_indexed_file_content, relative_path, FileContentOutcome, VisibilityRules,
 };
-use crate::project::index_persistence::{self, FileStamp, PersistedFileEntry};
+use crate::project::index_persistence::{self, FileStamp};
 use crate::project::symbols::extract_symbols;
 use crate::protocol::{CoreError, ErrorCode, SearchMatch};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -52,12 +52,27 @@ pub(crate) enum ContentIndexState {
 /// Searchable file contents and symbols stored under a stable numeric ID.
 pub(crate) struct IndexedFile {
     pub(crate) path: String,
+    stamp: Option<FileStamp>,
     trigrams: Vec<u32>,
     content_state: ContentIndexState,
     /// True only when the text contains a non-ASCII scalar that Unicode simple-case-folds
     /// to ASCII (`U+017F` long s -> `s`, `U+212A` Kelvin -> `k`).
     has_ascii_casefold_non_ascii: bool,
     pub(crate) symbols: Vec<IndexedSymbol>,
+}
+
+impl IndexedFile {
+    fn as_persisted_ref(&self) -> Option<index_persistence::PersistedFileEntryRef<'_>> {
+        let stamp = self.stamp?;
+        Some(index_persistence::PersistedFileEntryRef::new(
+            &self.path,
+            stamp,
+            &self.trigrams,
+            self.content_state,
+            self.has_ascii_casefold_non_ascii,
+            &self.symbols,
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -101,8 +116,84 @@ type SharedIndex = Arc<RwLock<WorkspaceSearchIndex>>;
 type IndexSlot = Arc<Mutex<Option<SharedIndex>>>;
 
 const MAX_CACHED_INDEXES: usize = 4;
+const MAX_CONCURRENT_PERSISTS: usize = 2;
 const PARALLEL_EXTRACTION_THRESHOLD: usize = 16;
 const EXTRACTION_BATCH_SIZE: usize = 256;
+
+/// Metadata needed to stream an already-built index to the disk cache off the
+/// caller's critical path.
+struct PendingSnapshotPersist {
+    cache_dir: PathBuf,
+    root: PathBuf,
+    rules_fingerprint: [u8; 32],
+    gitignore_fingerprint: [u8; 32],
+}
+
+static IN_FLIGHT_PERSISTS: OnceLock<Mutex<FxHashSet<PathBuf>>> = OnceLock::new();
+
+fn in_flight_persists() -> &'static Mutex<FxHashSet<PathBuf>> {
+    IN_FLIGHT_PERSISTS.get_or_init(|| Mutex::new(FxHashSet::default()))
+}
+
+fn save_index_snapshot(index: &WorkspaceSearchIndex, pending: &PendingSnapshotPersist) {
+    let entry_count = index
+        .files
+        .iter()
+        .filter_map(Option::as_ref)
+        .filter(|file| file.stamp.is_some())
+        .count();
+    let entries = index
+        .files
+        .iter()
+        .filter_map(Option::as_ref)
+        .filter_map(IndexedFile::as_persisted_ref);
+    index_persistence::save_snapshot_streaming_in(
+        &pending.cache_dir,
+        &pending.root,
+        pending.rules_fingerprint,
+        pending.gitignore_fingerprint,
+        entry_count,
+        entries,
+    );
+}
+
+fn spawn_background_persist(index: SharedIndex, pending: PendingSnapshotPersist) {
+    let snapshot_path = index_persistence::snapshot_path_in(
+        &pending.cache_dir,
+        &pending.root,
+        &pending.rules_fingerprint,
+    );
+    {
+        let Ok(mut active) = in_flight_persists().lock() else {
+            return;
+        };
+        if active.len() >= MAX_CONCURRENT_PERSISTS || active.contains(&snapshot_path) {
+            return;
+        }
+        active.insert(snapshot_path.clone());
+    }
+
+    struct InFlightGuard(PathBuf);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            if let Ok(mut active) = in_flight_persists().lock() {
+                active.remove(&self.0);
+            }
+        }
+    }
+
+    let guard = InFlightGuard(snapshot_path);
+    // `spawn` moves `guard` into the worker closure and drops it on spawn
+    // failure as well as on worker exit, keeping `IN_FLIGHT_PERSISTS` balanced.
+    let _ = std::thread::Builder::new()
+        .name("macidea-idx-save".to_string())
+        .spawn(move || {
+            let _guard = guard;
+            if let Ok(read_guard) = index.read() {
+                save_index_snapshot(&read_guard, &pending);
+            }
+        });
+}
 
 struct CachedIndexEntry {
     slot: IndexSlot,
@@ -231,8 +322,13 @@ fn get_or_build_in(
     if let Some(index) = entry.as_ref() {
         return Ok(Arc::clone(index));
     }
-    let index = Arc::new(RwLock::new(WorkspaceSearchIndex::build(root, rules)?));
+    let (built, pending_persist) = WorkspaceSearchIndex::build_for_cache(root, rules)?;
+    let index = Arc::new(RwLock::new(built));
     *entry = Some(Arc::clone(&index));
+    drop(entry);
+    if let Some(pending) = pending_persist {
+        spawn_background_persist(Arc::clone(&index), pending);
+    }
     Ok(index)
 }
 
@@ -364,17 +460,39 @@ pub(crate) fn update_paths(
 }
 
 impl WorkspaceSearchIndex {
+    #[cfg(test)]
     fn build(root: &Path, rules: &VisibilityRules) -> Result<Self, CoreError> {
         let cache_dir = index_persistence::cache_directory();
         Self::build_with_cache_dir(root, rules, cache_dir.as_deref()).map(|(index, _)| index)
     }
 
+    fn build_for_cache(
+        root: &Path,
+        rules: &VisibilityRules,
+    ) -> Result<(Self, Option<PendingSnapshotPersist>), CoreError> {
+        let cache_dir = index_persistence::cache_directory();
+        Self::build_with_cache_dir_internal(root, rules, cache_dir.as_deref(), false)
+            .map(|(index, _, pending)| (index, pending))
+    }
+
+    #[cfg(test)]
     fn build_with_cache_dir(
         root: &Path,
         rules: &VisibilityRules,
         cache_dir: Option<&Path>,
     ) -> Result<(Self, usize), CoreError> {
-        let mut collected: Vec<(PathBuf, FileStamp)> = Vec::new();
+        Self::build_with_cache_dir_internal(root, rules, cache_dir, true)
+            .map(|(index, reused, _)| (index, reused))
+    }
+
+    fn build_with_cache_dir_internal(
+        root: &Path,
+        rules: &VisibilityRules,
+        cache_dir: Option<&Path>,
+        persist_sync: bool,
+    ) -> Result<(Self, usize, Option<PendingSnapshotPersist>), CoreError> {
+        let need_stamps = cache_dir.is_some();
+        let mut collected: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
         let mut skipped_paths = Vec::new();
         let mut gitignore_hasher = Sha256::new();
         let mut ignore_stack = Vec::new();
@@ -384,6 +502,7 @@ impl WorkspaceSearchIndex {
             root,
             rules,
             in_git_repo,
+            need_stamps,
             &mut ignore_stack,
             &mut gitignore_hasher,
             &mut collected,
@@ -412,34 +531,33 @@ impl WorkspaceSearchIndex {
             skipped_paths,
         };
 
-        let mut persisted_entries = persisted.as_ref().map(|loaded| loaded.entry_count);
+        let persisted_entries = persisted.as_ref().map(|loaded| loaded.entry_count);
         let mut reusable_map = persisted.map(|loaded| loaded.entries).unwrap_or_default();
 
-        let mut misses: Vec<(PathBuf, String, FileStamp)> = Vec::new();
+        let mut misses: Vec<(PathBuf, String, Option<FileStamp>)> = Vec::new();
         let mut reused_count = 0usize;
-        let mut next_persisted: Vec<PersistedFileEntry> = Vec::with_capacity(collected.len());
         let persist_enabled = index.skipped_paths.is_empty() && cache_dir.is_some();
 
         for (path, stamp) in collected {
             crate::protocol::cancellation::check()?;
             let relative = relative_path(&path, root);
-            if let Some(cached) = reusable_map.remove(&relative) {
-                if cached.stamp == stamp {
-                    if persist_enabled {
-                        next_persisted.push(cached.clone());
-                    }
-                    if let Some((rel, trigrams, state, symbols, has_ascii_casefold_non_ascii)) =
-                        cached.into_extracted()
-                    {
-                        index.insert_extracted(
-                            rel,
-                            trigrams,
-                            state,
-                            symbols,
-                            has_ascii_casefold_non_ascii,
-                        );
-                        reused_count += 1;
-                        continue;
+            if let Some(live_stamp) = stamp {
+                if let Some(cached) = reusable_map.remove(&relative) {
+                    if cached.stamp == live_stamp {
+                        if let Some((rel, trigrams, state, symbols, has_ascii_casefold_non_ascii)) =
+                            cached.into_extracted()
+                        {
+                            index.insert_extracted(
+                                rel,
+                                Some(live_stamp),
+                                trigrams,
+                                state,
+                                symbols,
+                                has_ascii_casefold_non_ascii,
+                            );
+                            reused_count += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -448,7 +566,6 @@ impl WorkspaceSearchIndex {
 
         let had_mutations =
             !misses.is_empty() || persisted_entries != Some(index.path_to_id.len() + misses.len());
-        persisted_entries.take();
         drop(reusable_map);
 
         // Process only cache-miss files in bounded chunks so peak intermediate memory
@@ -457,7 +574,7 @@ impl WorkspaceSearchIndex {
             crate::protocol::cancellation::check()?;
             let extracted: Vec<(
                 String,
-                FileStamp,
+                Option<FileStamp>,
                 Vec<u32>,
                 ContentIndexState,
                 Vec<IndexedSymbol>,
@@ -500,18 +617,9 @@ impl WorkspaceSearchIndex {
                 extracted
             {
                 crate::protocol::cancellation::check()?;
-                if persist_enabled {
-                    next_persisted.push(PersistedFileEntry::from_extracted(
-                        relative.clone(),
-                        stamp,
-                        trigrams.clone(),
-                        content_state,
-                        has_ascii_casefold_non_ascii,
-                        &symbols,
-                    ));
-                }
                 index.insert_extracted(
                     relative,
+                    stamp,
                     trigrams,
                     content_state,
                     symbols,
@@ -520,25 +628,33 @@ impl WorkspaceSearchIndex {
             }
         }
 
-        if persist_enabled && had_mutations {
-            if let Some(dir) = cache_dir {
-                index_persistence::save_snapshot_in(
-                    dir,
-                    root,
-                    rules_fingerprint,
-                    gitignore_fingerprint,
-                    next_persisted,
-                );
+        let pending_persist = if persist_enabled && had_mutations {
+            cache_dir.map(|dir| PendingSnapshotPersist {
+                cache_dir: dir.to_path_buf(),
+                root: root.to_path_buf(),
+                rules_fingerprint,
+                gitignore_fingerprint,
+            })
+        } else {
+            None
+        };
+
+        if persist_sync {
+            if let Some(pending) = pending_persist.as_ref() {
+                save_index_snapshot(&index, pending);
             }
+            return Ok((index, reused_count, None));
         }
-        Ok((index, reused_count))
+
+        Ok((index, reused_count, pending_persist))
     }
 
-    fn add_file(&mut self, path: &Path, relative: String) {
+    fn add_file(&mut self, path: &Path, relative: String, stamp: Option<FileStamp>) {
         let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
             read_search_data(path, &relative);
         self.insert_extracted(
             relative,
+            stamp,
             trigrams,
             content_state,
             symbols,
@@ -549,6 +665,7 @@ impl WorkspaceSearchIndex {
     fn insert_extracted(
         &mut self,
         relative: String,
+        stamp: Option<FileStamp>,
         trigrams: Vec<u32>,
         content_state: ContentIndexState,
         symbols: Vec<IndexedSymbol>,
@@ -574,6 +691,7 @@ impl WorkspaceSearchIndex {
         }
         let file = Some(IndexedFile {
             path: relative.clone(),
+            stamp,
             trigrams,
             content_state,
             has_ascii_casefold_non_ascii,
@@ -598,13 +716,17 @@ impl WorkspaceSearchIndex {
         rules: &VisibilityRules,
     ) {
         self.remove_file(relative);
-        if metadata.is_some_and(|metadata| {
+        if let Some(metadata) = metadata.filter(|metadata| {
             metadata.is_file()
                 && !metadata.file_type().is_symlink()
                 && !rules.is_hidden(relative, false)
                 && !is_path_gitignored(root, absolute, false)
         }) {
-            self.add_file(absolute, relative.to_string());
+            self.add_file(
+                absolute,
+                relative.to_string(),
+                Some(FileStamp::from_metadata(metadata)),
+            );
         }
     }
 
@@ -1065,9 +1187,10 @@ fn collect_files(
     path: &Path,
     rules: &VisibilityRules,
     in_git_repo: bool,
+    need_stamps: bool,
     ignore_stack: &mut Vec<Gitignore>,
     gitignore_hasher: &mut Sha256,
-    files: &mut Vec<(PathBuf, FileStamp)>,
+    files: &mut Vec<(PathBuf, Option<FileStamp>)>,
     skipped_paths: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     crate::protocol::cancellation::check()?;
@@ -1083,9 +1206,44 @@ fn collect_files(
         }
     };
 
+    // Inspect directory entries via `entry.file_type()` first so APFS/POSIX
+    // `d_type` avoids per-entry `lstat` syscalls on directories, symlinks,
+    // hidden paths, and ignored subtrees. Only stat `.gitignore` when the
+    // directory actually contains one.
+    let mut gitignore_entry_path: Option<PathBuf> = None;
+    let mut raw_children: Vec<(PathBuf, bool, String)> = Vec::new();
+    for entry_result in read_dir {
+        crate::protocol::cancellation::check()?;
+        let Ok(entry) = entry_result else {
+            skipped_paths.push(relative_path(path, root));
+            continue;
+        };
+        let child_path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            skipped_paths.push(relative_path(&child_path, root));
+            continue;
+        };
+        if in_git_repo && file_type.is_file() && entry.file_name() == ".gitignore" {
+            gitignore_entry_path = Some(child_path.clone());
+        }
+        if file_type.is_symlink() {
+            continue;
+        }
+        let is_dir = file_type.is_dir();
+        let relative = relative_path(&child_path, root);
+        if rules.is_hidden(&relative, is_dir) {
+            continue;
+        }
+        let lower_name = child_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        raw_children.push((child_path, is_dir, lower_name));
+    }
+
     let mut pushed_gitignore = false;
-    if in_git_repo {
-        let gitignore_path = path.join(".gitignore");
+    if let Some(gitignore_path) = gitignore_entry_path {
         if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
             if meta.file_type().is_file() {
                 let rel = relative_path(&gitignore_path, root);
@@ -1100,60 +1258,21 @@ fn collect_files(
         }
     }
 
-    let mut children = Vec::new();
-    for entry_result in read_dir {
-        if let Err(err) = crate::protocol::cancellation::check() {
-            if pushed_gitignore {
-                ignore_stack.pop();
-            }
-            return Err(err);
-        }
-        let Ok(entry) = entry_result else {
-            skipped_paths.push(relative_path(path, root));
-            continue;
-        };
-        let child_path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&child_path) else {
-            skipped_paths.push(relative_path(&child_path, root));
-            continue;
-        };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        let is_dir = metadata.is_dir();
-        let relative = relative_path(&child_path, root);
-        if rules.is_hidden(&relative, is_dir) {
-            continue;
-        }
-        if in_git_repo && is_gitignored(ignore_stack, &child_path, is_dir) {
-            continue;
-        }
-        children.push((child_path, is_dir, FileStamp::from_metadata(&metadata)));
+    if in_git_repo && !ignore_stack.is_empty() {
+        raw_children
+            .retain(|(child_path, is_dir, _)| !is_gitignored(ignore_stack, child_path, *is_dir));
     }
-    children.sort_by(|left, right| {
-        right.1.cmp(&left.1).then_with(|| {
-            left.0
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default()
-                .to_lowercase()
-                .cmp(
-                    &right
-                        .0
-                        .file_name()
-                        .and_then(|value| value.to_str())
-                        .unwrap_or_default()
-                        .to_lowercase(),
-                )
-        })
-    });
-    for (child, is_directory, stamp) in children {
+
+    raw_children.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.2.cmp(&right.2)));
+
+    for (child, is_directory, _) in raw_children {
         if is_directory {
             let result = collect_files(
                 root,
                 &child,
                 rules,
                 in_git_repo,
+                need_stamps,
                 ignore_stack,
                 gitignore_hasher,
                 files,
@@ -1165,8 +1284,17 @@ fn collect_files(
                 }
                 return Err(err);
             }
+        } else if need_stamps {
+            let Ok(metadata) = fs::symlink_metadata(&child) else {
+                skipped_paths.push(relative_path(&child, root));
+                continue;
+            };
+            if metadata.file_type().is_symlink() || metadata.is_dir() {
+                continue;
+            }
+            files.push((child, Some(FileStamp::from_metadata(&metadata))));
         } else {
-            files.push((child, stamp));
+            files.push((child, None));
         }
     }
     if pushed_gitignore {
@@ -1352,6 +1480,7 @@ mod cache_eviction_tests {
 
         index.insert_extracted(
             "src/app/main.rs".into(),
+            None,
             Vec::new(),
             ContentIndexState::ShortText,
             Vec::new(),
@@ -1359,6 +1488,7 @@ mod cache_eviction_tests {
         );
         index.insert_extracted(
             "src/app/lib.rs".into(),
+            None,
             Vec::new(),
             ContentIndexState::ShortText,
             Vec::new(),
@@ -1366,6 +1496,7 @@ mod cache_eviction_tests {
         );
         index.insert_extracted(
             "src/app.rs".into(),
+            None,
             Vec::new(),
             ContentIndexState::ShortText,
             Vec::new(),
@@ -1374,6 +1505,7 @@ mod cache_eviction_tests {
         // Overwriting an existing path must keep ancestor descendant counts balanced.
         index.insert_extracted(
             "src/app/main.rs".into(),
+            None,
             Vec::new(),
             ContentIndexState::ShortText,
             Vec::new(),

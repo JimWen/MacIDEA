@@ -8,17 +8,19 @@
 
 use crate::project::files::VisibilityRules;
 use crate::project::search_index::{ContentIndexState, IndexedSymbol};
+use bincode::Options;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SNAPSHOT_MAGIC: [u8; 8] = *b"MACIDX02";
 const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
@@ -26,6 +28,16 @@ const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 const MAX_DECOMPRESSED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on compressed snapshot file read from disk (32 MiB).
 const MAX_COMPRESSED_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound on indexed file entries accepted from one persisted snapshot.
+const MAX_SNAPSHOT_ENTRIES: u64 = 500_000;
+/// Cap initial HashMap preallocation so truncated or malicious headers cannot OOM.
+const MAX_INITIAL_ENTRY_PREALLOC: usize = 16_384;
+/// Maximum persisted workspace snapshot files retained in one cache directory.
+const MAX_CACHED_SNAPSHOT_FILES: usize = 64;
+/// Age threshold after which orphaned temporary snapshot files are pruned.
+const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(60);
+/// Buffer size used for streaming gzip/bincode reads and writes.
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -94,6 +106,67 @@ struct PersistedSymbol {
     doc_comment: Option<String>,
 }
 
+#[derive(Serialize)]
+struct PersistedSymbolRef<'a> {
+    name: &'a str,
+    kind: &'a str,
+    line: usize,
+    utf16_column: usize,
+    signature: &'a str,
+    doc_comment: Option<&'a str>,
+}
+
+struct SymbolSliceRef<'a>(&'a [IndexedSymbol]);
+
+impl Serialize for SymbolSliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for symbol in self.0 {
+            seq.serialize_element(&PersistedSymbolRef {
+                name: &symbol.name,
+                kind: &symbol.kind,
+                line: symbol.line,
+                utf16_column: symbol.utf16_column,
+                signature: &symbol.signature,
+                doc_comment: symbol.doc_comment.as_deref(),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// Borrowed wire-compatible view of one indexed workspace file for zero-copy streaming saves.
+#[derive(Serialize)]
+pub(crate) struct PersistedFileEntryRef<'a> {
+    path: &'a str,
+    stamp: FileStamp,
+    trigrams: &'a [u32],
+    content_state: u8,
+    has_ascii_casefold_non_ascii: bool,
+    symbols: SymbolSliceRef<'a>,
+}
+
+impl<'a> PersistedFileEntryRef<'a> {
+    /// Creates a borrowed persisted view directly from in-memory index storage.
+    pub(crate) fn new(
+        path: &'a str,
+        stamp: FileStamp,
+        trigrams: &'a [u32],
+        content_state: ContentIndexState,
+        has_ascii_casefold_non_ascii: bool,
+        symbols: &'a [IndexedSymbol],
+    ) -> Self {
+        Self {
+            path,
+            stamp,
+            trigrams,
+            content_state: encode_content_state(content_state),
+            has_ascii_casefold_non_ascii,
+            symbols: SymbolSliceRef(symbols),
+        }
+    }
+}
+
 /// Serialized representation of one indexed workspace file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PersistedFileEntry {
@@ -106,35 +179,6 @@ pub(crate) struct PersistedFileEntry {
 }
 
 impl PersistedFileEntry {
-    /// Builds a persisted file entry from live extracted search index data.
-    pub(crate) fn from_extracted(
-        path: String,
-        stamp: FileStamp,
-        trigrams: Vec<u32>,
-        content_state: ContentIndexState,
-        has_ascii_casefold_non_ascii: bool,
-        symbols: &[IndexedSymbol],
-    ) -> Self {
-        Self {
-            path,
-            stamp,
-            trigrams,
-            content_state: encode_content_state(content_state),
-            has_ascii_casefold_non_ascii,
-            symbols: symbols
-                .iter()
-                .map(|symbol| PersistedSymbol {
-                    name: symbol.name.clone(),
-                    kind: symbol.kind.clone(),
-                    line: symbol.line,
-                    utf16_column: symbol.utf16_column,
-                    signature: symbol.signature.clone(),
-                    doc_comment: symbol.doc_comment.clone(),
-                })
-                .collect(),
-        }
-    }
-
     /// Converts a persisted entry back into in-memory extracted components.
     pub(crate) fn into_extracted(
         self,
@@ -169,12 +213,18 @@ impl PersistedFileEntry {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedSnapshot {
+struct PersistedSnapshotHeader {
     magic: [u8; 8],
     schema_version: u32,
     rules_fingerprint: [u8; 32],
     gitignore_fingerprint: [u8; 32],
-    entries: Vec<PersistedFileEntry>,
+}
+
+fn snapshot_bincode_options() -> impl Options + Copy {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_DECOMPRESSED_SNAPSHOT_BYTES)
 }
 
 /// Loaded persistent snapshot entries keyed by workspace-relative path.
@@ -220,25 +270,35 @@ pub(crate) fn cache_directory() -> Option<PathBuf> {
         return Some(PathBuf::from(trimmed));
     }
 
-    #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(
-                PathBuf::from(home)
-                    .join("Library")
-                    .join("Caches")
-                    .join("MacIDEA")
-                    .join("search-index-v1"),
-            );
-        }
+    // Prevent Rust unit tests using default temp workspaces from polluting the
+    // user's persistent cache directory unless explicitly configured.
+    #[cfg(test)]
+    {
+        None
     }
 
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("macidea").join("search-index-v1"));
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return Some(
+                    PathBuf::from(home)
+                        .join("Library")
+                        .join("Caches")
+                        .join("MacIDEA")
+                        .join("search-index-v1"),
+                );
+            }
         }
+
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("macidea").join("search-index-v1"));
+            }
+        }
+        None
     }
-    None
 }
 
 /// Computes the deterministic snapshot file path inside `dir` for one `(root, rules)` key.
@@ -253,8 +313,9 @@ pub(crate) fn snapshot_path_in(dir: &Path, root: &Path, rules_fingerprint: &[u8;
 }
 
 /// Attempts to load a valid persisted snapshot from `cache_dir` matching both rule
-/// and gitignore fingerprints. Returns `None` on missing, oversized, corrupted, or
-/// stale cache files so indexing always falls back cleanly to live extraction.
+/// and gitignore fingerprints using streaming decompression. Returns `None` on
+/// missing, oversized, corrupted, or stale cache files so indexing always falls
+/// back cleanly to live extraction.
 pub(crate) fn load_snapshot_in(
     cache_dir: &Path,
     root: &Path,
@@ -268,42 +329,89 @@ pub(crate) fn load_snapshot_in(
     }
 
     let file = open_readonly_nofollow(&path)?;
-    let mut decoder = GzDecoder::new(file).take(MAX_DECOMPRESSED_SNAPSHOT_BYTES + 1);
-    let mut raw = Vec::new();
-    decoder.read_to_end(&mut raw).ok()?;
-    if (raw.len() as u64) > MAX_DECOMPRESSED_SNAPSHOT_BYTES {
-        return None;
-    }
+    let bounded = GzDecoder::new(file).take(MAX_DECOMPRESSED_SNAPSHOT_BYTES + 1);
+    let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, bounded);
+    let options = snapshot_bincode_options();
 
-    let snapshot: PersistedSnapshot = bincode::deserialize(&raw).ok()?;
-    if snapshot.magic != SNAPSHOT_MAGIC
-        || snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION
-        || snapshot.rules_fingerprint != *rules_fingerprint
-        || snapshot.gitignore_fingerprint != *gitignore_fingerprint
+    let header: PersistedSnapshotHeader = options.deserialize_from(&mut reader).ok()?;
+    if header.magic != SNAPSHOT_MAGIC
+        || header.schema_version != SNAPSHOT_SCHEMA_VERSION
+        || header.rules_fingerprint != *rules_fingerprint
+        || header.gitignore_fingerprint != *gitignore_fingerprint
     {
         return None;
     }
 
-    let entry_count = snapshot.entries.len();
-    let mut entries = FxHashMap::with_capacity_and_hasher(entry_count, Default::default());
-    for entry in snapshot.entries {
+    let declared_count: u64 = options.deserialize_from(&mut reader).ok()?;
+    if declared_count > MAX_SNAPSHOT_ENTRIES {
+        return None;
+    }
+    let entry_count = usize::try_from(declared_count).ok()?;
+    let mut entries = FxHashMap::with_capacity_and_hasher(
+        entry_count.min(MAX_INITIAL_ENTRY_PREALLOC),
+        Default::default(),
+    );
+    for _ in 0..entry_count {
+        let entry: PersistedFileEntry = options.deserialize_from(&mut reader).ok()?;
         entries.insert(entry.path.clone(), entry);
     }
+
+    // Drain to EOF so GzDecoder verifies the gzip CRC32 trailer and rejects
+    // truncated or trailing-garbage streams, and enforce the byte ceiling.
+    if !reader.fill_buf().ok()?.is_empty() || reader.get_ref().limit() == 0 {
+        return None;
+    }
+
     Some(LoadedSnapshot {
         entries,
         entry_count,
     })
 }
 
-/// Persists a completed workspace index snapshot atomically inside `cache_dir` with `0o600` permissions.
+struct BoundedWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let allowed = self.limit.saturating_sub(self.written);
+        if (buf.len() as u64) > allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Snapshot exceeds maximum uncompressed payload limit",
+            ));
+        }
+        let written = self.inner.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Streams a completed workspace index snapshot directly to disk inside `cache_dir`
+/// with `0o600` atomic rename semantics and zero intermediate full-snapshot clones.
 /// Errors are deliberately ignored because the disk cache is a pure acceleration layer.
-pub(crate) fn save_snapshot_in(
+pub(crate) fn save_snapshot_streaming_in<'a, I>(
     cache_dir: &Path,
     root: &Path,
     rules_fingerprint: [u8; 32],
     gitignore_fingerprint: [u8; 32],
-    entries: Vec<PersistedFileEntry>,
-) {
+    entry_count: usize,
+    entries: I,
+) where
+    I: IntoIterator<Item = PersistedFileEntryRef<'a>>,
+{
+    let Ok(declared_count) = u64::try_from(entry_count) else {
+        return;
+    };
+    if declared_count > MAX_SNAPSHOT_ENTRIES {
+        return;
+    }
     let path = snapshot_path_in(cache_dir, root, &rules_fingerprint);
     let Some(parent) = path.parent() else {
         return;
@@ -311,25 +419,11 @@ pub(crate) fn save_snapshot_in(
     if ensure_private_directory(parent).is_err() {
         return;
     }
-    // Reject writing if destination is a symlink.
+    // Reject writing if destination is a symlink or directory.
     if let Ok(meta) = fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || meta.is_dir() {
             return;
         }
-    }
-
-    let snapshot = PersistedSnapshot {
-        magic: SNAPSHOT_MAGIC,
-        schema_version: SNAPSHOT_SCHEMA_VERSION,
-        rules_fingerprint,
-        gitignore_fingerprint,
-        entries,
-    };
-    let Ok(encoded) = bincode::serialize(&snapshot) else {
-        return;
-    };
-    if (encoded.len() as u64) > MAX_DECOMPRESSED_SNAPSHOT_BYTES {
-        return;
     }
 
     let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -348,11 +442,46 @@ pub(crate) fn save_snapshot_in(
     let Some(file) = create_private_temp_file(&temp_path) else {
         return;
     };
-    let mut encoder = GzEncoder::new(file, Compression::fast());
-    if encoder.write_all(&encoded).is_err() {
+    let encoder = GzEncoder::new(file, Compression::fast());
+    let bounded = BoundedWriter {
+        inner: encoder,
+        written: 0,
+        limit: MAX_DECOMPRESSED_SNAPSHOT_BYTES,
+    };
+    let mut writer = BufWriter::with_capacity(STREAM_BUFFER_BYTES, bounded);
+    let options = snapshot_bincode_options();
+
+    let header = PersistedSnapshotHeader {
+        magic: SNAPSHOT_MAGIC,
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        rules_fingerprint,
+        gitignore_fingerprint,
+    };
+    if options.serialize_into(&mut writer, &header).is_err() {
         return;
     }
-    let Ok(mut file) = encoder.finish() else {
+    if options
+        .serialize_into(&mut writer, &declared_count)
+        .is_err()
+    {
+        return;
+    }
+
+    let mut written_entries = 0usize;
+    for entry in entries {
+        if options.serialize_into(&mut writer, &entry).is_err() {
+            return;
+        }
+        written_entries += 1;
+    }
+    if written_entries != entry_count {
+        return;
+    }
+
+    let Ok(bounded) = writer.into_inner() else {
+        return;
+    };
+    let Ok(mut file) = bounded.inner.finish() else {
         return;
     };
     if file.flush().is_err() {
@@ -362,6 +491,49 @@ pub(crate) fn save_snapshot_in(
 
     if fs::rename(&temp_path, &path).is_ok() {
         guard.0 = None;
+        prune_cache_directory(parent, &path);
+    }
+}
+
+/// Opportunistically bounds disk cache growth and sweeps stale orphaned temp files.
+fn prune_cache_directory(dir: &Path, keep_path: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut snapshots: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if name.starts_with(".macidea-idx-") && name.ends_with(".tmp") {
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age >= STALE_TEMP_FILE_AGE)
+            {
+                let _ = fs::remove_file(&path);
+            }
+        } else if name.ends_with(".idx.gz") && path != keep_path {
+            snapshots.push((modified, path));
+        }
+    }
+
+    let max_others = MAX_CACHED_SNAPSHOT_FILES.saturating_sub(1);
+    if snapshots.len() > max_others {
+        snapshots.sort_by_key(|(modified, _)| *modified);
+        let remove_count = snapshots.len() - max_others;
+        for (_, stale_path) in snapshots.into_iter().take(remove_count) {
+            let _ = fs::remove_file(stale_path);
+        }
     }
 }
 
@@ -420,5 +592,170 @@ fn decode_content_state(code: u8) -> Option<ContentIndexState> {
         2 => Some(ContentIndexState::Binary),
         3 => Some(ContentIndexState::UnreadableOrOversize),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "macidea-idx-persist-test-{}-{}-{seq}",
+                label,
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_stamp() -> FileStamp {
+        FileStamp {
+            size: 128,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 42,
+            inode: 9001,
+            mode: 0o100644,
+            ctime_secs: 1_700_000_001,
+            ctime_nanos: 99,
+        }
+    }
+
+    #[test]
+    fn streaming_snapshot_roundtrip_and_corruption_guards() {
+        let dir = TempDirGuard::new("roundtrip");
+        let root = PathBuf::from("/workspace/sample-project");
+        let rules_fp = [0x11u8; 32];
+        let gitignore_fp = [0x22u8; 32];
+        let symbols = vec![
+            IndexedSymbol {
+                name: "AlphaService".to_string(),
+                kind: "struct".to_string(),
+                line: 12,
+                utf16_column: 5,
+                signature: "pub struct AlphaService".to_string(),
+                doc_comment: Some("Handles alpha traffic".to_string()),
+            },
+            IndexedSymbol {
+                name: "run".to_string(),
+                kind: "function".to_string(),
+                line: 20,
+                utf16_column: 4,
+                signature: "pub fn run(&self)".to_string(),
+                doc_comment: None,
+            },
+        ];
+        let trigrams = vec![0x616263, 0x646566, 0x78797a];
+
+        save_snapshot_streaming_in(
+            &dir.0,
+            &root,
+            rules_fp,
+            gitignore_fp,
+            1,
+            std::iter::once(PersistedFileEntryRef::new(
+                "src/alpha.rs",
+                sample_stamp(),
+                &trigrams,
+                ContentIndexState::Indexed,
+                true,
+                &symbols,
+            )),
+        );
+
+        let loaded =
+            load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).expect("load roundtrip");
+        assert_eq!(loaded.entry_count, 1);
+        let entry = loaded.entries.get("src/alpha.rs").expect("alpha entry");
+        assert_eq!(entry.stamp, sample_stamp());
+        let (path, loaded_trigrams, state, loaded_symbols, casefold) = entry
+            .clone()
+            .into_extracted()
+            .expect("decode persisted entry");
+        assert_eq!(path, "src/alpha.rs");
+        assert_eq!(loaded_trigrams, trigrams);
+        assert_eq!(state, ContentIndexState::Indexed);
+        assert!(casefold);
+        assert_eq!(loaded_symbols.len(), 2);
+        assert_eq!(
+            loaded_symbols[0].doc_comment.as_deref(),
+            Some("Handles alpha traffic")
+        );
+        assert_eq!(loaded_symbols[1].doc_comment, None);
+
+        // Truncating the gzip trailer must be rejected cleanly.
+        let snapshot_path = snapshot_path_in(&dir.0, &root, &rules_fp);
+        let raw_bytes = fs::read(&snapshot_path).expect("read snapshot bytes");
+        assert!(raw_bytes.len() > 8);
+        fs::write(&snapshot_path, &raw_bytes[..raw_bytes.len() - 4]).expect("truncate gzip");
+        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).is_none());
+
+        // A crafted header with declared_count exceeding MAX_SNAPSHOT_ENTRIES must be rejected.
+        let options = snapshot_bincode_options();
+        let file = fs::File::create(&snapshot_path).expect("rewrite crafted snapshot");
+        let mut encoder = GzEncoder::new(file, Compression::fast());
+        let header = PersistedSnapshotHeader {
+            magic: SNAPSHOT_MAGIC,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            rules_fingerprint: rules_fp,
+            gitignore_fingerprint: gitignore_fp,
+        };
+        options
+            .serialize_into(&mut encoder, &header)
+            .expect("write header");
+        options
+            .serialize_into(&mut encoder, &(MAX_SNAPSHOT_ENTRIES + 1))
+            .expect("write oversized count");
+        encoder.finish().expect("finish crafted gzip");
+        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).is_none());
+
+        // Unexpected trailing bytes after a valid 0-entry payload must be rejected.
+        let file = fs::File::create(&snapshot_path).expect("rewrite trailing-bytes snapshot");
+        let mut encoder = GzEncoder::new(file, Compression::fast());
+        options
+            .serialize_into(&mut encoder, &header)
+            .expect("write header");
+        options
+            .serialize_into(&mut encoder, &0u64)
+            .expect("write zero count");
+        encoder
+            .write_all(b"trailing-garbage")
+            .expect("write trailing bytes");
+        encoder.finish().expect("finish trailing gzip");
+        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).is_none());
+    }
+
+    #[test]
+    fn prune_cache_directory_caps_snapshot_files() {
+        let dir = TempDirGuard::new("prune");
+        let total = MAX_CACHED_SNAPSHOT_FILES + 5;
+        for idx in 0..total {
+            fs::write(dir.0.join(format!("snap-{idx:03}.idx.gz")), b"dummy")
+                .expect("write dummy snapshot");
+        }
+        let newest = dir.0.join("newest-keep.idx.gz");
+        fs::write(&newest, b"keep").expect("write newest snapshot");
+
+        prune_cache_directory(&dir.0, &newest);
+
+        let remaining: Vec<PathBuf> = fs::read_dir(&dir.0)
+            .expect("read cache dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("gz"))
+            .collect();
+        assert_eq!(remaining.len(), MAX_CACHED_SNAPSHOT_FILES);
+        assert!(newest.exists());
     }
 }
