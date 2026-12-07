@@ -271,7 +271,8 @@ final class DocumentFeatureModel: ObservableObject {
     func openFile(
         _ url: URL,
         isReadOnly: Bool = false,
-        displayPath: String? = nil
+        displayPath: String? = nil,
+        allowExternal: Bool = false
     ) {
         let normalizedURL = url.standardizedFileURL
         let filePath = normalizedURL.path
@@ -295,7 +296,8 @@ final class DocumentFeatureModel: ObservableObject {
             normalizedURL,
             isReadOnly: isReadOnly,
             displayPath: displayPath,
-            activateWhenReady: true
+            activateWhenReady: true,
+            allowExternal: allowExternal
         ) }
     }
 
@@ -426,7 +428,8 @@ final class DocumentFeatureModel: ObservableObject {
         isReadOnly: Bool,
         displayPath: String?,
         activateWhenReady: Bool,
-        asPreview: Bool = false
+        asPreview: Bool = false,
+        allowExternal: Bool = false
     ) async {
         let normalizedURL = url.standardizedFileURL
         let filePath = normalizedURL.path
@@ -465,7 +468,7 @@ final class DocumentFeatureModel: ObservableObject {
         // One owned load serves every caller; cancelling a preview must not cancel another caller's load.
         let task = Task { @MainActor in
             await loadFile(normalizedURL, isReadOnly: isReadOnly, displayPath: displayPath,
-                           activateWhenReady: activateWhenReady, requestID: requestID)
+                           activateWhenReady: activateWhenReady, allowExternal: allowExternal, requestID: requestID)
         }
         pendingFileOpenRequests[filePath] = (requestID, task, asPreview)
         await task.value
@@ -473,7 +476,7 @@ final class DocumentFeatureModel: ObservableObject {
 
     private func loadFile(
         _ normalizedURL: URL, isReadOnly: Bool, displayPath: String?,
-        activateWhenReady: Bool, requestID: UUID
+        activateWhenReady: Bool, allowExternal: Bool, requestID: UUID
     ) async {
         let filePath = normalizedURL.path
         defer {
@@ -492,7 +495,7 @@ final class DocumentFeatureModel: ObservableObject {
         // the MainActor in a single hop so opening files never triggers redundant stat()
         // syscalls or full-buffer scans on the UI thread.
         let relativePath = workspaceRelativePath(for: normalizedURL, root: openingWorkspaceURL)
-        guard relativePath != nil || isReadOnly else {
+        guard relativePath != nil || isReadOnly || allowExternal else {
             notify?("This file is outside the current workspace")
             return
         }

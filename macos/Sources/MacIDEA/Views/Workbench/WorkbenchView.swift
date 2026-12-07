@@ -1217,7 +1217,7 @@ struct WorkbenchView: View {
                 dockedEdgePane(
                     edge: .right,
                     allTools: tools,
-                    projectTreeRowHeight: settings.projectTreeRowHeight
+                    projectTreeRowHeight: settings.effectiveProjectTreeRowHeight
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .workbenchPaneChrome(
@@ -1352,7 +1352,7 @@ struct WorkbenchView: View {
                 dockedEdgePane(
                     edge: .left,
                     allTools: tools,
-                    projectTreeRowHeight: settings.projectTreeRowHeight
+                    projectTreeRowHeight: settings.effectiveProjectTreeRowHeight
                 )
             },
             editor: {
@@ -1375,7 +1375,7 @@ struct WorkbenchView: View {
                 dockedEdgePane(
                     edge: .bottom,
                     allTools: tools,
-                    projectTreeRowHeight: settings.projectTreeRowHeight
+                    projectTreeRowHeight: settings.effectiveProjectTreeRowHeight
                 )
             }
         )

@@ -15,6 +15,7 @@ struct QuickSwitchSchemeView: View {
         case editorColorScheme
         case appearance
         case viewMode
+        case scratchFile
         case language
         case fontSize
     }
@@ -49,6 +50,7 @@ struct QuickSwitchSchemeView: View {
         case .editorColorScheme: "Editor Color Scheme"
         case .appearance: "Appearance"
         case .viewMode: "View Mode"
+        case .scratchFile: "New Scratch File"
         case .language: "Language"
         case .fontSize: "Editor Font Size"
         }
@@ -97,7 +99,11 @@ struct QuickSwitchSchemeView: View {
                 SwitchRow(
                     id: "font-size", number: 7, title: "Editor Font Size",
                     subtitle: "\(Int(settings.editorFontSize)) pt", isActive: false, hasSubmenu: true, onPreview: nil
-                ) { submenu = .fontSize; selectedIndex = 0 }
+                ) { submenu = .fontSize; selectedIndex = 0 },
+                SwitchRow(
+                    id: "scratch-file", number: 8, title: "New Scratch File…",
+                    subtitle: "Go / Rust / Python / TS / SQL", isActive: false, hasSubmenu: true, onPreview: nil
+                ) { submenu = .scratchFile; selectedIndex = 0 }
             ]
         case .uiTheme:
             return AppColorTheme.allCases.enumerated().map { idx, theme in
@@ -188,13 +194,37 @@ struct QuickSwitchSchemeView: View {
                     model.dismissQuickSwitchScheme()
                 },
                 SwitchRow(
-                    id: "reset-layout", number: 5, title: "Reset Default Layout",
+                    id: "compact-mode", number: 5,
+                    title: "Compact Mode",
+                    subtitle: settings.compactModeEnabled ? "Enabled" : "Disabled",
+                    isActive: settings.compactModeEnabled, hasSubmenu: false, onPreview: nil
+                ) {
+                    settings.compactModeEnabled.toggle()
+                    model.dismissQuickSwitchScheme()
+                },
+                SwitchRow(
+                    id: "reset-layout", number: 6, title: "Reset Default Layout",
                     subtitle: nil, isActive: false, hasSubmenu: false, onPreview: nil
                 ) {
                     model.resetWorkbenchLayout()
                     model.dismissQuickSwitchScheme()
                 }
             ]
+        case .scratchFile:
+            return ScratchFileLanguage.allCases.enumerated().map { idx, lang in
+                SwitchRow(
+                    id: "scratch:\(lang.rawValue)",
+                    number: idx + 1,
+                    title: lang.title,
+                    subtitle: ".\(lang.fileExtension)",
+                    isActive: false,
+                    hasSubmenu: false,
+                    onPreview: nil
+                ) {
+                    model.createAndOpenScratchFile(language: lang)
+                    model.dismissQuickSwitchScheme()
+                }
+            }
         case .language:
             let available = MacIDEALocalizationCenter.shared.availableLanguages
             return available.enumerated().map { idx, pack in
@@ -280,7 +310,7 @@ struct QuickSwitchSchemeView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    Text(titleText)
+                    Text(LocalizedStringKey(titleText))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(MacIDEATheme.primaryText)
                     Spacer()
@@ -314,14 +344,14 @@ struct QuickSwitchSchemeView: View {
                                     .foregroundStyle(isSelected ? Color.white.opacity(0.85) : MacIDEATheme.tertiaryText)
                                     .frame(width: 18, alignment: .trailing)
 
-                                Text(row.title)
+                                Text(LocalizedStringKey(row.title))
                                     .font(.system(size: 12.5, weight: row.isActive ? .semibold : .regular))
                                     .foregroundStyle(isSelected ? Color.white : MacIDEATheme.primaryText)
 
                                 Spacer(minLength: 8)
 
                                 if let subtitle = row.subtitle {
-                                    Text(subtitle)
+                                    Text(LocalizedStringKey(subtitle))
                                         .font(.system(size: 11))
                                         .foregroundStyle(isSelected ? Color.white.opacity(0.82) : MacIDEATheme.secondaryText)
                                 }

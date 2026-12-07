@@ -46,6 +46,7 @@ struct EditorAreaView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @State private var hoveredTabItem: EditorTabItem?
     @State private var tabDragState = EditorTabDragState.idle
@@ -728,6 +729,8 @@ struct EditorAreaView: View {
         let isActive = model.activeEditorTerminalSession == nil
             && model.activeDocumentID == document.id
 
+        let fileTintColor = model.fileColorTint(for: document.url)?
+            .backgroundColor(isDark: colorScheme == .dark)
         return HStack(spacing: 0) {
             editorDocumentTabDragSource(document, isActive: isActive)
 
@@ -751,9 +754,9 @@ struct EditorAreaView: View {
         }
         .background(
             isActive
-                ? MacIDEATheme.activeTabBackground
+                ? (fileTintColor ?? MacIDEATheme.activeTabBackground)
                 : (dropSide == nil
-                    ? MacIDEATheme.inactiveTabBackground
+                    ? (fileTintColor?.opacity(0.65) ?? MacIDEATheme.inactiveTabBackground)
                     : MacIDEATheme.accent.opacity(0.13))
         )
         .overlay(alignment: .bottom) {

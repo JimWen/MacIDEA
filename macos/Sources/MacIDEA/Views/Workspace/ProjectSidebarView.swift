@@ -154,6 +154,7 @@ struct ProjectSidebarView: View {
                                         hasGitRepository: gitStatus.repositoryRoot != nil,
                                         directoryIconKind: rowDirectoryIcon,
                                         currentDirectoryMark: rowMark,
+                                        fileColorTint: model.fileColorTint(for: rowNode.url),
                                         actions: treeActions,
                                         onToggleDirectory: { node, currentlyExpanded in
                                             toggleDirectory(node, isCurrentlyExpanded: currentlyExpanded)
@@ -538,6 +539,9 @@ private final class ProjectTreeActions: @unchecked Sendable {
     nonisolated func showProjectLocalHistory() {
         Task { @MainActor in self.model.showProjectLocalHistory() }
     }
+    nonisolated func setFileColor(_ url: URL, tint: FileColorTint?) {
+        Task { @MainActor in self.model.setFileColor(for: url, tint: tint) }
+    }
     func javaIconKind(_ url: URL) async -> MacIDEAIconKind? {
         await model.javaIconKind(for: url)
     }
@@ -561,9 +565,11 @@ private struct FileNodeRow: View, Equatable {
     let hasGitRepository: Bool
     let directoryIconKind: MacIDEAIconKind
     let currentDirectoryMark: WorkspaceDirectoryMark?
+    let fileColorTint: FileColorTint?
     let actions: ProjectTreeActions
     let onToggleDirectory: (FileNode, Bool) -> Void
     let onContextMenuPathChange: (String?) -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var resolvedJavaIconKind: MacIDEAIconKind?
     @State private var resolvedFileIconKind: MacIDEAIconKind?
     @State private var isExecutableFile = false
@@ -589,6 +595,7 @@ private struct FileNodeRow: View, Equatable {
             && lhs.hasGitRepository == rhs.hasGitRepository
             && lhs.directoryIconKind == rhs.directoryIconKind
             && lhs.currentDirectoryMark == rhs.currentDirectoryMark
+            && lhs.fileColorTint == rhs.fileColorTint
     }
 
     private var rowWidth: CGFloat {
@@ -635,6 +642,10 @@ private struct FileNodeRow: View, Equatable {
             .padding(.trailing, 8)
             .frame(width: rowWidth, alignment: .leading)
             .frame(height: rowHeight)
+            .background(
+                RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.projectTreeSelectionCornerRadius)
+                    .fill(fileColorTint?.backgroundColor(isDark: colorScheme == .dark) ?? Color.clear)
+            )
             .contentShape(Rectangle())
             .macideaRowHover(
                 isActive: isContextMenuActive,
@@ -681,6 +692,10 @@ private struct FileNodeRow: View, Equatable {
             .padding(.trailing, 8)
             .frame(width: rowWidth, alignment: .leading)
             .frame(height: rowHeight)
+            .background(
+                RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.projectTreeSelectionCornerRadius)
+                    .fill(fileColorTint?.backgroundColor(isDark: colorScheme == .dark) ?? Color.clear)
+            )
             .contentShape(Rectangle())
             .macideaRowHover(
                 isActive: isSelected || isContextMenuActive,
@@ -758,6 +773,25 @@ private struct FileNodeRow: View, Equatable {
                 actions.copyReference(url, kind: .fileName)
             }
         ])
+    }
+
+    private func fileColorSubmenu(for url: URL) -> MacIDEAContextMenuItem {
+        var colorItems: [MacIDEAContextMenuItem] = FileColorTint.allCases.map { tint in
+            .action(
+                tint.title,
+                systemImage: "circle.fill",
+                shortcut: fileColorTint == tint ? "✓" : nil
+            ) {
+                actions.setFileColor(url, tint: tint)
+            }
+        }
+        colorItems.append(.separator)
+        colorItems.append(
+            .action("Clear Color", systemImage: "xmark.circle") {
+                actions.setFileColor(url, tint: nil)
+            }
+        )
+        return .submenu("File Color", items: colorItems)
     }
 
     private func openInSubmenu(for url: URL) -> MacIDEAContextMenuItem {
@@ -866,7 +900,12 @@ private struct FileNodeRow: View, Equatable {
                     actions.showProjectLocalHistory()
                 }
             ]),
-            .submenu("Mark Directory As", items: directoryMarkMenuItems),
+            .submenu("Mark Directory As", items: directoryMarkMenuItems)
+        ]
+        if depth > 0 {
+            items.append(fileColorSubmenu(for: node.url))
+        }
+        items += [
             openInSubmenu(for: node.url),
             .separator,
             .action("Reload from Disk", systemImage: "arrow.clockwise") {
@@ -1014,6 +1053,7 @@ private struct FileNodeRow: View, Equatable {
                     actions.showLocalHistory(node.url)
                 }
             ]),
+            fileColorSubmenu(for: node.url),
             openInSubmenu(for: node.url),
             .separator,
             .action("Reload from Disk", systemImage: "arrow.clockwise") {

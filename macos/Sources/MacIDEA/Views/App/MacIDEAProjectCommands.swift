@@ -184,6 +184,8 @@ private struct MacIDEAViewCommands: Commands {
                     items.button("Increase Font Size", .zoomIn)
                     items.button("Decrease Font Size", .zoomOut)
                     items.button("Reset Font Size", .resetZoom)
+                    appearanceToggle("Compact Mode", selected: items.snapshot.compactModeEnabled,
+                                     command: .toggleCompactMode)
                 }
                 Divider()
                 items.button("Appearance Settings…", .appearanceSettings)
@@ -241,6 +243,14 @@ private struct MacIDEAFileCommands: Commands {
                 items.button("Project from Existing Folder…", .newProject)
                 items.button("File…", .newFile)
                 items.button("Directory…", .newDirectory)
+                Divider()
+                Menu("Scratch File") {
+                    ForEach(ScratchFileLanguage.allCases) { language in
+                        Button(LocalizedStringKey(language.title)) {
+                            items.presentation.performAppearance(.newScratchFile(language))
+                        }
+                    }
+                }
             }
             items.button("Open…", .openProject)
             items.button("Open File…", .openFile)

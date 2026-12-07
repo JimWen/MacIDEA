@@ -15,6 +15,9 @@ final class AppSettings: ObservableObject {
         static let editorColorSchemeID = "settings.editorColorSchemeID"
         static let importedEditorColorSchemes = "settings.importedEditorColorSchemes"
         static let workbenchLayoutPreset = "settings.workbenchLayoutPreset"
+        static let compactModeEnabled = "settings.compactModeEnabled"
+        static let fileColorsEnabled = "settings.fileColorsEnabled"
+        static let fileColorRules = "settings.fileColorRules"
         static let language = "settings.language"
         static let dismissedChinesePackPrompt = "settings.dismissedChinesePackPrompt"
         static let editorFontSize = "settings.editorFontSize"
@@ -126,6 +129,22 @@ final class AppSettings: ObservableObject {
     @Published var workbenchLayoutPreset: WorkbenchLayoutPreset {
         didSet { defaults.set(workbenchLayoutPreset.rawValue, forKey: Key.workbenchLayoutPreset) }
     }
+    @Published var compactModeEnabled: Bool {
+        didSet {
+            defaults.set(compactModeEnabled, forKey: Key.compactModeEnabled)
+            syncThemeRuntime()
+        }
+    }
+    @Published var fileColorsEnabled: Bool {
+        didSet { defaults.set(fileColorsEnabled, forKey: Key.fileColorsEnabled) }
+    }
+    @Published var fileColorRules: [FileColorRule] {
+        didSet {
+            if let data = try? JSONEncoder().encode(fileColorRules) {
+                defaults.set(data, forKey: Key.fileColorRules)
+            }
+        }
+    }
     @Published var language: AppLanguage {
         didSet {
             guard !isSyncingLanguageSelection else { return }
@@ -164,6 +183,11 @@ final class AppSettings: ObservableObject {
     }
     @Published var projectTreeRowHeight: Double {
         didSet { defaults.set(projectTreeRowHeight, forKey: Key.projectTreeRowHeight) }
+    }
+
+    var effectiveProjectTreeRowHeight: CGFloat {
+        let base = CGFloat(projectTreeRowHeight)
+        return compactModeEnabled ? max(18, base - 4) : base
     }
     @Published var tabWidth: Int { didSet { defaults.set(tabWidth, forKey: Key.tabWidth) } }
     @Published var editorTabLayoutMode: EditorTabLayoutMode {
@@ -280,6 +304,14 @@ final class AppSettings: ObservableObject {
         workbenchLayoutPreset = WorkbenchLayoutPreset(
             rawValue: defaults.string(forKey: Key.workbenchLayoutPreset) ?? ""
         ) ?? .aiCodingRightTerminal
+        compactModeEnabled = defaults.object(forKey: Key.compactModeEnabled) as? Bool ?? false
+        fileColorsEnabled = defaults.object(forKey: Key.fileColorsEnabled) as? Bool ?? true
+        if let data = defaults.data(forKey: Key.fileColorRules),
+           let decoded = try? JSONDecoder().decode([FileColorRule].self, from: data) {
+            fileColorRules = decoded
+        } else {
+            fileColorRules = []
+        }
         let savedLanguageRaw = defaults.string(forKey: Key.language) ?? AppLanguage.english.rawValue
         let normalizedLanguageID = savedLanguageRaw.isEmpty ? AppLanguage.english.rawValue : savedLanguageRaw
         language = AppLanguage(rawValue: normalizedLanguageID) ?? .english
@@ -526,6 +558,9 @@ final class AppSettings: ObservableObject {
         themePreference = .dark
         editorColorSchemeID = EditorColorSchemeRegistry.followUIThemeID
         workbenchLayoutPreset = .aiCodingRightTerminal
+        compactModeEnabled = false
+        fileColorsEnabled = true
+        fileColorRules = []
         language = .english
         editorFontSize = 13
         editorSoftWrapEnabled = false
@@ -604,6 +639,30 @@ final class AppSettings: ObservableObject {
         )
     }
 
+    func setFileColor(forRelativePath path: String, tint: FileColorTint?) {
+        let normalized = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !normalized.isEmpty else { return }
+        var updated = fileColorRules
+        updated.removeAll { $0.pattern == normalized }
+        if let tint {
+            updated.append(FileColorRule(pattern: normalized, tint: tint))
+        }
+        fileColorRules = updated
+    }
+
+    func applyRecommendedFileColorPresets() {
+        var updated = fileColorRules
+        for preset in FileColorRule.recommendedPresets {
+            if !updated.contains(where: { $0.pattern == preset.pattern }) {
+                updated.append(preset)
+            }
+        }
+        fileColorsEnabled = true
+        fileColorRules = updated
+    }
+
     private func syncThemeRuntime(postNotification: Bool = true) {
         let nextRevision = AppThemeRuntime.shared.update(
             theme: colorTheme,
@@ -612,6 +671,7 @@ final class AppSettings: ObservableObject {
             preferredDarkTheme: preferredDarkUITheme,
             editorColorSchemeID: editorColorSchemeID,
             importedSchemes: importedEditorColorSchemes,
+            compactModeEnabled: compactModeEnabled,
             postNotification: postNotification
         )
         themeRevision = nextRevision
@@ -957,6 +1017,7 @@ final class AppThemeRuntime: @unchecked Sendable {
     private var preferredDarkValue: AppColorTheme = .islandsDark
     private var schemeIDValue: String = EditorColorSchemeRegistry.followUIThemeID
     private var importedSchemesValue: [EditorColorScheme] = []
+    private var compactModeValue = false
     private var revisionValue: UInt64 = 0
 
     private init() {}
@@ -969,6 +1030,7 @@ final class AppThemeRuntime: @unchecked Sendable {
             preferredDarkTheme: preferredDarkTheme,
             editorColorSchemeID: editorColorSchemeID,
             importedSchemes: importedSchemes,
+            compactModeEnabled: compactModeEnabled,
             postNotification: true
         )
     }
@@ -981,6 +1043,7 @@ final class AppThemeRuntime: @unchecked Sendable {
         preferredDarkTheme: AppColorTheme,
         editorColorSchemeID: String,
         importedSchemes: [EditorColorScheme],
+        compactModeEnabled: Bool = false,
         postNotification: Bool = true
     ) -> UInt64 {
         lock.lock()
@@ -990,6 +1053,7 @@ final class AppThemeRuntime: @unchecked Sendable {
         preferredDarkValue = preferredDarkTheme
         schemeIDValue = editorColorSchemeID
         importedSchemesValue = importedSchemes
+        compactModeValue = compactModeEnabled
         revisionValue &+= 1
         let revision = revisionValue
         lock.unlock()
@@ -1040,6 +1104,12 @@ final class AppThemeRuntime: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return importedSchemesValue
+    }
+
+    var compactModeEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return compactModeValue
     }
 
     var revision: UInt64 {

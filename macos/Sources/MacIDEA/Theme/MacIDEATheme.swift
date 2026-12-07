@@ -682,28 +682,30 @@ enum MacIDEATheme {
     }
 
     /// 统一的尺寸与间距刻度，避免各视图各写一套魔法数字。
+    /// 支持 Compact Mode 全局密度切换，保持默认（非紧凑）数值完全不变。
     enum Metrics {
-        static let rowHeight: CGFloat = 24
-        static let treeRowHeight: CGFloat = 27
+        static var isCompact: Bool { AppThemeRuntime.shared.compactModeEnabled }
+        static var rowHeight: CGFloat { isCompact ? 20 : 24 }
+        static var treeRowHeight: CGFloat { isCompact ? 22 : 27 }
         // IntelliJ IDEA New UI uses contiguous project-tree rows, 4/12 pt
         // tree insets, and an 8 pt selection arc (4 pt corner radius).
         static let projectTreeRowSpacing: CGFloat = 1
-        static let projectTreeContentVerticalInset: CGFloat = 4
-        static let projectTreeContentHorizontalInset: CGFloat = 12
+        static var projectTreeContentVerticalInset: CGFloat { isCompact ? 2 : 4 }
+        static var projectTreeContentHorizontalInset: CGFloat { isCompact ? 8 : 12 }
         static let projectTreeSelectionCornerRadius: CGFloat = 4
-        static let treeIconSize: CGFloat = 16
-        static let treeFontSize: CGFloat = 13.5
-        static let tabHeight: CGFloat = 40
-        static let tabFontSize: CGFloat = 13
-        static let tabIconSize: CGFloat = 16
+        static var treeIconSize: CGFloat { isCompact ? 14 : 16 }
+        static var treeFontSize: CGFloat { isCompact ? 12.5 : 13.5 }
+        static var tabHeight: CGFloat { isCompact ? 32 : 40 }
+        static var tabFontSize: CGFloat { isCompact ? 12 : 13 }
+        static var tabIconSize: CGFloat { isCompact ? 14 : 16 }
         static let tabUnderlineHeight: CGFloat = 3
         static let projectTabFontSize: CGFloat = 12
-        static let projectTabHeight: CGFloat = 30
+        static var projectTabHeight: CGFloat { isCompact ? 26 : 30 }
         static let toolbarIconSize: CGFloat = 14
-        static let toolbarButtonSize: CGFloat = 28
-        static let toolbarHeight: CGFloat = 40
-        static let toolWindowHeaderHeight: CGFloat = 40
-        static let statusBarHeight: CGFloat = 28
+        static var toolbarButtonSize: CGFloat { isCompact ? 24 : 28 }
+        static var toolbarHeight: CGFloat { isCompact ? 34 : 40 }
+        static var toolWindowHeaderHeight: CGFloat { isCompact ? 32 : 40 }
+        static var statusBarHeight: CGFloat { isCompact ? 24 : 28 }
         static let cornerRadius: CGFloat = 5
         static let contextMenuCornerRadius: CGFloat = 9
         static let popupCornerRadius: CGFloat = 10

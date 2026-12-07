@@ -361,6 +361,40 @@ struct SettingsView: View {
                     )
                 }
 
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.compactModeEnabled,
+                    title: "Compact mode (tighter toolbars, tabs, and tree rows)"
+                )
+
+                Divider().padding(.vertical, 2)
+
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.fileColorsEnabled,
+                    title: "Show File Colors in Project tree and editor tabs"
+                )
+
+                HStack(spacing: 8) {
+                    Button("Apply Recommended Scope Colors") {
+                        settings.applyRecommendedFileColorPresets()
+                    }
+                    .buttonStyle(MacIDEASecondaryButtonStyle(horizontalPadding: 12, height: 26, fontSize: 12))
+
+                    if !settings.fileColorRules.isEmpty {
+                        Button("Clear All") {
+                            settings.fileColorRules = []
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MacIDEATheme.error)
+                        .macideaPointer()
+                    }
+
+                    Spacer()
+                    Text("\(settings.fileColorRules.count) rule(s)")
+                        .font(MacIDEATheme.smallFont)
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                }
+
                 Divider().padding(.vertical, 2)
 
                 Text("Workbench background")

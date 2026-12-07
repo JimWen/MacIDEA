@@ -1308,7 +1308,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     func openFile(
         _ url: URL,
         isReadOnly: Bool = false,
-        displayPath: String? = nil
+        displayPath: String? = nil,
+        allowExternal: Bool = false
     ) {
         selectedChange = nil
         closeBranchComparison()
@@ -1318,7 +1319,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             openMediaFile(url, kind: mediaKind)
             return
         }
-        documentFeature.openFile(url, isReadOnly: isReadOnly, displayPath: displayPath)
+        documentFeature.openFile(url, isReadOnly: isReadOnly, displayPath: displayPath, allowExternal: allowExternal)
     }
 
     func openStandaloneFile(_ url: URL) {

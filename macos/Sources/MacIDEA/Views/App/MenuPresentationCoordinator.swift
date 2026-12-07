@@ -10,6 +10,7 @@ struct ProjectMenuRenderState: Equatable {
     var editorColorSchemeID: String = EditorColorSchemeRegistry.followUIThemeID
     var editorColorSchemeOptions: [EditorColorSchemeOption] = EditorColorSchemeRegistry.options(including: [])
     var editorTabLayoutMode: EditorTabLayoutMode = .singleLine
+    var compactModeEnabled: Bool = false
 
     func isEnabled(_ command: ProjectMenuCommand) -> Bool { project.enabled.contains(command) }
 }
@@ -19,6 +20,8 @@ enum AppearanceMenuCommand {
     case editorColorScheme(String)
     case themePreference(AppThemePreference)
     case editorTabLayout(EditorTabLayoutMode)
+    case toggleCompactMode
+    case newScratchFile(ScratchFileLanguage)
 }
 
 /// Commands subscribe only to renderState. Native tracking may defer its next
@@ -217,7 +220,8 @@ final class MenuPresentationCoordinator: ObservableObject {
             colorTheme: settings.colorTheme, themePreference: settings.themePreference,
             editorColorSchemeID: settings.editorColorSchemeID,
             editorColorSchemeOptions: settings.availableEditorColorSchemeOptions,
-            editorTabLayoutMode: settings.editorTabLayoutMode
+            editorTabLayoutMode: settings.editorTabLayoutMode,
+            compactModeEnabled: settings.compactModeEnabled
         )
         guard !environment.isTrackingMenu, next != renderState else { return }
         renderState = next
@@ -282,6 +286,9 @@ final class MenuPresentationCoordinator: ObservableObject {
         case .editorColorScheme(let schemeID): settings.editorColorSchemeID = schemeID
         case .themePreference(let value): settings.themePreference = value
         case .editorTabLayout(let value): settings.editorTabLayoutMode = value
+        case .toggleCompactMode: settings.compactModeEnabled.toggle()
+        case .newScratchFile(let language):
+            host?.model.createAndOpenScratchFile(language: language)
         }
     }
 
