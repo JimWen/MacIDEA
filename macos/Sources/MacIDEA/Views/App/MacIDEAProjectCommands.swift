@@ -288,6 +288,7 @@ private struct MacIDEAFindCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .pasteboard) {
             Divider()
+            items.button("Inline AI Edit…", .inlineAIEdit)
             Menu("Find") {
                 items.button("Find…", .findInFile)
                 items.button("Replace…", .replaceInFile)

@@ -155,3 +155,102 @@ public extension AIAgentWorkspaceHost {
 
     func readImageData(at path: String, maxBytes: Int) -> (mimeType: String, data: Data)? { nil }
 }
+
+// MARK: - Loopback Read-Only IDE MCP Server Contracts
+
+public struct IDEMCPOpenDocumentSnapshot: Equatable, Sendable {
+    public let relativePath: String
+    public let isDirty: Bool
+    public let lineCount: Int
+    public let isActive: Bool
+
+    public init(
+        relativePath: String,
+        isDirty: Bool,
+        lineCount: Int,
+        isActive: Bool
+    ) {
+        self.relativePath = relativePath
+        self.isDirty = isDirty
+        self.lineCount = lineCount
+        self.isActive = isActive
+    }
+}
+
+public struct IDEMCPDiagnosticSnapshot: Equatable, Sendable {
+    public let relativePath: String
+    public let line: Int
+    public let severity: String
+    public let message: String
+
+    public init(relativePath: String, line: Int, severity: String, message: String) {
+        self.relativePath = relativePath
+        self.line = line
+        self.severity = severity
+        self.message = message
+    }
+}
+
+public struct IDEMCPWorkspaceSnapshot: Equatable, Sendable {
+    public let workspacePath: String?
+    public let activeRelativePath: String?
+    public let cursorLine: Int?
+    public let cursorColumn: Int?
+    public let gitBranch: String?
+    public let gitChangedFiles: [String]
+    public let openDocuments: [IDEMCPOpenDocumentSnapshot]
+    public let diagnostics: [IDEMCPDiagnosticSnapshot]
+
+    public init(
+        workspacePath: String? = nil,
+        activeRelativePath: String? = nil,
+        cursorLine: Int? = nil,
+        cursorColumn: Int? = nil,
+        gitBranch: String? = nil,
+        gitChangedFiles: [String] = [],
+        openDocuments: [IDEMCPOpenDocumentSnapshot] = [],
+        diagnostics: [IDEMCPDiagnosticSnapshot] = []
+    ) {
+        self.workspacePath = workspacePath
+        self.activeRelativePath = activeRelativePath
+        self.cursorLine = cursorLine
+        self.cursorColumn = cursorColumn
+        self.gitBranch = gitBranch
+        self.gitChangedFiles = gitChangedFiles
+        self.openDocuments = openDocuments
+        self.diagnostics = diagnostics
+    }
+}
+
+public struct IDEMCPServerEndpoint: Equatable, Sendable {
+    public let port: UInt16
+    public let bearerToken: String
+
+    public var urlString: String {
+        "http://127.0.0.1:\(port)/mcp"
+    }
+
+    public init(port: UInt16, bearerToken: String) {
+        self.port = port
+        self.bearerToken = bearerToken
+    }
+}
+
+@MainActor
+public protocol IDEMCPServing: AnyObject {
+    var endpoint: IDEMCPServerEndpoint? { get }
+    var isRunning: Bool { get }
+    func start(
+        snapshotProvider: @escaping @MainActor () -> IDEMCPWorkspaceSnapshot,
+        bufferReader: @escaping @MainActor (_ relativePath: String, _ maxBytes: Int) -> String?
+    ) async throws -> IDEMCPServerEndpoint
+    func stop()
+}
+
+public extension IDEMCPServing {
+    func start(
+        snapshotProvider: @escaping @MainActor () -> IDEMCPWorkspaceSnapshot
+    ) async throws -> IDEMCPServerEndpoint {
+        try await start(snapshotProvider: snapshotProvider, bufferReader: { _, _ in nil })
+    }
+}

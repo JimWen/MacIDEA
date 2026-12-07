@@ -49,6 +49,8 @@ final class AppServices {
     let credentialResolver: any AIProviderCredentialResolver
     let aiConfigurationSources: [any AIConfigurationSource]
     let aiAgentWorkspaceHostBuilder: any AIAgentWorkspaceHostBuilding
+    let aiStreamingTransport: (any AIHTTPStreamingTransport)?
+    let ideMCPServer: (any IDEMCPServing)?
     let recentProjectsStore: RecentProjectsStore
     let workspaceSessionStore: WorkspaceSessionStore
     let directoryMarkStore: any WorkspaceDirectoryMarkStoring
@@ -93,6 +95,8 @@ final class AppServices {
         credentialResolver: any AIProviderCredentialResolver,
         aiConfigurationSources: [any AIConfigurationSource],
         aiAgentWorkspaceHostBuilder: any AIAgentWorkspaceHostBuilding = UnavailableAIAgentWorkspaceHostBuilder(),
+        aiStreamingTransport: (any AIHTTPStreamingTransport)? = nil,
+        ideMCPServer: (any IDEMCPServing)? = nil,
         recentProjectsStore: RecentProjectsStore,
         workspaceSessionStore: WorkspaceSessionStore,
         directoryMarkStore: any WorkspaceDirectoryMarkStoring,
@@ -150,6 +154,8 @@ final class AppServices {
         self.credentialResolver = credentialResolver
         self.aiConfigurationSources = aiConfigurationSources
         self.aiAgentWorkspaceHostBuilder = aiAgentWorkspaceHostBuilder
+        self.aiStreamingTransport = aiStreamingTransport
+        self.ideMCPServer = ideMCPServer
         self.recentProjectsStore = recentProjectsStore
         self.workspaceSessionStore = workspaceSessionStore
         self.directoryMarkStore = directoryMarkStore

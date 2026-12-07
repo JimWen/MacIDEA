@@ -627,6 +627,8 @@ final class MacServiceContainer {
                 runtimeService: runtimeService,
                 fileStorage: fileStorage
             ),
+            aiStreamingTransport: MacURLSessionTransport(),
+            ideMCPServer: MacIDEMCPServer(),
             recentProjectsStore: RecentProjectsStore(store: store),
             workspaceSessionStore: WorkspaceSessionStore(store: store),
             directoryMarkStore: directoryMarkStore,

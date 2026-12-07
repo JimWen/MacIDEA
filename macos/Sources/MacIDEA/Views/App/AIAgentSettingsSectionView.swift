@@ -5,6 +5,9 @@ import SwiftUI
 struct AIAgentSettingsSectionView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var settings: AppSettings
+    @State private var newMCPName = ""
+    @State private var newMCPTransport: AIAgentMCPTransport = .stdio
+    @State private var newMCPCommandOrURL = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -225,10 +228,182 @@ struct AIAgentSettingsSectionView: View {
                             .stroke(MacIDEATheme.inputBorder, lineWidth: 1)
                     }
             }
+
+            sectionGroup("Inline AI & Ghost Text") {
+                Text("Use ⌘K in any editable buffer for streaming inline diff edits backed by transactional Undo/Redo. Inline Ghost Text is opt-in (off by default) for zero idle network or CPU overhead.")
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.aiAgent.inlineGhostTextEnabled,
+                    title: "Enable opt-in non-blocking inline Ghost Text suggestions (Tab accepts, Esc dismisses)"
+                )
+
+                if settings.aiAgent.inlineGhostTextEnabled {
+                    settingsRow("Ghost Text debounce") {
+                        HStack(spacing: 8) {
+                            Slider(
+                                value: Binding(
+                                    get: { Double(settings.aiAgent.inlineGhostTextDebounceMs) },
+                                    set: { settings.aiAgent.inlineGhostTextDebounceMs = Int($0.rounded()) }
+                                ),
+                                in: 150...1500,
+                                step: 50
+                            )
+                            .frame(width: 180)
+                            Text(verbatim: "\(settings.aiAgent.inlineGhostTextDebounceMs) ms")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(MacIDEATheme.secondaryText)
+                                .frame(width: 56, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+
+            sectionGroup("MCP Server & External MCP Clients") {
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.aiAgent.ideMCPServerEnabled,
+                    title: "Expose loopback read-only IDE MCP Server (127.0.0.1 + 256-bit Bearer nonce)"
+                )
+
+                if let endpoint = model.ideMCPServerEndpoint {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundStyle(MacIDEATheme.success)
+                        Text(verbatim: endpoint.urlString)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        Button("Copy Bearer Token") {
+                            model.platformUI.copyToClipboard(endpoint.bearerToken)
+                            model.showNotification("Copied IDE MCP bearer token to clipboard.")
+                        }
+                        .buttonStyle(MacIDEASecondaryButtonStyle())
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(MacIDEATheme.inputBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Configured external MCP servers")
+                        .font(.system(size: 11.5, weight: .medium))
+
+                    if settings.aiAgent.mcpServers.isEmpty {
+                        Text("No external MCP servers configured.")
+                            .font(MacIDEATheme.smallFont)
+                            .foregroundStyle(MacIDEATheme.tertiaryText)
+                    } else {
+                        ForEach(settings.aiAgent.mcpServers) { server in
+                            HStack(spacing: 8) {
+                                Button {
+                                    toggleMCPServerEnabled(id: server.id)
+                                } label: {
+                                    Image(systemName: server.enabled ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(server.enabled ? MacIDEATheme.success : MacIDEATheme.tertiaryText)
+                                }
+                                .buttonStyle(.plain)
+                                .macideaPointer()
+
+                                Text(verbatim: server.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(MacIDEATheme.primaryText)
+                                Text(verbatim: server.transport == .stdio ? server.command : server.endpointURL)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(MacIDEATheme.secondaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Button {
+                                    removeMCPServer(id: server.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(MacIDEATheme.secondaryText)
+                                }
+                                .buttonStyle(.plain)
+                                .macideaPointer()
+                                .help("Remove MCP server")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(MacIDEATheme.inputBackground)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField("Server name", text: $newMCPName)
+                            .macideaSettingsTextField()
+                            .frame(width: 120)
+                        MacIDEASettingsSelect(
+                            selection: $newMCPTransport,
+                            options: AIAgentMCPTransport.allCases,
+                            width: 96,
+                            accessibilityLabel: "MCP transport",
+                            title: \AIAgentMCPTransport.title
+                        )
+                        TextField(
+                            newMCPTransport == .stdio ? "Command (e.g. npx @modelcontextprotocol/server)" : "https://… or http://127.0.0.1:…",
+                            text: $newMCPCommandOrURL
+                        )
+                        .macideaSettingsTextField()
+                        Button("Add") {
+                            addMCPServerFromDraft()
+                        }
+                        .buttonStyle(MacIDEASecondaryButtonStyle())
+                    }
+                }
+            }
         }
         .task {
             await autoProbeCLIsIfNeeded()
         }
+    }
+
+    private func toggleMCPServerEnabled(id: UUID) {
+        guard let idx = settings.aiAgent.mcpServers.firstIndex(where: { $0.id == id }) else { return }
+        settings.aiAgent.mcpServers[idx].enabled.toggle()
+    }
+
+    private func removeMCPServer(id: UUID) {
+        settings.aiAgent.mcpServers.removeAll { $0.id == id }
+    }
+
+    private func addMCPServerFromDraft() {
+        let trimmedName = newMCPName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTarget = newMCPCommandOrURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config: AIAgentMCPServerConfig
+        switch newMCPTransport {
+        case .stdio:
+            let parts = trimmedTarget.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            config = AIAgentMCPServerConfig(
+                name: trimmedName,
+                transport: .stdio,
+                command: parts.first ?? "",
+                arguments: Array(parts.dropFirst()),
+                endpointURL: "",
+                enabled: true
+            )
+        case .httpSSE:
+            config = AIAgentMCPServerConfig(
+                name: trimmedName,
+                transport: .httpSSE,
+                command: "",
+                arguments: [],
+                endpointURL: trimmedTarget,
+                enabled: true
+            )
+        }
+        guard config.isValid else {
+            model.showNotification("Invalid MCP server configuration. Provide a name and valid command or HTTPS/loopback URL.")
+            return
+        }
+        settings.aiAgent.mcpServers.append(config)
+        newMCPName = ""
+        newMCPCommandOrURL = ""
     }
 
     private func sectionGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

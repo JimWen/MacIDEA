@@ -127,6 +127,7 @@ enum MacIDEAActionRegistry {
             action("explain-with-ai-agent", model: model) {
                 model.askAIAgentFromEditor(presetPrompt: "Explain the attached code, its control flow, and any subtle edge cases.")
             },
+            action("inline-ai-edit", model: model) { model.presentInlineAIEdit() },
             action("refresh-cargo", model: model) { model.refreshCargoProject() },
             action("cancel-cargo-refresh", model: model) { model.cancelCargoRefresh() },
             action("toggle-go", model: model) {

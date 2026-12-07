@@ -102,6 +102,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     @Published var selectedProjectReplacementPaths: Set<String> = []
     let editorChrome = EditorChromeModel()
     let editorDiagnosticsStore = EditorDiagnosticsStore()
+    let inlineAIEditFeature = InlineAIEditFeatureModel()
     let quickPopups = QuickPopupsState()
     /// 编辑器当前选中的单行文本，供 Find/Replace in Files 预填查询词。
     var editorSelectedText: String {
@@ -175,6 +176,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     var observedGlobalLanguageIntelligenceMode: LanguageIntelligenceMode = .lightweight
     var appliedLanguageIntelligenceMode: LanguageIntelligenceMode = .lightweight
     private var languageIntelligenceModeObservation: AnyCancellable?
+    private var ideMCPServerSettingObservation: AnyCancellable?
     var shortcutDetector: (any ShortcutDetector)?
     var commandStateFeatureStorage: ProjectCommandStateFeatureModel?
     var menuCommandTasks: [UUID: Task<Void, Never>] = [:]
@@ -757,6 +759,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             .sink { [weak self] mode in
                 self?.handleGlobalLanguageIntelligenceModeChanged(mode)
             }
+        ideMCPServerSettingObservation = makeIDEMCPServerSettingObservation()
         configureMediaViewerRegistry()
         shortcutDetector?.start()
     }
@@ -827,6 +830,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         languageEditContexts.removeAll()
         pendingLanguageEditProjectChange = nil
         services.workspaceTextEditUndoController.cancelCurrentOperation()
+        teardownInlineAIForSessionShutdown()
         shortcutDetector?.stop()
         let pendingSidebarRefresh = sidebarRefreshTask
         sidebarRefreshTask = nil
@@ -1123,6 +1127,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         isDebugVisible = false
         editorChrome.reset()
         editorDiagnosticsStore.reset()
+        resetInlineAIForProjectOpen()
         editorNavigationTarget = nil
         navigationHistoryFeature.reset()
         virtualDocumentProviderIDs.removeAll()

@@ -99,19 +99,49 @@ public enum ACPJSONRPCBuilder {
         ])
     }
 
-    public static func sessionNewRequest(id: Int, cwd: String) throws -> Data {
+    private static func encodeMCPServers(_ servers: [AIAgentMCPServerConfig]) -> [[String: Any]] {
+        servers.filter { $0.enabled && $0.isValid }.map { server in
+            switch server.transport {
+            case .stdio:
+                return [
+                    "name": server.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "command": server.command.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "args": server.arguments,
+                    "env": [[String: String]]()
+                ]
+            case .httpSSE:
+                return [
+                    "type": "http",
+                    "name": server.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "url": server.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                    "headers": [[String: String]]()
+                ]
+            }
+        }
+    }
+
+    public static func sessionNewRequest(
+        id: Int,
+        cwd: String,
+        mcpServers: [AIAgentMCPServerConfig] = []
+    ) throws -> Data {
         try encodeLine([
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/new",
             "params": [
                 "cwd": cwd,
-                "mcpServers": [Any]()
+                "mcpServers": encodeMCPServers(mcpServers)
             ]
         ])
     }
 
-    public static func sessionResumeRequest(id: Int, sessionID: String, cwd: String) throws -> Data {
+    public static func sessionResumeRequest(
+        id: Int,
+        sessionID: String,
+        cwd: String,
+        mcpServers: [AIAgentMCPServerConfig] = []
+    ) throws -> Data {
         try encodeLine([
             "jsonrpc": "2.0",
             "id": id,
@@ -119,7 +149,7 @@ public enum ACPJSONRPCBuilder {
             "params": [
                 "sessionId": sessionID,
                 "cwd": cwd,
-                "mcpServers": [Any]()
+                "mcpServers": encodeMCPServers(mcpServers)
             ]
         ])
     }

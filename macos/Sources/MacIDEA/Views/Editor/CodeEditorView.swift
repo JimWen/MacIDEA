@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import MacIDEAGitModule
 import MacIDEADebugModule
@@ -1389,6 +1390,10 @@ struct CodeEditorView: NSViewRepresentable {
         }
         if let codeTextView = textView as? CodeTextView {
             codeTextView.documentID = document.id
+            if textChanged || fileIdentityChanged || didReactivate {
+                codeTextView.clearGhostSuggestion(notifyHost: false)
+            }
+            context.coordinator.bindGhostTextIfNeeded(codeTextView: codeTextView, model: model)
             let findVisible = chrome.isFindBarVisible
             let findQuery = chrome.findBarQuery
             let findOptions = chrome.findOptions
@@ -1533,6 +1538,36 @@ struct CodeEditorView: NSViewRepresentable {
         private var cachedInlayHints: [LanguageServerInlayHint] = []
         private var lastInlayHintLineRange: ClosedRange<Int>?
         private var cachedSemanticTokens: [LanguageServerSemanticToken] = []
+        private var ghostTextCancellable: AnyCancellable?
+
+        func bindGhostTextIfNeeded(codeTextView: CodeTextView, model: AppModel) {
+            codeTextView.onGhostTextDismissed = { [weak model] in
+                model?.inlineAIEditFeature.clearGhostText()
+            }
+            codeTextView.onTextEditedForGhostText = { [weak self, weak model] caretUTF16 in
+                guard let self, let model, let doc = self.document else { return }
+                model.scheduleGhostTextSuggestionIfNeeded(for: doc, caretUTF16: caretUTF16)
+            }
+            guard ghostTextCancellable == nil else { return }
+            let inlineFeature = model.inlineAIEditFeature
+            ghostTextCancellable = Publishers.CombineLatest3(
+                inlineFeature.$activeGhostSuggestion,
+                inlineFeature.$activeGhostDocumentID,
+                inlineFeature.$activeGhostAnchorUTF16
+            )
+            .sink { [weak self, weak codeTextView] suggestion, ghostDocID, anchor in
+                guard let self, let codeTextView else { return }
+                if let docID = self.document?.id,
+                   ghostDocID == docID,
+                   let suggestion,
+                   !suggestion.isEmpty,
+                   let anchor {
+                    codeTextView.updateGhostSuggestion(text: suggestion, anchorUTF16: anchor)
+                } else {
+                    codeTextView.updateGhostSuggestion(text: nil, anchorUTF16: nil)
+                }
+            }
+        }
         private var selectionExpansionHistory: [NSRange] = []
         private var customFoldRegions: [JavaFoldRegion] = []
         private var appliedShowInlayHints = true
@@ -3802,7 +3837,13 @@ struct CodeEditorView: NSViewRepresentable {
                       self.model?.activeDocumentID == documentID
                         || textView.window?.firstResponder === textView else { return }
                 self.model?.editorSelectedText = selectedText
+                self.model?.editorChrome.update(selectionRange: selection, documentID: documentID)
                 self.model?.editorCaret = caret
+                if let inlineAI = self.model?.inlineAIEditFeature,
+                   inlineAI.activeGhostSuggestion != nil,
+                   (selection.length != 0 || inlineAI.activeGhostAnchorUTF16 != selection.location) {
+                    inlineAI.clearGhostText()
+                }
             }
         }
 
@@ -3965,6 +4006,37 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             signatureHelpPanel.dismiss()
             return
         }
+        if !hasMarkedText(),
+           isEditable,
+           let ghost = ghostSuggestionText,
+           !ghost.isEmpty,
+           let anchor = ghostSuggestionAnchorOffset,
+           selectedRange().length == 0,
+           selectedRange().location == anchor {
+            let cleanMods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if event.keyCode == 48 && cleanMods.isEmpty { // Tab: accept inline ghost text
+                clearGhostSuggestion(notifyHost: true)
+                insertText(ghost, replacementRange: selectedRange())
+                return
+            }
+            if event.keyCode == 53 && cleanMods.isEmpty { // Esc: dismiss inline ghost text
+                clearGhostSuggestion(notifyHost: true)
+                return
+            }
+            if event.keyCode == 124 && cleanMods == .option { // Option+Right: accept next word
+                let (accepted, remainder) = Self.splitNextGhostWord(from: ghost)
+                if !accepted.isEmpty {
+                    let nextAnchor = anchor + (accepted as NSString).length
+                    if remainder.isEmpty {
+                        clearGhostSuggestion(notifyHost: true)
+                    } else {
+                        updateGhostSuggestion(text: remainder, anchorUTF16: nextAnchor)
+                    }
+                    insertText(accepted, replacementRange: selectedRange())
+                    return
+                }
+            }
+        }
         if isEditable, handleLineEditingShortcut(
             modifiers: event.modifierFlags,
             character: event.charactersIgnoringModifiers,
@@ -4051,6 +4123,52 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     var onCompletionSelected: ((LanguageServerCompletionItem, LanguageServerRange) -> Void)?
     var onCompletionPreviewResolveRequested: ((LanguageServerCompletionItem, @escaping (LanguageServerCompletionItem?) -> Void) -> Void)?
     private let completionPopup = CompletionPopupController()
+    private(set) var ghostSuggestionText: String?
+    private(set) var ghostSuggestionAnchorOffset: Int?
+    var onGhostTextDismissed: (() -> Void)?
+    var onTextEditedForGhostText: ((Int) -> Void)?
+
+    func updateGhostSuggestion(text: String?, anchorUTF16: Int?) {
+        guard ghostSuggestionText != text || ghostSuggestionAnchorOffset != anchorUTF16 else { return }
+        ghostSuggestionText = text
+        ghostSuggestionAnchorOffset = anchorUTF16
+        needsDisplay = true
+    }
+
+    func clearGhostSuggestion(notifyHost: Bool) {
+        let hadGhost = ghostSuggestionText != nil || ghostSuggestionAnchorOffset != nil
+        ghostSuggestionText = nil
+        ghostSuggestionAnchorOffset = nil
+        if hadGhost {
+            needsDisplay = true
+            if notifyHost {
+                onGhostTextDismissed?()
+            }
+        }
+    }
+
+    nonisolated static func splitNextGhostWord(from text: String) -> (accepted: String, remainder: String) {
+        guard !text.isEmpty else { return ("", "") }
+        var idx = text.startIndex
+        // Include leading whitespace, then consume one identifier/word or single punctuation token.
+        while idx < text.endIndex, text[idx].isWhitespace && text[idx] != "\n" {
+            idx = text.index(after: idx)
+        }
+        if idx < text.endIndex {
+            let first = text[idx]
+            if first == "\n" {
+                idx = text.index(after: idx)
+            } else if first.isLetter || first.isNumber || first == "_" {
+                while idx < text.endIndex,
+                      text[idx].isLetter || text[idx].isNumber || text[idx] == "_" {
+                    idx = text.index(after: idx)
+                }
+            } else {
+                idx = text.index(after: idx)
+            }
+        }
+        return (String(text[..<idx]), String(text[idx...]))
+    }
     private var autoCompletionTask: Task<Void, Never>?
     private var completionTextRevision: UInt64 = 0
     private var completionPopupFetchedRevision: UInt64 = 0
@@ -4238,6 +4356,9 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
                 autoCloseXMLTagIfNeeded()
             }
             handlePostInsertCompletionTrigger(inserted: inserted)
+            onTextEditedForGhostText?(selectedRange().location)
+        } else if hasMarkedText() {
+            clearGhostSuggestion(notifyHost: true)
         }
     }
 
@@ -5599,6 +5720,25 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
                 ),
                 withAttributes: attributes
             )
+        }
+        if let ghost = ghostSuggestionText,
+           !ghost.isEmpty,
+           !hasMarkedText(),
+           !completionPopup.isVisible,
+           let anchor = ghostSuggestionAnchorOffset,
+           selectedRange().length == 0,
+           selectedRange().location == anchor,
+           let caretRect = insertionPointRect() {
+            let firstLine = ghost.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            if !firstLine.isEmpty {
+                let ghostFont = font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                let ghostAttributes: [NSAttributedString.Key: Any] = [
+                    .font: ghostFont,
+                    .foregroundColor: palette.unusedCode.withAlphaComponent(palette.effectiveIsDark ? 0.72 : 0.65)
+                ]
+                let drawPoint = NSPoint(x: caretRect.maxX + 1, y: caretRect.minY)
+                (firstLine as NSString).draw(at: drawPoint, withAttributes: ghostAttributes)
+            }
         }
     }
 

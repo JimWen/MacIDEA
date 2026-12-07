@@ -95,6 +95,7 @@ enum MacIDEACommandCatalog {
         command("new-ai-agent-thread", "AI Agent: New Thread", "Start a new AI Agent conversation thread", .window),
         command("ask-ai-agent", "AI Agent: Ask About Selection", "Send the active file or selection to AI Agent", .window),
         command("explain-with-ai-agent", "AI Agent: Explain Selection", "Ask AI Agent to explain the active file or selection", .window),
+        command("inline-ai-edit", "Inline AI Edit", "Open inline AI streaming edit bar for the current selection or line", .window, "k", [.command]),
         command("refresh-cargo", "Cargo: Refresh", "Reload Cargo workspace metadata", .project),
         command("cancel-cargo-refresh", "Cargo: Cancel Refresh", "Stop reading Cargo workspace metadata", .project),
         command("toggle-go", "Go Tools", "Show or hide the Go Tools tool window", .window),

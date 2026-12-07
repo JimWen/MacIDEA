@@ -118,6 +118,7 @@ extension AppModel {
             case .nextError, .previousError: enabled = document != nil
             case .previousEditorTab, .nextEditorTab: enabled = editorTabItems.count > 1
             case .goToLine, .findInFile: enabled = document != nil
+            case .inlineAIEdit: enabled = writable && !(document?.documentTier.isVirtualized ?? false)
             case .definition: enabled = language && supportsLanguageServerFeature(.definition)
             case .implementation:
                 enabled = language && (supportsLanguageServerFeature(.implementation) || canEscalatePrecisionLSP)
@@ -260,6 +261,7 @@ extension AppModel {
         case .replaceInFiles: openProjectReplace()
         case .findNext: navigateFind(offset: 1)
         case .findPrevious: navigateFind(offset: -1)
+        case .inlineAIEdit: presentInlineAIEdit()
         case .editConfigurations: showRunConfigurationEditor()
         case .rescan: requestRunConfigurationRescan()
         case .restartLanguageServers: restartLanguageServers()

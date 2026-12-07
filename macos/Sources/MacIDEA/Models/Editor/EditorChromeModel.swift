@@ -39,10 +39,18 @@ final class EditorChromeModel: ObservableObject {
     @Published private(set) var isSoftWrapAvailable = true
     private(set) var findMatchCount = 0
     private(set) var currentFindMatchIndex = 0
+    private(set) var selectionRange: NSRange?
+    private(set) var selectionDocumentID: UUID?
 
     func update(caret: EditorCaret?) {
         guard self.caret != caret else { return }
         self.caret = caret
+    }
+
+    func update(selectionRange: NSRange?, documentID: UUID? = nil) {
+        guard self.selectionRange != selectionRange || self.selectionDocumentID != documentID else { return }
+        self.selectionRange = selectionRange
+        self.selectionDocumentID = selectionRange == nil ? nil : documentID
     }
 
     func updateSoftWrapAvailability(_ isAvailable: Bool) {
@@ -126,6 +134,7 @@ final class EditorChromeModel: ObservableObject {
 
     func reset() {
         update(caret: nil)
+        update(selectionRange: nil, documentID: nil)
         update(selectedText: "")
         updateDocumentSymbols([], for: nil)
         if languageActionRequest != nil {

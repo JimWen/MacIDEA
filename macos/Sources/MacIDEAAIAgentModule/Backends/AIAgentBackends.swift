@@ -503,19 +503,22 @@ public struct AIAgentTurnRunner: Sendable {
                                         if let err = errorMessage {
                                             throw AIAgentBackendError.acpProtocolError(err)
                                         }
+                                        let configuredMCPServers = host.agentSettings.mcpServers
                                         if let existingID = thread.providerSessionID, !existingID.isEmpty {
                                             let resumeID = allocateID()
                                             try sendRPC(try ACPJSONRPCBuilder.sessionResumeRequest(
                                                 id: resumeID,
                                                 sessionID: existingID,
-                                                cwd: thread.effectiveRootPath
+                                                cwd: thread.effectiveRootPath,
+                                                mcpServers: configuredMCPServers
                                             ))
                                             phase = .awaitingResume(resumeID)
                                         } else {
                                             let newID = allocateID()
                                             try sendRPC(try ACPJSONRPCBuilder.sessionNewRequest(
                                                 id: newID,
-                                                cwd: thread.effectiveRootPath
+                                                cwd: thread.effectiveRootPath,
+                                                mcpServers: configuredMCPServers
                                             ))
                                             phase = .awaitingNew(newID)
                                         }
@@ -527,7 +530,8 @@ public struct AIAgentTurnRunner: Sendable {
                                             let newID = allocateID()
                                             try sendRPC(try ACPJSONRPCBuilder.sessionNewRequest(
                                                 id: newID,
-                                                cwd: thread.effectiveRootPath
+                                                cwd: thread.effectiveRootPath,
+                                                mcpServers: host.agentSettings.mcpServers
                                             ))
                                             phase = .awaitingNew(newID)
                                         }

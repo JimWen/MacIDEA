@@ -452,6 +452,67 @@ public enum AIAgentReasoningEffort: String, CaseIterable, Codable, Identifiable,
     }
 }
 
+public enum AIAgentMCPTransport: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case stdio
+    case httpSSE
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .stdio: "Stdio"
+        case .httpSSE: "HTTP / SSE"
+        }
+    }
+}
+
+public struct AIAgentMCPServerConfig: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var transport: AIAgentMCPTransport
+    public var command: String
+    public var arguments: [String]
+    public var endpointURL: String
+    public var enabled: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        transport: AIAgentMCPTransport = .stdio,
+        command: String = "",
+        arguments: [String] = [],
+        endpointURL: String = "",
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.transport = transport
+        self.command = command
+        self.arguments = arguments
+        self.endpointURL = endpointURL
+        self.enabled = enabled
+    }
+
+    public var isValid: Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return false }
+        switch transport {
+        case .stdio:
+            let trimmedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCommand.isEmpty else { return false }
+            let forbidden = CharacterSet(charactersIn: ";|&`$()\n\r")
+            return trimmedCommand.rangeOfCharacter(from: forbidden) == nil
+        case .httpSSE:
+            let trimmedURL = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsed = URL(string: trimmedURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  let host = parsed.host?.lowercased() else { return false }
+            if scheme == "https" { return true }
+            return scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1")
+        }
+    }
+}
+
 public struct AIAgentSettings: Codable, Equatable, Sendable {
     public var defaultBackend: AIAgentBackendKind
     public var antigravityCLIPath: String
@@ -466,6 +527,14 @@ public struct AIAgentSettings: Codable, Equatable, Sendable {
     public var autoOpenDiffOnChanges: Bool
     public var includeActiveFileContextByDefault: Bool
     public var customSystemInstructions: String
+    /// Opt-in non-blocking inline Ghost Text completion (disabled by default for zero idle overhead).
+    public var inlineGhostTextEnabled: Bool
+    /// Debounce interval (ms) before issuing an inline Ghost Text request (150...2000).
+    public var inlineGhostTextDebounceMs: Int
+    /// Opt-in loopback read-only IDE MCP Server (`127.0.0.1` + ephemeral 256-bit bearer nonce).
+    public var ideMCPServerEnabled: Bool
+    /// User-configured external MCP client server definitions.
+    public var mcpServers: [AIAgentMCPServerConfig]
 
     public static var `default`: Self {
         Self(
@@ -481,7 +550,11 @@ public struct AIAgentSettings: Codable, Equatable, Sendable {
             preferIsolatedWorktree: false,
             autoOpenDiffOnChanges: false,
             includeActiveFileContextByDefault: true,
-            customSystemInstructions: ""
+            customSystemInstructions: "",
+            inlineGhostTextEnabled: false,
+            inlineGhostTextDebounceMs: 350,
+            ideMCPServerEnabled: false,
+            mcpServers: []
         )
     }
 
@@ -498,7 +571,11 @@ public struct AIAgentSettings: Codable, Equatable, Sendable {
         preferIsolatedWorktree: Bool = false,
         autoOpenDiffOnChanges: Bool = false,
         includeActiveFileContextByDefault: Bool = true,
-        customSystemInstructions: String = ""
+        customSystemInstructions: String = "",
+        inlineGhostTextEnabled: Bool = false,
+        inlineGhostTextDebounceMs: Int = 350,
+        ideMCPServerEnabled: Bool = false,
+        mcpServers: [AIAgentMCPServerConfig] = []
     ) {
         self.defaultBackend = defaultBackend
         self.antigravityCLIPath = antigravityCLIPath
@@ -513,6 +590,10 @@ public struct AIAgentSettings: Codable, Equatable, Sendable {
         self.autoOpenDiffOnChanges = autoOpenDiffOnChanges
         self.includeActiveFileContextByDefault = includeActiveFileContextByDefault
         self.customSystemInstructions = customSystemInstructions
+        self.inlineGhostTextEnabled = inlineGhostTextEnabled
+        self.inlineGhostTextDebounceMs = min(max(inlineGhostTextDebounceMs, 150), 2000)
+        self.ideMCPServerEnabled = ideMCPServerEnabled
+        self.mcpServers = mcpServers
     }
 
     public init(from decoder: Decoder) throws {
@@ -530,6 +611,11 @@ public struct AIAgentSettings: Codable, Equatable, Sendable {
         autoOpenDiffOnChanges = try container.decodeIfPresent(Bool.self, forKey: .autoOpenDiffOnChanges) ?? false
         includeActiveFileContextByDefault = try container.decodeIfPresent(Bool.self, forKey: .includeActiveFileContextByDefault) ?? true
         customSystemInstructions = try container.decodeIfPresent(String.self, forKey: .customSystemInstructions) ?? ""
+        inlineGhostTextEnabled = try container.decodeIfPresent(Bool.self, forKey: .inlineGhostTextEnabled) ?? false
+        let rawDebounce = try container.decodeIfPresent(Int.self, forKey: .inlineGhostTextDebounceMs) ?? 350
+        inlineGhostTextDebounceMs = min(max(rawDebounce, 150), 2000)
+        ideMCPServerEnabled = try container.decodeIfPresent(Bool.self, forKey: .ideMCPServerEnabled) ?? false
+        mcpServers = try container.decodeIfPresent([AIAgentMCPServerConfig].self, forKey: .mcpServers) ?? []
     }
 
     public func defaultModel(for backend: AIAgentBackendKind) -> String {
@@ -566,10 +652,37 @@ public struct AIAgentCLIDetection: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum AIAgentGitContextScope: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case workingDiff
+    case stagedDiff
+    case recentCommits
+    case currentBranch
+
+    public var shortLabel: String {
+        switch self {
+        case .workingDiff: "diff"
+        case .stagedDiff: "staged"
+        case .recentCommits: "log"
+        case .currentBranch: "branch"
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .workingDiff: "Working Tree Diff"
+        case .stagedDiff: "Staged Changes"
+        case .recentCommits: "Recent Commits"
+        case .currentBranch: "Branch & Status"
+        }
+    }
+}
+
 public enum AIAgentContextAttachmentKind: Codable, Equatable, Hashable, Sendable {
     case file(relativePath: String)
     case selection(relativePath: String, startLine: Int, endLine: Int, snippet: String)
     case image(path: String, displayName: String)
+    case symbol(name: String, relativePath: String, line: Int, kind: String)
+    case git(scope: AIAgentGitContextScope, summary: String)
 }
 
 public struct AIAgentContextAttachment: Identifiable, Codable, Equatable, Hashable, Sendable {
@@ -586,12 +699,23 @@ public struct AIAgentContextAttachment: Identifiable, Codable, Equatable, Hashab
         case .file(let path): path
         case .selection(let path, _, _, _): path
         case .image(let path, _): path
+        case .symbol(_, let path, _, _): path
+        case .git(let scope, _): "@git:\(scope.shortLabel)"
         }
     }
 
     public var imageFilePath: String? {
         if case .image(let path, _) = kind { return path }
         return nil
+    }
+
+    public var iconName: String {
+        switch kind {
+        case .file, .selection: "doc.text"
+        case .image: "photo"
+        case .symbol: "fx"
+        case .git: "arrow.triangle.branch"
+        }
     }
 
     public var displayLabel: String {
@@ -606,6 +730,10 @@ public struct AIAgentContextAttachment: Identifiable, Codable, Equatable, Hashab
             return "\(name):\(startLine)-\(endLine)"
         case .image(_, let displayName):
             return displayName
+        case .symbol(let name, _, let line, _):
+            return "@\(name):\(line)"
+        case .git(let scope, _):
+            return "@git:\(scope.shortLabel)"
         }
     }
 }

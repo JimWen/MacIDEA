@@ -1552,7 +1552,10 @@ struct EditorAreaView: View {
                 }
             }
             .overlay(alignment: .top) {
-                FindBarOverlay()
+                VStack(spacing: 0) {
+                    FindBarOverlay()
+                    InlineAIEditOverlay(feature: model.inlineAIEditFeature)
+                }
             }
             .overlay(alignment: .topTrailing) {
                 EditorSoftWrapToggle()
@@ -1608,7 +1611,10 @@ struct EditorAreaView: View {
     ) -> some View {
         codeEditor(document, markdownScrollPosition: markdownScrollPosition)
             .overlay(alignment: .top) {
-                FindBarOverlay()
+                VStack(spacing: 0) {
+                    FindBarOverlay()
+                    InlineAIEditOverlay(feature: model.inlineAIEditFeature)
+                }
             }
             .overlay(alignment: .topTrailing) {
                 EditorSoftWrapToggle()

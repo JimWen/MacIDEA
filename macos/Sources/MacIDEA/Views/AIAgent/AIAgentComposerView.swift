@@ -8,6 +8,46 @@ struct AIAgentComposerView: View {
     @State private var isCustomModelPopoverPresented = false
     @State private var customModelDraft = ""
     @State private var selectedAutocompleteIndex = 0
+    @State private var symbolMentionSuggestions: [AIAgentSymbolMentionSuggestion] = []
+    @State private var symbolMentionTask: Task<Void, Never>?
+
+    private enum ComposerAtSuggestion: Identifiable {
+        case file(String)
+        case symbol(AIAgentSymbolMentionSuggestion)
+        case git(AIAgentGitContextScope)
+
+        var id: String {
+            switch self {
+            case .file(let path): "file:\(path)"
+            case .symbol(let sym): "sym:\(sym.id)"
+            case .git(let scope): "git:\(scope.rawValue)"
+            }
+        }
+
+        var iconName: String {
+            switch self {
+            case .file: "doc.text"
+            case .symbol: "fx"
+            case .git: "arrow.triangle.branch"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .file(let path): path
+            case .symbol(let sym): "@\(sym.name)"
+            case .git(let scope): "@git:\(scope.shortLabel)"
+            }
+        }
+
+        var subtitle: String? {
+            switch self {
+            case .file: nil
+            case .symbol(let sym): "\(sym.relativePath):\(sym.line)"
+            case .git(let scope): scope.title
+            }
+        }
+    }
 
     private static let supportedImageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
     private var activeThread: AIAgentThread? { feature.selectedThread }
@@ -16,8 +56,8 @@ struct AIAgentComposerView: View {
         VStack(alignment: .leading, spacing: 6) {
             if let suggestions = activeSlashSuggestions, !suggestions.isEmpty {
                 slashAutocompleteCard(suggestions)
-            } else if let fileSuggestions = activeAtFileSuggestions, !fileSuggestions.isEmpty {
-                fileMentionAutocompleteCard(fileSuggestions)
+            } else if let atSuggestions = activeAtSuggestions, !atSuggestions.isEmpty {
+                atMentionAutocompleteCard(atSuggestions)
             }
 
             contextChipsRow
@@ -26,7 +66,7 @@ struct AIAgentComposerView: View {
                 if feature.composerDraft.isEmpty {
                     Text(feature.isSelectedThreadRunning
                         ? "Queue a follow-up prompt… (⌘↩ to queue)"
-                        : "Ask AI Agent… (@file, /plan, /diff, ⌘↩ to send)")
+                        : "Ask AI Agent… (@file, @symbol:, @git:, /plan, ⌘↩)")
                         .font(.system(size: 12.5))
                         .foregroundStyle(MacIDEATheme.tertiaryText)
                         .padding(.horizontal, 8)
@@ -51,6 +91,11 @@ struct AIAgentComposerView: View {
         .background(MacIDEATheme.sidebar)
         .onChange(of: feature.composerDraft) { _ in
             selectedAutocompleteIndex = 0
+            refreshSymbolMentionSuggestionsIfNeeded()
+        }
+        .onDisappear {
+            symbolMentionTask?.cancel()
+            symbolMentionTask = nil
         }
     }
 
@@ -102,7 +147,7 @@ struct AIAgentComposerView: View {
 
                 ForEach(feature.attachedContexts) { attachment in
                     HStack(spacing: 4) {
-                        Image(systemName: attachment.imageFilePath != nil ? "photo" : "doc.text")
+                        Image(systemName: attachment.iconName)
                             .font(.system(size: 9.5))
                             .foregroundStyle(MacIDEATheme.accent)
                         Text(attachment.displayLabel)
@@ -422,10 +467,39 @@ struct AIAgentComposerView: View {
         }
     }
 
-    private var activeAtFileSuggestions: [String]? {
+    private var activeAtSuggestions: [ComposerAtSuggestion]? {
         guard let range = trailingAtQueryRange(in: feature.composerDraft),
               let workspaceURL = model.workspaceURL else { return nil }
-        let query = String(feature.composerDraft[range]).dropFirst().lowercased()
+        let rawQuery = String(feature.composerDraft[range].dropFirst())
+        let lowerQuery = rawQuery.lowercased()
+
+        // 1. Explicit `@git` or `@git:<scope>` prefix -> show matching Git context chips first.
+        if lowerQuery == "git" || lowerQuery.hasPrefix("git:") {
+            let scopeQuery = lowerQuery.hasPrefix("git:") ? String(lowerQuery.dropFirst(4)) : ""
+            let scopes = AIAgentGitContextScope.allCases.filter {
+                scopeQuery.isEmpty || $0.shortLabel.contains(scopeQuery) || $0.title.lowercased().contains(scopeQuery)
+            }
+            return scopes.map { .git($0) }
+        }
+
+        // 2. Explicit `@symbol:<query>` / `@sym:<query>` -> show Rust Core workspace symbol matches.
+        if lowerQuery.hasPrefix("symbol:") || lowerQuery.hasPrefix("sym:") {
+            return symbolMentionSuggestions.map { .symbol($0) }
+        }
+
+        // 3. General `@<query>` -> show matching Git scopes (when empty or prefix matches), symbols, and files.
+        var results: [ComposerAtSuggestion] = []
+        if lowerQuery.isEmpty {
+            results.append(.git(.workingDiff))
+            results.append(.git(.currentBranch))
+        } else if "git".hasPrefix(lowerQuery) {
+            results.append(contentsOf: AIAgentGitContextScope.allCases.map { .git($0) })
+        }
+
+        if !symbolMentionSuggestions.isEmpty && !lowerQuery.isEmpty {
+            results.append(contentsOf: symbolMentionSuggestions.prefix(4).map { .symbol($0) })
+        }
+
         let rootPrefix = workspaceURL.standardizedFileURL.path.hasSuffix("/")
             ? workspaceURL.standardizedFileURL.path
             : workspaceURL.standardizedFileURL.path + "/"
@@ -434,10 +508,42 @@ struct AIAgentComposerView: View {
             guard path.hasPrefix(rootPrefix) else { return nil }
             return String(path.dropFirst(rootPrefix.count))
         }
-        let matches = relativeFiles.filter { path in
-            query.isEmpty || path.lowercased().contains(query)
+        let fileMatches = relativeFiles.filter { path in
+            lowerQuery.isEmpty || path.lowercased().contains(lowerQuery)
         }
-        return Array(matches.prefix(8))
+        let remainingSlots = max(0, 8 - results.count)
+        results.append(contentsOf: fileMatches.prefix(remainingSlots).map { .file($0) })
+        return results.isEmpty ? nil : results
+    }
+
+    private func refreshSymbolMentionSuggestionsIfNeeded() {
+        symbolMentionTask?.cancel()
+        guard let range = trailingAtQueryRange(in: feature.composerDraft) else {
+            if !symbolMentionSuggestions.isEmpty { symbolMentionSuggestions = [] }
+            return
+        }
+        let rawQuery = String(feature.composerDraft[range].dropFirst())
+        let lowerQuery = rawQuery.lowercased()
+        let symbolQuery: String
+        if lowerQuery.hasPrefix("symbol:") {
+            symbolQuery = String(rawQuery.dropFirst(7))
+        } else if lowerQuery.hasPrefix("sym:") {
+            symbolQuery = String(rawQuery.dropFirst(4))
+        } else if rawQuery.count >= 2 && !lowerQuery.hasPrefix("git") {
+            symbolQuery = rawQuery
+        } else {
+            if !symbolMentionSuggestions.isEmpty { symbolMentionSuggestions = [] }
+            return
+        }
+        guard !symbolQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            symbolMentionSuggestions = []
+            return
+        }
+        symbolMentionTask = Task {
+            let matches = await model.searchAgentSymbolMentions(query: symbolQuery, limit: 8)
+            guard !Task.isCancelled else { return }
+            symbolMentionSuggestions = matches
+        }
     }
 
     private func slashAutocompleteCard(_ commands: [AIAgentSlashCommand]) -> some View {
@@ -488,22 +594,30 @@ struct AIAgentComposerView: View {
         )
     }
 
-    private func fileMentionAutocompleteCard(_ paths: [String]) -> some View {
-        let clampedIndex = min(max(0, selectedAutocompleteIndex), max(0, paths.count - 1))
+    private func atMentionAutocompleteCard(_ suggestions: [ComposerAtSuggestion]) -> some View {
+        let clampedIndex = min(max(0, selectedAutocompleteIndex), max(0, suggestions.count - 1))
         return VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(paths.enumerated()), id: \.element) { index, path in
+            ForEach(Array(suggestions.enumerated()), id: \.element.id) { index, suggestion in
                 Button {
-                    applyFileSuggestion(path)
+                    applyAtSuggestion(suggestion)
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "doc.text")
+                        Image(systemName: suggestion.iconName)
                             .font(.system(size: 10.5))
                             .foregroundStyle(MacIDEATheme.accent)
-                        Text(path)
+                            .frame(width: 14)
+                        Text(verbatim: suggestion.title)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(MacIDEATheme.primaryText)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if let subtitle = suggestion.subtitle {
+                            Text(verbatim: subtitle)
+                                .font(.system(size: 10))
+                                .foregroundStyle(MacIDEATheme.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                         Spacer()
                     }
                     .padding(.horizontal, 8)
@@ -522,10 +636,10 @@ struct AIAgentComposerView: View {
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(MacIDEATheme.panelBorder, lineWidth: 1))
         .background(
             autocompleteKeyboardShortcuts(
-                count: paths.count,
+                count: suggestions.count,
                 onAccept: {
-                    if clampedIndex < paths.count {
-                        applyFileSuggestion(paths[clampedIndex])
+                    if clampedIndex < suggestions.count {
+                        applyAtSuggestion(suggestions[clampedIndex])
                     }
                 }
             )
@@ -539,11 +653,24 @@ struct AIAgentComposerView: View {
         }
     }
 
-    private func applyFileSuggestion(_ path: String) {
-        feature.addAttachment(AIAgentContextAttachment(kind: .file(relativePath: path)))
+    private func applyAtSuggestion(_ suggestion: ComposerAtSuggestion) {
+        switch suggestion {
+        case .file(let path):
+            feature.addAttachment(AIAgentContextAttachment(kind: .file(relativePath: path)))
+        case .symbol(let sym):
+            feature.addAttachment(AIAgentContextAttachment(kind: .symbol(
+                name: sym.name,
+                relativePath: sym.relativePath,
+                line: sym.line,
+                kind: sym.kind
+            )))
+        case .git(let scope):
+            feature.addAttachment(model.makeGitContextAttachment(scope: scope))
+        }
         if let range = trailingAtQueryRange(in: feature.composerDraft) {
             feature.composerDraft.removeSubrange(range)
         }
+        symbolMentionSuggestions = []
     }
 
     private func autocompleteKeyboardShortcuts(count: Int, onAccept: @escaping () -> Void) -> some View {

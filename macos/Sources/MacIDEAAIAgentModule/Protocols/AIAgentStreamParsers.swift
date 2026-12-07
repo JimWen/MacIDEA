@@ -914,6 +914,41 @@ public enum AIAgentPromptBuilder {
                     contextParts.append("Selection from \(relativePath) (lines \(startLine)-\(endLine)):\n```\n\(snippet)\n```")
                 case .image(let path, let displayName):
                     contextParts.append("Attached image: \(displayName) (\(path))")
+                case .symbol(let name, let relativePath, let line, let kind):
+                    if let content = try? await host.readFile(relativePath: relativePath, rootPath: rootPath) {
+                        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+                        let startIdx = max(0, line - 16)
+                        let endIdx = min(lines.count, max(startIdx + 1, line + 45))
+                        let snippet = lines[startIdx..<endIdx].joined(separator: "\n")
+                        let clipped = snippet.count > maxAttachedFileCharacters
+                            ? String(snippet.prefix(maxAttachedFileCharacters)) + "\n... [truncated]"
+                            : snippet
+                        contextParts.append(
+                            "Symbol: \(name) (\(kind)) at \(relativePath):\(line) (lines \(startIdx + 1)-\(endIdx)):\n```\n\(clipped)\n```"
+                        )
+                    } else {
+                        contextParts.append("Referenced symbol: \(name) (\(kind)) at \(relativePath):\(line)")
+                    }
+                case .git(let scope, let summary):
+                    var resolved = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if resolved.isEmpty {
+                        let diff = await host.workingTreeDiff(in: rootPath)
+                        switch scope {
+                        case .workingDiff, .stagedDiff:
+                            resolved = diff.unifiedPatch
+                        case .currentBranch, .recentCommits:
+                            let fileList = diff.files.prefix(30).map { "[\($0.kind.badge)] \($0.path) (+\($0.additions)/-\($0.deletions))" }.joined(separator: "\n")
+                            resolved = "Branch: \(diff.branchName.isEmpty ? "(detached)" : diff.branchName)\nAhead: \(diff.aheadCount), Behind: \(diff.behindCount)\nChanged files (\(diff.files.count)):\n\(fileList)"
+                        }
+                    }
+                    let clipped = resolved.count > maxAttachedFileCharacters
+                        ? String(resolved.prefix(maxAttachedFileCharacters)) + "\n... [truncated]"
+                        : resolved
+                    if clipped.isEmpty {
+                        contextParts.append("Git context (@git:\(scope.shortLabel)): (no changes)")
+                    } else {
+                        contextParts.append("Git context (@git:\(scope.shortLabel) — \(scope.title)):\n```diff\n\(clipped)\n```")
+                    }
                 }
             }
             if !contextParts.isEmpty {

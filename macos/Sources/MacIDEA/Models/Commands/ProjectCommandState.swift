@@ -27,7 +27,7 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
     case toggleLanguageIntelligenceMode
     case runConfiguration, debugConfiguration, stopRun, stopDebug
     case debugResume, debugStepOver, debugStepInto, debugStepOut, toggleBreakpoint, viewBreakpoints
-    case findInFile, replaceInFile, findInFiles, replaceInFiles, findNext, findPrevious
+    case findInFile, replaceInFile, findInFiles, replaceInFiles, findNext, findPrevious, inlineAIEdit
     case editConfigurations, rescan, languageSettings, appearanceSettings, restartLanguageServers
     case fileHistory, projectHistory, showCommit, push, update, fetch, branches, newBranch, showLog
     case gitFileDiff, gitFileHistory, gitFileRollback
@@ -110,6 +110,7 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .replaceInFiles: "replace-in-project"
         case .findNext: "find-next"
         case .findPrevious: "find-previous"
+        case .inlineAIEdit: "inline-ai-edit"
         case .fileHistory: "local-history"
         case .projectHistory: "project-local-history"
         default: nil
