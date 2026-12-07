@@ -8,7 +8,7 @@
 - [Product Roadmap & Rust Core Review](architecture/product-roadmap-and-rust-review.md) — Prioritized P0–P3 evolution plan, mature Rust crate upgrade review, Markdown & structured format enhancements, large-file engine design, and pluggable i18n language packs.
 - [macOS Service Boundaries](architecture/mac-service-boundaries.md) — Layer separation between `Core/`, `Services/`, `Platform/MacOS/`, and SwiftUI/AppKit views.
 - [Module Runtime](architecture/module-runtime.md) — On-demand feature module lifecycle (`activate` / `sleep` / `shutdown`).
-- [Plugin Architecture](architecture/plugin-architecture.md) — Official signed native `.bundle` plugins (`GoSupport`, `RustSupport`, `PythonSupport`, `HTTPSupport` + `macidea-http-sidecar`) and zero-code declarative JSON syntax & localization language packs (`14` packs including `dev.macidea.plugin.langpack-zh-hans`).
+- [Plugin Architecture](architecture/plugin-architecture.md) — Official signed native `.bundle` plugins (`GoSupport`, `RustSupport`, `PythonSupport`, `HTTPSupport` + `macidea-http-sidecar`, `WebSupport`) and zero-code declarative JSON syntax & localization language packs (`14` packs including `dev.macidea.plugin.langpack-zh-hans`).
 - [macOS Rust Core Linking](architecture/macos-rust-linking.md) — Strong static linking (`libmacidea_core.a`) and verification contract.
 
 ## Feature Architecture & Design
@@ -27,5 +27,5 @@
 - [CI Builds & Workflows](ci-builds.md)
 - [macOS Interaction Performance Baseline](performance/macos-interaction-baseline.md)
 - [Integration & System-Resource Benchmark Baseline](performance/integration-benchmark-baseline.md)
-- [Release Notes Template](releases/TEMPLATE.md), [v0.3.0 Release Notes](releases/v0.3.0.md), [v0.2.0 Release Notes](releases/v0.2.0.md), & [v0.1.0 Release Notes](releases/v0.1.0.md)
+- [Release Notes Template](releases/TEMPLATE.md), [v0.4.0 Release Notes](releases/v0.4.0.md), [v0.3.0 Release Notes](releases/v0.3.0.md), [v0.2.0 Release Notes](releases/v0.2.0.md), & [v0.1.0 Release Notes](releases/v0.1.0.md)
 - [Shared Contracts](../shared/README.md)
