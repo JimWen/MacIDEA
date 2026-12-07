@@ -1,6 +1,45 @@
 import SwiftUI
 import MacIDEAGitModule
 
+/// Pure horizontal scroll bounds for asymmetric left/right diff pane widths so
+/// dragging the splitter in either direction never locks out horizontal
+/// scrolling on the narrower pane.
+struct DiffSplitHorizontalScrollMetrics: Equatable {
+    let leftViewportWidth: CGFloat
+    let rightViewportWidth: CGFloat
+    let leftContentWidth: CGFloat
+    let rightContentWidth: CGFloat
+
+    init(
+        leftViewportWidth: CGFloat,
+        rightViewportWidth: CGFloat,
+        totalContentWidth: CGFloat,
+        gutterWidth: CGFloat = DiffLayoutMetrics.centerGutterWidth
+    ) {
+        let clampedLeft = max(0, leftViewportWidth)
+        let clampedRight = max(0, rightViewportWidth)
+        let singleSideWidth = max(0, (totalContentWidth - gutterWidth) / 2)
+        self.leftViewportWidth = clampedLeft
+        self.rightViewportWidth = clampedRight
+        self.leftContentWidth = max(clampedLeft, singleSideWidth)
+        self.rightContentWidth = max(clampedRight, singleSideWidth)
+    }
+
+    var leftMaximumOffset: CGFloat { max(0, leftContentWidth - leftViewportWidth) }
+    var rightMaximumOffset: CGFloat { max(0, rightContentWidth - rightViewportWidth) }
+    var maximumHorizontalOffset: CGFloat { max(leftMaximumOffset, rightMaximumOffset) }
+
+    /// Viewport width of whichever pane currently governs the larger scroll range.
+    var governingViewportWidth: CGFloat {
+        rightMaximumOffset > leftMaximumOffset ? rightViewportWidth : leftViewportWidth
+    }
+
+    /// Content width of whichever pane currently governs the larger scroll range.
+    var governingContentWidth: CGFloat {
+        rightMaximumOffset > leftMaximumOffset ? rightContentWidth : leftContentWidth
+    }
+}
+
 /// IDEA-style side-by-side diff whose two code panes advance independently.
 /// One-sided changes therefore never manufacture blank source rows; their
 /// height difference is explained by the curved transition in the gutter.
@@ -20,6 +59,7 @@ struct DiffSplitPaneView<RowOverlay: View>: View {
 
     @State private var leftPaneWidth: CGFloat?
     @State private var paneDragStart: CGFloat = 0
+    @State private var intralineRevision: UInt64 = 0
 
     init(
         displayRows: [DiffDisplayRow],
@@ -58,16 +98,18 @@ struct DiffSplitPaneView<RowOverlay: View>: View {
             min(availablePaneWidth, leftPaneWidth ?? availablePaneWidth / 2)
         )
         let rightPaneViewportWidth = max(0, availablePaneWidth - paneViewportWidth)
-        let paneContentWidth = max(
-            paneViewportWidth,
-            (contentWidth - gutterWidth) / 2
+        let scrollMetrics = DiffSplitHorizontalScrollMetrics(
+            leftViewportWidth: paneViewportWidth,
+            rightViewportWidth: rightPaneViewportWidth,
+            totalContentWidth: contentWidth,
+            gutterWidth: gutterWidth
         )
         let height = max(layout.contentHeight, minimumHeight)
 
         DiffHorizontalOffsetLayer(
             viewportWidth: viewportWidth,
-            paneViewportWidth: paneViewportWidth,
-            contentWidth: paneContentWidth,
+            paneViewportWidth: scrollMetrics.governingViewportWidth,
+            contentWidth: scrollMetrics.governingContentWidth,
             height: height
         ) { horizontalOffset in
             ZStack(alignment: .topLeading) {
@@ -76,27 +118,25 @@ struct DiffSplitPaneView<RowOverlay: View>: View {
                         layout.leftItems,
                         side: .left,
                         viewportWidth: paneViewportWidth,
-                        contentWidth: paneContentWidth,
+                        contentWidth: scrollMetrics.leftContentWidth,
                         height: height,
-                        horizontalOffset: horizontalOffset
+                        horizontalOffset: min(horizontalOffset, scrollMetrics.leftMaximumOffset)
                     )
                     centerGutter
                     sideViewport(
                         layout.rightItems,
                         side: .right,
                         viewportWidth: rightPaneViewportWidth,
-                        contentWidth: max(
-                            rightPaneViewportWidth,
-                            contentWidth - gutterWidth - paneViewportWidth
-                        ),
+                        contentWidth: scrollMetrics.rightContentWidth,
                         height: height,
-                        horizontalOffset: horizontalOffset
+                        horizontalOffset: min(horizontalOffset, scrollMetrics.rightMaximumOffset)
                     )
                 }
 
                 DiffTransitionOverlay(
                     transitions: layout.transitions,
-                    contentWidth: viewportWidth,
+                    leftPaneWidth: paneViewportWidth,
+                    rightPaneWidth: rightPaneViewportWidth,
                     contentHeight: height
                 )
             }
@@ -125,6 +165,38 @@ struct DiffSplitPaneView<RowOverlay: View>: View {
             .frame(height: minimumHeight)
         }
         .frame(width: viewportWidth, height: minimumHeight, alignment: .topLeading)
+        .task(id: intralineTaskKey) {
+            guard highlightsWords, intralineTaskKey.firstUncached != nil else { return }
+            let uncached = IntralineDiffHighlighter.uncachedChangedPairs(
+                in: displayRows,
+                kinds: kinds
+            )
+            guard !uncached.isEmpty else { return }
+            let updated = await Task.detached(priority: .userInitiated) {
+                IntralineDiffHighlighter.precomputeBatch(pairs: uncached)
+            }.value
+            if updated, !Task.isCancelled {
+                intralineRevision &+= 1
+            }
+        }
+    }
+
+    private struct IntralinePrecomputeKey: Equatable {
+        let highlightsWords: Bool
+        let firstUncached: IntralineDiffHighlighter.LinePair?
+    }
+
+    private var intralineTaskKey: IntralinePrecomputeKey {
+        guard highlightsWords else {
+            return IntralinePrecomputeKey(highlightsWords: false, firstUncached: nil)
+        }
+        return IntralinePrecomputeKey(
+            highlightsWords: true,
+            firstUncached: IntralineDiffHighlighter.firstUncachedChangedPair(
+                in: displayRows,
+                kinds: kinds
+            )
+        )
     }
 
     private func sideViewport(
@@ -186,6 +258,7 @@ struct DiffSplitPaneView<RowOverlay: View>: View {
                 side: side,
                 fileExtension: fileExtension,
                 highlightsWords: highlightsWords,
+                intralineRevision: (highlightsWords && item.kind == .changed) ? intralineRevision : 0,
                 isSelectedDifference: selectedRowIDs.contains(row.id),
                 isSearchMatch: searchMatchIDs.contains(row.id),
                 isCurrentSearchMatch: currentSearchMatchID == row.id
@@ -311,6 +384,7 @@ private struct DiffSideRowView: View, Equatable {
     let side: DiffSide
     let fileExtension: String
     let highlightsWords: Bool
+    let intralineRevision: UInt64
     let isSelectedDifference: Bool
     let isSearchMatch: Bool
     let isCurrentSearchMatch: Bool
@@ -334,6 +408,7 @@ private struct DiffSideRowView: View, Equatable {
             && sameSide
             && lhs.fileExtension == rhs.fileExtension
             && lhs.highlightsWords == rhs.highlightsWords
+            && lhs.intralineRevision == rhs.intralineRevision
             && lhs.isSelectedDifference == rhs.isSelectedDifference
             && lhs.isSearchMatch == rhs.isSearchMatch
             && lhs.isCurrentSearchMatch == rhs.isCurrentSearchMatch
@@ -369,15 +444,7 @@ private struct DiffSideRowView: View, Equatable {
                     .fill(changeMarkerColor)
                     .frame(width: DiffLayoutMetrics.changeMarkerWidth)
 
-                Text(
-                    DiffSyntaxHighlighter.styled(
-                        text,
-                        comparing: otherText,
-                        fileExtension: fileExtension,
-                        side: side,
-                        highlightsWords: highlightsWords && kind == .changed
-                    )
-                )
+                Text(styledLine)
                 .font(.system(size: DiffLayoutMetrics.textFontSize, design: .monospaced))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -394,6 +461,23 @@ private struct DiffSideRowView: View, Equatable {
             }
             .overlay(searchMatchOverlay)
         }
+    }
+
+    private var styledLine: AttributedString {
+        let base = DiffSyntaxHighlighter.styled(
+            text,
+            comparing: nil,
+            fileExtension: fileExtension,
+            side: side,
+            highlightsWords: false
+        )
+        guard highlightsWords, kind == .changed else { return base }
+        return IntralineDiffHighlighter.applyCachedWordHighlights(
+            to: base,
+            text: text,
+            comparing: otherText,
+            side: side
+        )
     }
 
     private var text: String {
@@ -465,14 +549,56 @@ private struct DiffSideRowView: View, Equatable {
     }
 }
 
-private struct DiffTransitionOverlay: View {
-    let transitions: [DiffSplitLayout.Transition]
-    let contentWidth: CGFloat
+struct DiffTransitionOverlayGeometry: Equatable {
+    let leftPaneWidth: CGFloat
+    let gutterWidth: CGFloat
+    let rightPaneWidth: CGFloat
     let contentHeight: CGFloat
 
+    init(
+        leftPaneWidth: CGFloat,
+        rightPaneWidth: CGFloat,
+        contentHeight: CGFloat,
+        gutterWidth: CGFloat = DiffLayoutMetrics.centerGutterWidth
+    ) {
+        self.leftPaneWidth = max(0, leftPaneWidth)
+        self.rightPaneWidth = max(0, rightPaneWidth)
+        self.contentHeight = max(0, contentHeight)
+        self.gutterWidth = max(0, gutterWidth)
+    }
+
+    var totalWidth: CGFloat { leftPaneWidth + gutterWidth + rightPaneWidth }
+    var gutterStartX: CGFloat { leftPaneWidth }
+    var gutterEndX: CGFloat { leftPaneWidth + gutterWidth }
+    var markerOffsetX: CGFloat { leftPaneWidth }
+
+    func insertionRuleSpan(for transition: DiffSplitLayout.Transition) -> (fromX: CGFloat, toX: CGFloat)? {
+        if transition.isAddition {
+            return (0, gutterStartX)
+        }
+        if transition.isRemoval {
+            return (gutterEndX, totalWidth)
+        }
+        return nil
+    }
+}
+
+struct DiffTransitionOverlay: View {
+    let transitions: [DiffSplitLayout.Transition]
+    let leftPaneWidth: CGFloat
+    let rightPaneWidth: CGFloat
+    let contentHeight: CGFloat
+
+    var geometry: DiffTransitionOverlayGeometry {
+        DiffTransitionOverlayGeometry(
+            leftPaneWidth: leftPaneWidth,
+            rightPaneWidth: rightPaneWidth,
+            contentHeight: contentHeight
+        )
+    }
+
     var body: some View {
-        let paneWidth = max(0, (contentWidth - DiffLayoutMetrics.centerGutterWidth) / 2)
-        let gutterEnd = paneWidth + DiffLayoutMetrics.centerGutterWidth
+        let layoutGeometry = geometry
 
         ZStack(alignment: .topLeading) {
             Canvas { context, _ in
@@ -480,8 +606,8 @@ private struct DiffTransitionOverlay: View {
                     let color = transitionColor(transition)
                     let path = connectorPath(
                         transition,
-                        leftX: paneWidth,
-                        rightX: gutterEnd
+                        leftX: layoutGeometry.gutterStartX,
+                        rightX: layoutGeometry.gutterEndX
                     )
                     context.fill(path, with: .color(color.opacity(0.18)))
                     context.stroke(
@@ -490,21 +616,16 @@ private struct DiffTransitionOverlay: View {
                         style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
                     )
 
-                    if transition.isAddition {
+                    if let ruleSpan = layoutGeometry.insertionRuleSpan(for: transition) {
+                        let y = transition.isAddition
+                            ? transition.leftRange.lowerBound
+                            : transition.rightRange.lowerBound
                         drawInsertionRule(
                             in: &context,
-                            fromX: 0,
-                            toX: paneWidth,
-                            y: transition.leftRange.lowerBound,
-                            color: MacIDEATheme.success
-                        )
-                    } else if transition.isRemoval {
-                        drawInsertionRule(
-                            in: &context,
-                            fromX: gutterEnd,
-                            toX: contentWidth,
-                            y: transition.rightRange.lowerBound,
-                            color: MacIDEATheme.error
+                            fromX: ruleSpan.fromX,
+                            toX: ruleSpan.toX,
+                            y: y,
+                            color: transition.isAddition ? MacIDEATheme.success : MacIDEATheme.error
                         )
                     }
                 }
@@ -514,11 +635,11 @@ private struct DiffTransitionOverlay: View {
                 Image(systemName: transitionSymbol(transition))
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(transitionColor(transition).opacity(0.88))
-                    .frame(width: DiffLayoutMetrics.centerGutterWidth, height: 14)
-                    .offset(x: paneWidth, y: transitionMarkerY(transition) - 7)
+                    .frame(width: layoutGeometry.gutterWidth, height: 14)
+                    .offset(x: layoutGeometry.markerOffsetX, y: transitionMarkerY(transition) - 7)
             }
         }
-        .frame(width: contentWidth, height: contentHeight, alignment: .topLeading)
+        .frame(width: layoutGeometry.totalWidth, height: contentHeight, alignment: .topLeading)
         .allowsHitTesting(false)
     }
 

@@ -124,6 +124,12 @@ pub enum CoreCommand {
     /// Formats, minifies, sorts keys, or converts JSON/YAML/XML/TOML
     /// (`editor.structuredTransform`).
     EditorStructuredTransform,
+    /// Computes side-by-side Histogram diff rows, hunks, and multi-span
+    /// intraline word change ranges (`editor.compute_diff`).
+    EditorComputeDiff,
+    /// Computes multi-span intraline word change ranges for a batch of paired
+    /// lines in one round-trip (`editor.compute_intraline_batch`).
+    EditorComputeIntralineBatch,
     /// Reduces an LSP snippet to insertion text (`lsp.plainSnippet`).
     LspPlainSnippet,
     /// Provides lightweight fallback completions (`lsp.builtinCompletions`).
@@ -331,6 +337,8 @@ impl CoreCommand {
             "editor.foldRegions" => Some(Self::EditorFoldRegions),
             "editor.structuredInspect" => Some(Self::EditorStructuredInspect),
             "editor.structuredTransform" => Some(Self::EditorStructuredTransform),
+            "editor.compute_diff" => Some(Self::EditorComputeDiff),
+            "editor.compute_intraline_batch" => Some(Self::EditorComputeIntralineBatch),
             "lsp.plainSnippet" => Some(Self::LspPlainSnippet),
             "lsp.builtinCompletions" => Some(Self::LspBuiltinCompletions),
             "lsp.builtinHover" => Some(Self::LspBuiltinHover),

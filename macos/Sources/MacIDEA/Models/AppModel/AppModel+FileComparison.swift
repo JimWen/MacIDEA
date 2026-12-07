@@ -53,8 +53,8 @@ extension AppModel {
         await compareFiles(left: leftURL, right: rightURL)
     }
 
-    private static let maxComparisonBytes = 2 * 1024 * 1024
-    private static let maxComparisonLines = 10_000
+    private static let maxComparisonBytes = 16 * 1024 * 1024
+    private static let maxComparisonLines = 200_000
 
     func compareFileWithClipboard(_ url: URL) async {
         let normalized = url.standardizedFileURL
@@ -67,11 +67,12 @@ extension AppModel {
             return
         }
         guard Self.isWithinComparisonBudget(left: clipboardText, right: fileText) else {
-            showNotification("Comparison skipped: content exceeds 2 MB or 10,000-line interactive diff limit")
+            showNotification("Comparison skipped: content exceeds 16 MB or 200,000-line interactive diff limit")
             return
         }
+        let maxLines = Self.maxComparisonLines
         let rows = await Task.detached(priority: .userInitiated) {
-            LocalHistoryDiffBuilder.rows(old: clipboardText, current: fileText).map(DiffRow.init)
+            Self.computeComparisonRows(old: clipboardText, current: fileText, maxLines: maxLines)
         }.value
         presentFileComparison(FileComparisonSession(
             title: "\(normalized.lastPathComponent) ↔ Clipboard",
@@ -94,11 +95,12 @@ extension AppModel {
             return
         }
         guard Self.isWithinComparisonBudget(left: leftText, right: rightText) else {
-            showNotification("Comparison skipped: files exceed 2 MB or 10,000-line interactive diff limit")
+            showNotification("Comparison skipped: files exceed 16 MB or 200,000-line interactive diff limit")
             return
         }
+        let maxLines = Self.maxComparisonLines
         let rows = await Task.detached(priority: .userInitiated) {
-            LocalHistoryDiffBuilder.rows(old: leftText, current: rightText).map(DiffRow.init)
+            Self.computeComparisonRows(old: leftText, current: rightText, maxLines: maxLines)
         }.value
         presentFileComparison(FileComparisonSession(
             title: "\(leftNormalized.lastPathComponent) ↔ \(rightNormalized.lastPathComponent)",
@@ -109,6 +111,40 @@ extension AppModel {
                 : rightNormalized.pathExtension,
             rows: rows
         ))
+    }
+
+    private nonisolated static func computeComparisonRows(
+        old: String,
+        current: String,
+        maxLines: Int
+    ) -> [DiffRow] {
+        if let computed = RustCoreBridge().computeDiff(
+            oldText: old,
+            newText: current,
+            includeIntraline: true,
+            maxLines: maxLines
+        ) {
+            IntralineDiffHighlighter.seedCache(from: computed)
+            return computed.rows.enumerated().map { index, row in
+                let kind: DiffRowKind = switch row.kind {
+                case "changed": .changed
+                case "addition": .addition
+                case "removal": .removal
+                case "information": .information
+                default: .context
+                }
+                return DiffRow(
+                    oldLine: row.oldLine,
+                    newLine: row.newLine,
+                    left: row.left,
+                    right: row.right,
+                    kind: kind,
+                    hunkID: row.hunkId,
+                    sequence: index
+                )
+            }
+        }
+        return LocalHistoryDiffBuilder.rows(old: old, current: current).map(DiffRow.init)
     }
 
     private static func isWithinComparisonBudget(left: String, right: String) -> Bool {

@@ -22,7 +22,6 @@ private struct FileComparisonDerivedCache {
         let sessionChanged = self.sessionID != session.id
         if sessionChanged {
             self.sessionID = session.id
-            self.rowKinds = session.rows.map(\.kind)
             var starts: [DiffRowID] = []
             var previousChanged = false
             var longestLine = 0
@@ -70,6 +69,12 @@ private struct FileComparisonDerivedCache {
             } else {
                 self.displayRows = session.rows.enumerated().map {
                     DiffDisplayRow.row($0.element, index: $0.offset)
+                }
+            }
+            self.rowKinds = self.displayRows.map { displayRow in
+                switch displayRow {
+                case let .row(row, _): row.kind
+                case .collapsed: DiffRowKind.information
                 }
             }
         }
@@ -302,25 +307,22 @@ struct FileComparisonView: View {
         GeometryReader { geometry in
             let viewportWidth = max(geometry.size.width, 1)
             let contentWidth = max(viewportWidth, cache.estimatedContentWidth)
-            ScrollView(.vertical) {
-                DiffSplitPaneView(
-                    displayRows: cache.displayRows,
-                    kinds: cache.rowKinds,
-                    fileExtension: session.fileExtension,
-                    contentWidth: contentWidth,
-                    viewportWidth: viewportWidth,
-                    minimumHeight: geometry.size.height,
-                    highlightsWords: highlightsWords,
-                    selectedRowIDs: [],
-                    searchMatchIDs: cache.searchMatchIDSet,
-                    currentSearchMatchID: currentSearchMatchID,
-                    onExpand: { region in
-                        expandedCollapseRegionIDs.insert(region.id)
-                    },
-                    rowOverlay: { _, _ in EmptyView() }
-                )
-            }
-            .macideaScrollViewChrome(usesCompactScrollers: true)
+            DiffSplitPaneView(
+                displayRows: cache.displayRows,
+                kinds: cache.rowKinds,
+                fileExtension: session.fileExtension,
+                contentWidth: contentWidth,
+                viewportWidth: viewportWidth,
+                minimumHeight: geometry.size.height,
+                highlightsWords: highlightsWords,
+                selectedRowIDs: [],
+                searchMatchIDs: cache.searchMatchIDSet,
+                currentSearchMatchID: currentSearchMatchID,
+                onExpand: { region in
+                    expandedCollapseRegionIDs.insert(region.id)
+                },
+                rowOverlay: { _, _ in EmptyView() }
+            )
         }
     }
 

@@ -62,6 +62,8 @@ stable error code and a user-facing message:
 | `editor.lineEdit` | Apply a deterministic line-level text transform and return the replacement plus selection to restore |
 | `editor.lineCommentToken` | Resolve the line comment token for a file extension or language id |
 | `editor.foldRegions` | Compute deterministic multi-language editor fold regions (Go, Rust, Python, and generic brace languages) |
+| `editor.compute_diff` | Compute side-by-side Histogram diff rows, hunks, and multi-span UTF-16 intraline word change ranges |
+| `editor.compute_intraline_batch` | Compute multi-span UTF-16 intraline word change ranges for a batch of paired lines in one call |
 | `workspace.snapshot` | Enumerate visible workspace nodes and relative file paths |
 | `workspace.repositories` | Discover deterministic Git repository roots for an opened workspace |
 | `workspace.search` | Search visible file names and UTF-8 text files |
@@ -1725,6 +1727,28 @@ where `action` is `format`, `minify`, `sortKeys`, `toJson`, `toYaml`, or
 `toToml`. It returns `{ text, targetExtension? }`. When a conversion returns a
 different `targetExtension`, the host writes a non-colliding sibling file with
 that extension rather than overwriting the source buffer with mismatched syntax.
+
+## Histogram diff & multi-span intraline engine (`editor.compute_diff`)
+
+`editor.compute_diff` accepts `{ oldText, newText, includeIntraline?, maxLines? }`
+and returns `{ rows, hunks, truncated }` computed by `imara-diff` (Histogram
+algorithm with slider post-processing) and `similar` (Patience token-level
+intraline word diff):
+
+- `rows[]`: `{ oldLine?, newLine?, left?, right?, kind, hunkId?, leftChanges?, rightChanges? }`
+  where `kind` is `context`, `changed`, `addition`, `removal`, or `information`,
+  line numbers are one-based, and `leftChanges` / `rightChanges` contain ordered
+  half-open UTF-16 code-unit spans `{ start, end }` marking every changed token
+  on a `changed` row without highlighting unchanged text between disjoint edits.
+- `hunks[]`: `{ id, oldStart, oldCount, newStart, newCount, rowStart, rowCount }`.
+- `maxLines` defaults to `200000` lines per side; inputs beyond the cap set
+  `truncated: true` and append an `information` notice row rather than failing.
+- Git diff parsing (`git.diff`) shares the same `similar`-backed similarity
+  pairing layer so Git and local comparisons align modification rows identically.
+- `editor.compute_intraline_batch` accepts `{ pairs: [{ oldLine, newLine }] }`
+  and returns `{ results: [{ leftChanges, rightChanges }] }` aligned 1:1 with
+  the input pairs so hosts can precompute intraline spans for Git or history
+  diffs off the UI render thread in one FFI call.
 
 ## Virtualized large-file handle C ABI (`macidea_vdoc_*`)
 

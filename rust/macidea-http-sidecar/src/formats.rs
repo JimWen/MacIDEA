@@ -31,7 +31,7 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
                     .unwrap_or(0);
                 format_utc_iso8601(secs)
             }
-            "$uuid" => generate_pseudo_uuid(),
+            "$uuid" => uuid::Uuid::new_v4().to_string(),
             "$randomInt" => {
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -43,23 +43,6 @@ pub fn interpolate(input: &str, vars: &BTreeMap<String, String>) -> String {
         }
     })
     .into_owned()
-}
-
-fn generate_pseudo_uuid() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let mixed = nanos ^ (pid << 64) ^ 0x4d61_6349_4445_4100;
-    format!(
-        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
-        (mixed & 0xffff_ffff) as u32,
-        ((mixed >> 32) & 0xffff) as u16,
-        ((mixed >> 48) & 0x0fff) as u16,
-        ((mixed >> 60) & 0x0fff) as u16,
-        ((mixed >> 72) & 0xffff_ffff_ffff) as u64,
-    )
 }
 
 /// Converts Unix epoch seconds into UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)
@@ -1336,4 +1319,24 @@ fn shell_split(input: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interpolate;
+    use std::collections::{BTreeMap, HashSet};
+    use uuid::{Uuid, Variant, Version};
+
+    #[test]
+    fn interpolate_uuid_generates_unique_rfc4122_v4_uuids() {
+        let vars = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            let value = interpolate("{{$uuid}}", &vars);
+            let parsed = Uuid::parse_str(&value).expect("interpolated $uuid must parse as UUID");
+            assert_eq!(parsed.get_version(), Some(Version::Random));
+            assert_eq!(parsed.get_variant(), Variant::RFC4122);
+            assert!(seen.insert(parsed), "duplicate UUID v4 generated: {parsed}");
+        }
+    }
 }

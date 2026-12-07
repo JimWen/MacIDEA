@@ -678,7 +678,13 @@ struct DatabaseSQLWorkspaceView: View {
     private var results: some View {
         if let tab = model.databaseFeature.selectedSQLTab,
            let result = tab.result {
-            DatabaseQueryResultGrid(columns: tab.resultColumns, rows: result.rows)
+            let executionStamp = tab.execution?.startedAt.timeIntervalSinceReferenceDate ?? 0
+            let resultIdentity = "\(tab.id.uuidString):\(executionStamp)"
+            DatabaseQueryResultGrid(
+                resultIdentity: resultIdentity,
+                columns: tab.resultColumns,
+                rows: result.rows
+            )
                 .overlay(alignment: .topTrailing) {
                     if result.truncated {
                         Text("Limited to 10,000 rows")
@@ -751,57 +757,174 @@ struct DatabaseSQLWorkspaceView: View {
     }
 }
 
-private struct DatabaseQueryResultGrid: View {
-    let columns: [String]
-    let rows: [DatabaseRow]
-
-    var body: some View {
-        GeometryReader { geometry in
-            ScrollView([.horizontal, .vertical]) {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    Section {
-                        ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                            HStack(spacing: 0) {
-                                Text("\(index + 1)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(MacIDEATheme.secondaryText)
-                                    .frame(width: 44, height: 27)
-                                    .background(MacIDEATheme.toolHeader)
-                                ForEach(columns, id: \.self) { column in
-                                    Text(display(row[column]))
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .padding(.horizontal, 7)
-                                        .frame(width: 180, height: 27, alignment: .leading)
-                                        .overlay(alignment: .trailing) { Rectangle().fill(MacIDEATheme.divider).frame(width: 1) }
-                                }
-                            }
-                            .overlay(alignment: .bottom) { Rectangle().fill(MacIDEATheme.divider).frame(height: 1) }
-                        }
-                    } header: {
-                        HStack(spacing: 0) {
-                            Text("#").frame(width: 44, height: 29)
-                            ForEach(columns, id: \.self) { column in
-                                Text(column)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 7)
-                                    .frame(width: 180, height: 29, alignment: .leading)
-                                    .overlay(alignment: .trailing) { Rectangle().fill(MacIDEATheme.divider).frame(width: 1) }
-                            }
-                        }
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                        .background(MacIDEATheme.raised)
-                    }
-                }
-                .frame(minWidth: max(geometry.size.width, CGFloat(columns.count) * 180 + 44), alignment: .topLeading)
-            }
+/// Pure sorting and source-row selection mapper for `DatabaseQueryResultGrid`
+/// so sorting keeps selections attached to their underlying records and new
+/// query results never inherit stale positional selection indices.
+struct DatabaseQueryResultSelectionModel {
+    static func orderedSourceIndices(
+        rows: [DatabaseRow],
+        columns: [String],
+        sortColumn: String?,
+        sortAscending: Bool
+    ) -> [Int] {
+        guard let sortColumn, columns.contains(sortColumn) else {
+            return Array(rows.indices)
+        }
+        return rows.indices.sorted { lhsIndex, rhsIndex in
+            compareValues(
+                rows[lhsIndex][sortColumn],
+                rows[rhsIndex][sortColumn],
+                ascending: sortAscending,
+                lhsFallbackIndex: lhsIndex,
+                rhsFallbackIndex: rhsIndex
+            )
         }
     }
 
-    private func display(_ value: DatabaseValue?) -> String {
-        value?.displayText ?? "NULL"
+    static func visualSelection(
+        fromSourceSelection selectedSourceRows: Set<Int>,
+        orderedSourceIndices: [Int]
+    ) -> Set<Int> {
+        var visual: Set<Int> = []
+        for (visualIndex, sourceIndex) in orderedSourceIndices.enumerated() {
+            if selectedSourceRows.contains(sourceIndex) {
+                visual.insert(visualIndex)
+            }
+        }
+        return visual
+    }
+
+    static func sourceSelection(
+        fromVisualSelection visualSelection: Set<Int>,
+        orderedSourceIndices: [Int]
+    ) -> Set<Int> {
+        var source: Set<Int> = []
+        for visualIndex in visualSelection where orderedSourceIndices.indices.contains(visualIndex) {
+            source.insert(orderedSourceIndices[visualIndex])
+        }
+        return source
+    }
+
+    private static func compareValues(
+        _ lhs: DatabaseValue?,
+        _ rhs: DatabaseValue?,
+        ascending: Bool,
+        lhsFallbackIndex: Int,
+        rhsFallbackIndex: Int
+    ) -> Bool {
+        let leftNull = lhs == nil || lhs == .null
+        let rightNull = rhs == nil || rhs == .null
+        if leftNull != rightNull {
+            return ascending ? !leftNull : leftNull
+        }
+        if leftNull && rightNull {
+            return lhsFallbackIndex < rhsFallbackIndex
+        }
+
+        if let leftNum = numericValue(lhs), let rightNum = numericValue(rhs), leftNum != rightNum {
+            return ascending ? leftNum < rightNum : leftNum > rightNum
+        }
+        let leftText = lhs?.displayText ?? ""
+        let rightText = rhs?.displayText ?? ""
+        let comparison = leftText.localizedStandardCompare(rightText)
+        if comparison == .orderedSame {
+            return lhsFallbackIndex < rhsFallbackIndex
+        }
+        return ascending ? comparison == .orderedAscending : comparison == .orderedDescending
+    }
+
+    private static func numericValue(_ value: DatabaseValue?) -> Double? {
+        switch value {
+        case .integer(let intVal): Double(intVal)
+        case .number(let doubleVal): doubleVal
+        case .decimal(let text): Double(text)
+        default: nil
+        }
+    }
+}
+
+private struct DatabaseQueryResultGrid: View {
+    var resultIdentity: String = ""
+    let columns: [String]
+    let rows: [DatabaseRow]
+
+    @State private var activeResultIdentity: String = ""
+    @State private var sortColumn: String?
+    @State private var sortAscending = true
+    @State private var selectedSourceRows: Set<Int> = []
+
+    var body: some View {
+        let isSameResult = activeResultIdentity == resultIdentity
+        let effectiveSortColumn = isSameResult ? sortColumn : nil
+        let effectiveSortAscending = isSameResult ? sortAscending : true
+        let effectiveSourceSelection = isSameResult ? selectedSourceRows : []
+
+        let orderedIndices = DatabaseQueryResultSelectionModel.orderedSourceIndices(
+            rows: rows,
+            columns: columns,
+            sortColumn: effectiveSortColumn,
+            sortAscending: effectiveSortAscending
+        )
+        let visualSelection = DatabaseQueryResultSelectionModel.visualSelection(
+            fromSourceSelection: effectiveSourceSelection,
+            orderedSourceIndices: orderedIndices
+        )
+        let gridRows = buildGridRows(orderedSourceIndices: orderedIndices)
+
+        return MacIDEADataTableView(
+            columns: columns,
+            rows: gridRows,
+            isEditable: false,
+            sortColumn: effectiveSortColumn,
+            sortAscending: effectiveSortAscending,
+            selectedRows: visualSelection,
+            onSelectionChange: { updatedVisualSelection in
+                activeResultIdentity = resultIdentity
+                selectedSourceRows = DatabaseQueryResultSelectionModel.sourceSelection(
+                    fromVisualSelection: updatedVisualSelection,
+                    orderedSourceIndices: orderedIndices
+                )
+            },
+            onSortColumn: { column, ascending in
+                activeResultIdentity = resultIdentity
+                sortColumn = column
+                sortAscending = ascending
+            }
+        )
+        .onAppear {
+            activeResultIdentity = resultIdentity
+        }
+        .onChange(of: resultIdentity) { newIdentity in
+            activeResultIdentity = newIdentity
+            sortColumn = nil
+            sortAscending = true
+            selectedSourceRows = []
+        }
+        .onChange(of: columns) { _ in
+            sortColumn = nil
+            sortAscending = true
+            selectedSourceRows = []
+        }
+        .onChange(of: rows) { _ in
+            selectedSourceRows = []
+        }
+    }
+
+    private func buildGridRows(orderedSourceIndices: [Int]) -> [MacIDEADataGridRow] {
+        orderedSourceIndices.enumerated().map { visualIndex, sourceIndex in
+            let row = rows[sourceIndex]
+            let cells: [MacIDEADataGridCell] = columns.map { column in
+                guard let value = row[column] else { return .null() }
+                if case .null = value { return .null() }
+                return MacIDEADataGridCell(text: value.displayText)
+            }
+            return MacIDEADataGridRow(
+                rowIndex: visualIndex,
+                rowNumberLabel: "\(visualIndex + 1)",
+                kind: .existing,
+                cells: cells
+            )
+        }
     }
 }
 

@@ -477,200 +477,198 @@ struct DatabaseTableView: View {
     }
 
     private var grid: some View {
-        GeometryReader { geometry in
-            let width = columnWidth(availableWidth: geometry.size.width)
-            ScrollViewReader { proxy in
-                ScrollView([.horizontal, .vertical]) {
-                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        Section {
-                            ForEach(Array(model.databaseFeature.rows.enumerated()), id: \.offset) { index, row in
-                                rowView(index: index, row: row, columnWidth: width)
-                                    .opacity(deletedRows.contains(index) ? 0.42 : 1)
-                            }
-                            ForEach(Array(insertedRows.enumerated()), id: \.offset) { index, row in
-                                insertedRowView(index: index, row: row, columnWidth: width)
-                            }
-                        } header: { header(columnWidth: width) }
-                    }
-                    .frame(
-                        minWidth: max(geometry.size.width, CGFloat(model.databaseFeature.columns.count) * width + selectionColumnWidth),
-                        minHeight: geometry.size.height,
-                        alignment: .topLeading
+        let primarySort = appliedSort.first
+        let canEdit = model.databaseFeature.selectedProfile?.readOnly != true
+        return MacIDEADataTableView(
+            columns: model.databaseFeature.columns,
+            rows: gridRows,
+            isEditable: canEdit,
+            sortColumn: primarySort?.column,
+            sortAscending: !(primarySort?.descending ?? false),
+            selectedRows: selectedRows,
+            scrollToColumn: jumpTargetColumn,
+            onSelectionChange: { updatedSelection in
+                selectedRows = updatedSelection
+            },
+            onSortColumn: { column, ascending in
+                setSort(column: column, descending: !ascending)
+            },
+            onCommitEdit: { rowIndex, columnIndex, newValue in
+                commitInlineEdit(rowIndex: rowIndex, columnIndex: columnIndex, newValue: newValue)
+            },
+            onFocusCell: { rowIndex, columnIndex in
+                let cols = model.databaseFeature.columns
+                if cols.indices.contains(columnIndex) {
+                    pasteAnchor = CellKey(row: rowIndex, column: cols[columnIndex])
+                }
+            },
+            onDidScrollToColumn: {
+                jumpTargetColumn = nil
+            },
+            contextMenuProvider: { rowIndex, columnIndex in
+                gridContextMenu(rowIndex: rowIndex, columnIndex: columnIndex)
+            }
+        )
+    }
+
+    private var gridRows: [MacIDEADataGridRow] {
+        let columns = model.databaseFeature.columns
+        let existingCount = model.databaseFeature.rows.count
+        var result: [MacIDEADataGridRow] = []
+        result.reserveCapacity(existingCount + insertedRows.count)
+
+        for (rowIndex, row) in model.databaseFeature.rows.enumerated() {
+            let isDeleted = deletedRows.contains(rowIndex)
+            let cells: [MacIDEADataGridCell] = columns.map { column in
+                let key = CellKey(row: rowIndex, column: column)
+                let draft = drafts[key]
+                let value = draft ?? row[column]
+                let isModified = draft != nil
+                guard let value else {
+                    return .null(isModified: isModified)
+                }
+                if case .null = value {
+                    return .null(isModified: isModified)
+                }
+                let rawEditText: String? = if case .string(let s) = value { s } else { nil }
+                return MacIDEADataGridCell(
+                    text: value.displayText,
+                    editText: rawEditText,
+                    isNull: false,
+                    isPlaceholder: false,
+                    isModified: isModified
+                )
+            }
+            result.append(
+                MacIDEADataGridRow(
+                    rowIndex: rowIndex,
+                    rowNumberLabel: "\(rowIndex + 1)",
+                    kind: isDeleted ? .deleted : .existing,
+                    cells: cells
+                )
+            )
+        }
+
+        for (insertedOffset, row) in insertedRows.enumerated() {
+            let cells: [MacIDEADataGridCell] = columns.map { column in
+                guard let value = row[column] else {
+                    return MacIDEADataGridCell(
+                        text: "Default",
+                        isNull: false,
+                        isPlaceholder: true,
+                        isModified: false
                     )
                 }
-                .onChange(of: jumpTargetColumn) { column in
-                    guard let column else { return }
-                    withAnimation { proxy.scrollTo("column-\(column)", anchor: .center) }
-                    jumpTargetColumn = nil
+                if case .null = value {
+                    return .null(isModified: false)
                 }
+                let rawEditText: String? = if case .string(let s) = value { s } else { nil }
+                return MacIDEADataGridCell(
+                    text: value.displayText,
+                    editText: rawEditText,
+                    isNull: false,
+                    isPlaceholder: false,
+                    isModified: false
+                )
             }
+            result.append(
+                MacIDEADataGridRow(
+                    rowIndex: existingCount + insertedOffset,
+                    rowNumberLabel: "+",
+                    kind: .inserted,
+                    cells: cells
+                )
+            )
+        }
+
+        return result
+    }
+
+    private func commitInlineEdit(rowIndex: Int, columnIndex: Int, newValue: String) {
+        let columns = model.databaseFeature.columns
+        guard columns.indices.contains(columnIndex) else { return }
+        let column = columns[columnIndex]
+        if model.databaseFeature.rows.indices.contains(rowIndex) {
+            let key = CellKey(row: rowIndex, column: column)
+            let original = model.databaseFeature.rows[rowIndex][column]
+            // Preserve original NULL unless the user explicitly sets empty string
+            // via context menu or already staged a non-NULL draft.
+            if newValue.isEmpty, drafts[key] == nil, (original == nil || original == .null) {
+                return
+            }
+            let matchesOriginal: Bool = switch original {
+            case .string(let originalText): originalText == newValue
+            case .some(let value) where value != .null: value.displayText == newValue
+            default: false
+            }
+            if matchesOriginal {
+                drafts.removeValue(forKey: key)
+            } else {
+                drafts[key] = .string(newValue)
+            }
+            return
+        }
+        let insertedIndex = rowIndex - model.databaseFeature.rows.count
+        if insertedRows.indices.contains(insertedIndex) {
+            // Preserve unset column default on no-op empty commits.
+            if newValue.isEmpty, insertedRows[insertedIndex][column] == nil {
+                return
+            }
+            insertedRows[insertedIndex][column] = .string(newValue)
         }
     }
 
-    private func header(columnWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button { toggleAllRows() } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: selectionSymbol)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(selectedRows.isEmpty ? MacIDEATheme.secondaryText : MacIDEATheme.accent)
-                    Text("#")
-                }
-                .frame(width: selectionColumnWidth, height: 32)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(allRowsSelected ? "Deselect all rows on this page" : "Select all rows on this page")
-            ForEach(model.databaseFeature.columns, id: \.self) { column in
-                HStack(spacing: 4) {
-                    Text(column)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if let index = appliedSort.firstIndex(where: { $0.column == column }), appliedSort.count > 1 {
-                        Text("\(index + 1)")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(MacIDEATheme.tertiaryText)
-                    }
-                    Menu {
-                        Button {
-                            setSort(column: column, descending: false)
-                        } label: {
-                            Label("Ascending", systemImage: "arrow.up")
-                        }
-                        Button {
-                            setSort(column: column, descending: true)
-                        } label: {
-                            Label("Descending", systemImage: "arrow.down")
-                        }
-                    } label: {
-                        Image(systemName: sortIcon(for: column))
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(isSorted(column) ? MacIDEATheme.accent : MacIDEATheme.tertiaryText)
-                            .frame(width: 24, height: 30)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Sort column")
-                }
-                .font(.system(size: 11.5, weight: .semibold))
-                .padding(.leading, 7)
-                .padding(.trailing, 3)
-                .frame(width: columnWidth, height: 32, alignment: .leading)
-                .id("column-\(column)")
-                .overlay(alignment: .trailing) {
-                    Rectangle().fill(MacIDEATheme.divider).frame(width: 1)
-                }
-            }
-        }.foregroundStyle(MacIDEATheme.secondaryText).background(MacIDEATheme.raised)
-    }
+    private func gridContextMenu(rowIndex: Int, columnIndex: Int?) -> [MacIDEADataTableContextAction] {
+        let isWritable = model.databaseFeature.selectedProfile?.readOnly != true
+        let columns = model.databaseFeature.columns
 
-    private func rowView(index: Int, row: DatabaseRow, columnWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Button { toggleSelection(index) } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: selectedRows.contains(index) ? "checkmark.square.fill" : "square")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(selectedRows.contains(index) ? MacIDEATheme.accent : MacIDEATheme.secondaryText)
-                    Text("\(index + 1)")
-                        .monospacedDigit()
-                }
-                .frame(width: selectionColumnWidth, height: 29)
-                .contentShape(Rectangle())
+        if model.databaseFeature.rows.indices.contains(rowIndex) {
+            var items: [MacIDEADataTableContextAction] = []
+            if let columnIndex, columns.indices.contains(columnIndex) {
+                let column = columns[columnIndex]
+                items.append(.item("Set NULL", isEnabled: isWritable) {
+                    setNull(row: rowIndex, column: column)
+                })
+                items.append(.item("Set Empty String", isEnabled: isWritable) {
+                    setEmptyString(row: rowIndex, column: column)
+                })
+                items.append(.separator)
             }
-            .buttonStyle(.plain)
-            .background(MacIDEATheme.toolHeader)
-            .disabled(deletedRows.contains(index))
-            .macideaContextMenu { rowContextMenu(index: index) }
-            ForEach(model.databaseFeature.columns, id: \.self) { column in
-                TextField("", text: binding(row: index, column: column, original: row[column]))
-                    .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).padding(.horizontal, 7)
-                    .frame(width: columnWidth, height: 29).background(drafts[CellKey(row: index, column: column)] == nil ? Color.clear : MacIDEATheme.warning.opacity(0.12))
-                    .overlay(alignment: .trailing) { Rectangle().fill(MacIDEATheme.divider).frame(width: 1) }
-                    .onTapGesture { pasteAnchor = CellKey(row: index, column: column) }
-                    .macideaContextMenu { cellContextMenu(row: index, column: column) }
-            }
+            items.append(.item("Row Details") {
+                rowDetailsIndex = rowIndex
+            })
+            items.append(.separator)
+            items.append(.item("Delete Row", isEnabled: isWritable, isDestructive: true) {
+                deletedRows.insert(rowIndex)
+                selectedRows.remove(rowIndex)
+            })
+            return items
         }
-        .background(selectedRows.contains(index) ? MacIDEATheme.selection.opacity(0.34) : Color.clear)
-        .contentShape(Rectangle())
-        .overlay(alignment: .bottom) { Rectangle().fill(MacIDEATheme.divider).frame(height: 1) }
-    }
 
-    private func insertedRowView(index: Int, row: DatabaseRow, columnWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            Image(systemName: "plus").frame(width: selectionColumnWidth, height: 29).background(MacIDEATheme.success.opacity(0.12))
-            ForEach(model.databaseFeature.columns, id: \.self) { column in
-                TextField("Default", text: insertedBinding(row: index, column: column))
-                    .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced)).padding(.horizontal, 7)
-                    .frame(width: columnWidth, height: 29).background(MacIDEATheme.success.opacity(0.08))
-                    .overlay(alignment: .trailing) { Rectangle().fill(MacIDEATheme.divider).frame(width: 1) }
-                    .macideaContextMenu {
-                        var items: [MacIDEAContextMenuItem] = []
-                        items.append(.action("Set NULL", action: { insertedRows[index][column] = .null }))
-                        items.append(.action("Use Column Default", action: { insertedRows[index].removeValue(forKey: column) }))
-                        return items
-                    }
+        let insertedIndex = rowIndex - model.databaseFeature.rows.count
+        guard insertedRows.indices.contains(insertedIndex) else { return [] }
+        var items: [MacIDEADataTableContextAction] = []
+        if let columnIndex, columns.indices.contains(columnIndex) {
+            let column = columns[columnIndex]
+            items.append(.item("Set NULL", isEnabled: isWritable) {
+                insertedRows[insertedIndex][column] = .null
+            })
+            items.append(.item("Use Column Default", isEnabled: isWritable) {
+                insertedRows[insertedIndex].removeValue(forKey: column)
+            })
+            items.append(.separator)
+        }
+        items.append(.item("Remove Inserted Row", isEnabled: isWritable, isDestructive: true) {
+            if insertedRows.indices.contains(insertedIndex) {
+                insertedRows.remove(at: insertedIndex)
             }
-        }.overlay(alignment: .bottom) { Rectangle().fill(MacIDEATheme.divider).frame(height: 1) }
-    }
-
-    private func rowContextMenu(index: Int) -> [MacIDEAContextMenuItem] {
-        var items: [MacIDEAContextMenuItem] = []
-        items.append(.action("Row Details", action: { rowDetailsIndex = index }))
-        items.append(.separator)
-        items.append(.action("Delete Row", role: .destructive, isEnabled: !(model.databaseFeature.selectedProfile?.readOnly == true), action: {
-            deletedRows.insert(index)
-            selectedRows.remove(index)
-        }))
+        })
         return items
     }
 
-    private func cellContextMenu(row: Int, column: String) -> [MacIDEAContextMenuItem] {
-        var items: [MacIDEAContextMenuItem] = []
-        items.append(.action("Set NULL", isEnabled: !(model.databaseFeature.selectedProfile?.readOnly == true), action: { setNull(row: row, column: column) }))
-        items.append(.action("Set Empty String", isEnabled: !(model.databaseFeature.selectedProfile?.readOnly == true), action: { setEmptyString(row: row, column: column) }))
-        items.append(.separator)
-        items.append(contentsOf: rowContextMenu(index: row))
-        return items
-    }
-
-    private func columnWidth(availableWidth: CGFloat) -> CGFloat {
-        guard !model.databaseFeature.columns.isEmpty else { return 160 }
-        return max(140, floor((availableWidth - selectionColumnWidth) / CGFloat(model.databaseFeature.columns.count)))
-    }
-
-    private var selectionColumnWidth: CGFloat { 64 }
-    private var selectableRowIndexes: Set<Int> {
-        Set(model.databaseFeature.rows.indices).subtracting(deletedRows)
-    }
-    private var allRowsSelected: Bool {
-        !selectableRowIndexes.isEmpty && selectedRows == selectableRowIndexes
-    }
-    private var selectionSymbol: String {
-        if selectedRows.isEmpty { return "square" }
-        return allRowsSelected ? "checkmark.square.fill" : "minus.square.fill"
-    }
     private var hasChanges: Bool { !drafts.isEmpty || !insertedRows.isEmpty || !deletedRows.isEmpty }
-    private func toggleSelection(_ index: Int) { if selectedRows.contains(index) { selectedRows.remove(index) } else { selectedRows.insert(index) } }
-    private func toggleAllRows() {
-        if allRowsSelected { selectedRows = [] }
-        else { selectedRows = selectableRowIndexes }
-    }
     private func markSelectedForDeletion() { deletedRows.formUnion(selectedRows); selectedRows = [] }
     private func discard() { drafts = [:]; insertedRows = []; selectedRows = []; deletedRows = []; pasteAnchor = nil }
-
-    private func binding(row: Int, column: String, original: DatabaseValue?) -> Binding<String> {
-        let key = CellKey(row: row, column: column)
-        let originalText = display(original)
-        return Binding(get: { drafts[key].map(display) ?? originalText }, set: { value in
-            if value == originalText { drafts.removeValue(forKey: key) } else { drafts[key] = .string(value) }
-        })
-    }
-
-    private func insertedBinding(row: Int, column: String) -> Binding<String> {
-        Binding(get: { insertedRows[row][column].map(display) ?? "" }, set: { insertedRows[row][column] = .string($0) })
-    }
 
     private func setNull(row: Int, column: String) {
         let key = CellKey(row: row, column: column)
@@ -803,15 +801,6 @@ struct DatabaseTableView: View {
         appliedSort = [DatabaseSort(column: column, descending: descending)]
         sortConditions = appliedSort.map { .init(column: $0.column, descending: $0.descending) }
         reloadQuery(offset: 0)
-    }
-    private func isSorted(_ column: String) -> Bool {
-        appliedSort.contains { $0.column == column }
-    }
-    private func sortIcon(for column: String) -> String {
-        guard let sort = appliedSort.first(where: { $0.column == column }) else {
-            return "arrow.up.arrow.down"
-        }
-        return sort.descending ? "arrow.down" : "arrow.up"
     }
     private func previousPage() { reloadQuery(offset: max(0, model.databaseFeature.currentOffset - model.databaseFeature.pageSize)) }
     private func nextPage() { reloadQuery(offset: model.databaseFeature.currentOffset + model.databaseFeature.pageSize) }

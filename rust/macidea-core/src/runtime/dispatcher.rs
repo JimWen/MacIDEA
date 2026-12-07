@@ -802,6 +802,42 @@ fn execute(request: &str) -> CoreResponse {
                 Err(error) => CoreResponse::failure(id, error),
             }
         }
+        CoreCommand::EditorComputeDiff => {
+            match serde_json::from_value::<crate::editor::EditorComputeDiffRequest>(parsed.payload)
+                .map_err(|error| {
+                    CoreError::new(ErrorCode::InvalidRequest, "Invalid editor diff request")
+                        .with_details(error.to_string())
+                })
+                .map(crate::editor::compute_diff)
+            {
+                Ok(data) => CoreResponse::success(
+                    id,
+                    serde_json::to_value(data).expect("Editor diff response should encode"),
+                ),
+                Err(error) => CoreResponse::failure(id, error),
+            }
+        }
+        CoreCommand::EditorComputeIntralineBatch => {
+            match serde_json::from_value::<crate::editor::EditorComputeIntralineBatchRequest>(
+                parsed.payload,
+            )
+            .map_err(|error| {
+                CoreError::new(
+                    ErrorCode::InvalidRequest,
+                    "Invalid editor intraline batch request",
+                )
+                .with_details(error.to_string())
+            })
+            .map(crate::editor::compute_intraline_batch)
+            {
+                Ok(data) => CoreResponse::success(
+                    id,
+                    serde_json::to_value(data)
+                        .expect("Editor intraline batch response should encode"),
+                ),
+                Err(error) => CoreResponse::failure(id, error),
+            }
+        }
         CoreCommand::LspPlainSnippet => {
             match serde_json::from_value::<crate::lsp::PlainSnippetRequest>(parsed.payload).map_err(
                 |error| {
