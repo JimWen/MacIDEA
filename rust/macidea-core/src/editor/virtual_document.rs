@@ -375,20 +375,20 @@ impl VirtualDocument {
         } else if query.is_ascii() {
             let needle_lower = query.to_ascii_lowercase();
             let needle = needle_lower.as_bytes();
-            let first_lo = needle[0];
-            let first_hi = first_lo.to_ascii_uppercase();
+            let rare_idx = Self::rarest_ascii_needle_index(needle);
+            let rare_lo = needle[rare_idx];
+            let rare_hi = rare_lo.to_ascii_uppercase();
             let mut pos = search_start;
             while pos + needle.len() <= bytes.len() {
-                let next_rel = if first_lo == first_hi {
-                    memchr::memchr(first_lo, &bytes[pos..])
+                let scan_start = pos + rare_idx;
+                let scan_end = bytes.len() - (needle.len() - 1 - rare_idx);
+                let next_rel = if rare_lo == rare_hi {
+                    memchr::memchr(rare_lo, &bytes[scan_start..scan_end])
                 } else {
-                    memchr::memchr2(first_lo, first_hi, &bytes[pos..])
+                    memchr::memchr2(rare_lo, rare_hi, &bytes[scan_start..scan_end])
                 };
                 let Some(rel) = next_rel else { break };
                 let candidate = pos + rel;
-                if candidate + needle.len() > bytes.len() {
-                    break;
-                }
                 if bytes[candidate..candidate + needle.len()].eq_ignore_ascii_case(needle) {
                     if matches.len() >= limit {
                         truncated = true;
@@ -472,6 +472,34 @@ impl VirtualDocument {
         }
 
         VirtualDocumentFindResult { matches, truncated }
+    }
+
+    /// Selects the least-frequent ASCII byte position in a lowercased needle so
+    /// SIMD `memchr`/`memchr2` skips common characters (spaces, vowels, `t`, `n`, `s`).
+    fn rarest_ascii_needle_index(needle: &[u8]) -> usize {
+        fn rank(byte: u8) -> u8 {
+            match byte {
+                b' ' | b'\n' | b'\t' | b'e' => 10,
+                b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 8,
+                b'h' | b'l' | b'd' | b'c' | b'u' | b'm' | b'_' | b'.' | b'/' => 6,
+                b'p' | b'f' | b'g' | b'w' | b'y' | b'b' | b'v' | b'0'..=b'9' => 4,
+                b'k' | b'j' | b'x' | b'q' | b'z' => 1,
+                _ => 2,
+            }
+        }
+        let mut best_idx = 0usize;
+        let mut best_rank = u8::MAX;
+        for (idx, &byte) in needle.iter().enumerate() {
+            let r = rank(byte);
+            if r < best_rank {
+                best_rank = r;
+                best_idx = idx;
+                if r == 1 {
+                    break;
+                }
+            }
+        }
+        best_idx
     }
 
     /// Lazily promotes the mapped/owned buffer into an editable `ropey::Rope`
@@ -832,6 +860,26 @@ mod tests {
 
         let found_e = find_in_document(opened.handle, "é", false, 10, 0).expect("find é");
         assert_eq!(found_e.matches.len(), 4);
+        assert!(close_document(opened.handle));
+    }
+
+    #[test]
+    fn virtual_document_ascii_case_insensitive_rarest_byte_scan_matches_boundaries() {
+        let guard = TempFileGuard::new("ascii-rare-find");
+        {
+            let mut file = File::create(&guard.0).expect("temp file");
+            writeln!(file, "enter_Zebra_token and ENTER_zebra_TOKEN at end").unwrap();
+            writeln!(file, "prefix enter_zEbRa_token").unwrap();
+            file.flush().unwrap();
+        }
+        let opened = open_document(&guard.0).expect("open");
+        let found = find_in_document(opened.handle, "enter_zebra_token", false, 10, 0)
+            .expect("find case-insensitive");
+        assert_eq!(found.matches.len(), 3);
+        assert_eq!(found.matches[0].line, 0);
+        assert_eq!(found.matches[0].column, 0);
+        assert_eq!(found.matches[1].line, 0);
+        assert_eq!(found.matches[2].line, 1);
         assert!(close_document(opened.handle));
     }
 }

@@ -3,6 +3,7 @@
 mod document_lifecycle;
 pub(crate) mod files;
 mod history;
+mod index_persistence;
 mod markdown;
 mod scoped_replacement;
 mod search_index;

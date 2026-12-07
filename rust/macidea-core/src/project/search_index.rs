@@ -3,11 +3,14 @@
 use crate::project::files::{
     read_indexed_file_content, relative_path, FileContentOutcome, VisibilityRules,
 };
+use crate::project::index_persistence::{self, FileStamp, PersistedFileEntry};
 use crate::project::symbols::extract_symbols;
 use crate::protocol::{CoreError, ErrorCode, SearchMatch};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
@@ -35,7 +38,7 @@ pub(crate) struct WorkspaceSearchIndex {
 
 /// Content indexing outcome distinguishing binary assets from short or unreadable files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentIndexState {
+pub(crate) enum ContentIndexState {
     /// Plain UTF-8 text with at least one indexed trigram.
     Indexed,
     /// Plain UTF-8 text shorter than three lowercase UTF-8 bytes; must still be inspected directly.
@@ -297,10 +300,10 @@ pub(crate) fn update_cached_file(root: &Path, path: &Path) {
             hidden_file_patterns: cache_key.hidden_file_patterns,
         };
         let should_invalidate = if let Ok(mut guard) = index.write() {
-            if guard.has_skipped_entry(&relative) {
+            if is_gitignore_config_path(&relative) || guard.has_skipped_entry(&relative) {
                 true
             } else {
-                guard.update_file(&absolute, &relative, metadata.as_ref(), &rules);
+                guard.update_file(root, &absolute, &relative, metadata.as_ref(), &rules);
                 false
             }
         } else {
@@ -342,6 +345,9 @@ pub(crate) fn update_paths(
             continue;
         };
         let relative = relative_path(&absolute, root);
+        if is_gitignore_config_path(&relative) {
+            return UpdateOutcome::RequiresRebuild;
+        }
         let metadata = fs::symlink_metadata(&absolute).ok();
         if index.has_skipped_entry(&relative) {
             return UpdateOutcome::RequiresRebuild;
@@ -352,34 +358,106 @@ pub(crate) fn update_paths(
         if metadata.is_none() && index.has_descendant(&relative) {
             return UpdateOutcome::RequiresRebuild;
         }
-        index.update_file(&absolute, &relative, metadata.as_ref(), rules);
+        index.update_file(root, &absolute, &relative, metadata.as_ref(), rules);
     }
     UpdateOutcome::Updated
 }
 
 impl WorkspaceSearchIndex {
     fn build(root: &Path, rules: &VisibilityRules) -> Result<Self, CoreError> {
-        let mut paths = Vec::new();
+        let cache_dir = index_persistence::cache_directory();
+        Self::build_with_cache_dir(root, rules, cache_dir.as_deref()).map(|(index, _)| index)
+    }
+
+    fn build_with_cache_dir(
+        root: &Path,
+        rules: &VisibilityRules,
+        cache_dir: Option<&Path>,
+    ) -> Result<(Self, usize), CoreError> {
+        let mut collected: Vec<(PathBuf, FileStamp)> = Vec::new();
         let mut skipped_paths = Vec::new();
-        collect_files(root, root, rules, &mut paths, &mut skipped_paths)?;
+        let mut gitignore_hasher = Sha256::new();
+        let mut ignore_stack = Vec::new();
+        let in_git_repo = init_git_repo_excludes(root, &mut ignore_stack, &mut gitignore_hasher);
+        collect_files(
+            root,
+            root,
+            rules,
+            in_git_repo,
+            &mut ignore_stack,
+            &mut gitignore_hasher,
+            &mut collected,
+            &mut skipped_paths,
+        )?;
         crate::protocol::cancellation::check()?;
 
+        let rules_fingerprint = index_persistence::fingerprint_rules(rules);
+        let gitignore_fingerprint: [u8; 32] = gitignore_hasher.finalize().into();
+        let persisted = cache_dir.and_then(|dir| {
+            index_persistence::load_snapshot_in(
+                dir,
+                root,
+                &rules_fingerprint,
+                &gitignore_fingerprint,
+            )
+        });
+
         let mut index = Self {
-            files: Vec::with_capacity(paths.len()),
+            files: Vec::with_capacity(collected.len()),
             free_ids: Vec::new(),
-            path_to_id: FxHashMap::with_capacity_and_hasher(paths.len(), Default::default()),
+            path_to_id: FxHashMap::with_capacity_and_hasher(collected.len(), Default::default()),
             directory_descendant_counts: FxHashMap::default(),
             postings: FxHashMap::default(),
             symbols_by_lower_name: BTreeMap::new(),
             skipped_paths,
         };
 
-        // Process files in bounded chunks so peak intermediate memory stays flat
-        // on large repositories while keeping parallel extraction deterministic.
-        for chunk in paths.chunks(EXTRACTION_BATCH_SIZE) {
+        let mut persisted_entries = persisted.as_ref().map(|loaded| loaded.entry_count);
+        let mut reusable_map = persisted.map(|loaded| loaded.entries).unwrap_or_default();
+
+        let mut misses: Vec<(PathBuf, String, FileStamp)> = Vec::new();
+        let mut reused_count = 0usize;
+        let mut next_persisted: Vec<PersistedFileEntry> = Vec::with_capacity(collected.len());
+        let persist_enabled = index.skipped_paths.is_empty() && cache_dir.is_some();
+
+        for (path, stamp) in collected {
+            crate::protocol::cancellation::check()?;
+            let relative = relative_path(&path, root);
+            if let Some(cached) = reusable_map.remove(&relative) {
+                if cached.stamp == stamp {
+                    if persist_enabled {
+                        next_persisted.push(cached.clone());
+                    }
+                    if let Some((rel, trigrams, state, symbols, has_ascii_casefold_non_ascii)) =
+                        cached.into_extracted()
+                    {
+                        index.insert_extracted(
+                            rel,
+                            trigrams,
+                            state,
+                            symbols,
+                            has_ascii_casefold_non_ascii,
+                        );
+                        reused_count += 1;
+                        continue;
+                    }
+                }
+            }
+            misses.push((path, relative, stamp));
+        }
+
+        let had_mutations =
+            !misses.is_empty() || persisted_entries != Some(index.path_to_id.len() + misses.len());
+        persisted_entries.take();
+        drop(reusable_map);
+
+        // Process only cache-miss files in bounded chunks so peak intermediate memory
+        // stays flat on large repositories while keeping parallel extraction deterministic.
+        for chunk in misses.chunks(EXTRACTION_BATCH_SIZE) {
             crate::protocol::cancellation::check()?;
             let extracted: Vec<(
                 String,
+                FileStamp,
                 Vec<u32>,
                 ContentIndexState,
                 Vec<IndexedSymbol>,
@@ -387,12 +465,12 @@ impl WorkspaceSearchIndex {
             )> = if chunk.len() >= PARALLEL_EXTRACTION_THRESHOLD {
                 chunk
                     .par_iter()
-                    .map(|path| {
-                        let relative = relative_path(path, root);
+                    .map(|(path, relative, stamp)| {
                         let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
-                            read_search_data(path, &relative);
+                            read_search_data(path, relative);
                         (
-                            relative,
+                            relative.clone(),
+                            *stamp,
                             trigrams,
                             content_state,
                             symbols,
@@ -402,13 +480,13 @@ impl WorkspaceSearchIndex {
                     .collect()
             } else {
                 let mut rows = Vec::with_capacity(chunk.len());
-                for path in chunk {
+                for (path, relative, stamp) in chunk {
                     crate::protocol::cancellation::check()?;
-                    let relative = relative_path(path, root);
                     let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
-                        read_search_data(path, &relative);
+                        read_search_data(path, relative);
                     rows.push((
-                        relative,
+                        relative.clone(),
+                        *stamp,
                         trigrams,
                         content_state,
                         symbols,
@@ -418,10 +496,20 @@ impl WorkspaceSearchIndex {
                 rows
             };
 
-            for (relative, trigrams, content_state, symbols, has_ascii_casefold_non_ascii) in
+            for (relative, stamp, trigrams, content_state, symbols, has_ascii_casefold_non_ascii) in
                 extracted
             {
                 crate::protocol::cancellation::check()?;
+                if persist_enabled {
+                    next_persisted.push(PersistedFileEntry::from_extracted(
+                        relative.clone(),
+                        stamp,
+                        trigrams.clone(),
+                        content_state,
+                        has_ascii_casefold_non_ascii,
+                        &symbols,
+                    ));
+                }
                 index.insert_extracted(
                     relative,
                     trigrams,
@@ -431,7 +519,19 @@ impl WorkspaceSearchIndex {
                 );
             }
         }
-        Ok(index)
+
+        if persist_enabled && had_mutations {
+            if let Some(dir) = cache_dir {
+                index_persistence::save_snapshot_in(
+                    dir,
+                    root,
+                    rules_fingerprint,
+                    gitignore_fingerprint,
+                    next_persisted,
+                );
+            }
+        }
+        Ok((index, reused_count))
     }
 
     fn add_file(&mut self, path: &Path, relative: String) {
@@ -491,6 +591,7 @@ impl WorkspaceSearchIndex {
 
     fn update_file(
         &mut self,
+        root: &Path,
         absolute: &Path,
         relative: &str,
         metadata: Option<&fs::Metadata>,
@@ -501,6 +602,7 @@ impl WorkspaceSearchIndex {
             metadata.is_file()
                 && !metadata.file_type().is_symlink()
                 && !rules.is_hidden(relative, false)
+                && !is_path_gitignored(root, absolute, false)
         }) {
             self.add_file(absolute, relative.to_string());
         }
@@ -778,11 +880,194 @@ pub(crate) fn canonicalize_with_missing_components(path: &Path) -> Option<PathBu
     Some(normalized)
 }
 
+fn is_gitignore_config_path(relative: &str) -> bool {
+    relative == ".gitignore" || relative.ends_with("/.gitignore") || relative == ".git/info/exclude"
+}
+
+fn hash_ignore_file_stamp(hasher: &mut Sha256, label: &str, stamp: FileStamp) {
+    hasher.update((label.len() as u64).to_le_bytes());
+    hasher.update(label.as_bytes());
+    hasher.update(stamp.size.to_le_bytes());
+    hasher.update(stamp.mtime_secs.to_le_bytes());
+    hasher.update(stamp.mtime_nanos.to_le_bytes());
+    hasher.update(stamp.inode.to_le_bytes());
+    hasher.update(stamp.mode.to_le_bytes());
+    hasher.update(stamp.ctime_secs.to_le_bytes());
+    hasher.update(stamp.ctime_nanos.to_le_bytes());
+}
+
+fn resolve_git_common_dir_at(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+    } else if meta.file_type().is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let line = content.lines().next()?.trim();
+        let raw = line.strip_prefix("gitdir:")?.trim();
+        let candidate = PathBuf::from(raw);
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            dir.join(candidate)
+        }
+    } else {
+        return None;
+    };
+
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(common_rel) = fs::read_to_string(&commondir_file) {
+        let trimmed = common_rel.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            return Some(if candidate.is_absolute() {
+                candidate
+            } else {
+                git_dir.join(candidate)
+            });
+        }
+    }
+    Some(git_dir)
+}
+
+/// Walks upward from `root` to find the nearest enclosing Git checkout root
+/// and its common `.git` directory so nested workspace roots inherit parent
+/// `.gitignore` and `.git/info/exclude` rules.
+fn resolve_enclosing_git_repo(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    for ancestor in root.ancestors() {
+        if let Some(common_dir) = resolve_git_common_dir_at(ancestor) {
+            return Some((ancestor.to_path_buf(), common_dir));
+        }
+    }
+    None
+}
+
+fn init_git_repo_excludes(
+    root: &Path,
+    ignore_stack: &mut Vec<Gitignore>,
+    gitignore_hasher: &mut Sha256,
+) -> bool {
+    let Some((repo_root, common_dir)) = resolve_enclosing_git_repo(root) else {
+        gitignore_hasher.update([0u8]);
+        return false;
+    };
+    gitignore_hasher.update([1u8]);
+    let exclude_path = common_dir.join("info").join("exclude");
+    if let Ok(meta) = fs::symlink_metadata(&exclude_path) {
+        if meta.file_type().is_file() {
+            hash_ignore_file_stamp(
+                gitignore_hasher,
+                ".git/info/exclude",
+                FileStamp::from_metadata(&meta),
+            );
+            let mut builder = GitignoreBuilder::new(&repo_root);
+            let _ = builder.add(&exclude_path);
+            if let Ok(matcher) = builder.build() {
+                ignore_stack.push(matcher);
+            }
+        }
+    }
+
+    // Load ancestor `.gitignore` files from `repo_root` down to `root.parent()`
+    // (exclusive of `root`, which `collect_files` and `is_path_gitignored` load).
+    if repo_root != root {
+        if let Ok(rel_to_repo) = root.strip_prefix(&repo_root) {
+            let mut ancestor_dir = repo_root.clone();
+            let parts: Vec<OsString> = rel_to_repo
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(part) => Some(part.to_os_string()),
+                    _ => None,
+                })
+                .collect();
+            for part in parts {
+                let gitignore_path = ancestor_dir.join(".gitignore");
+                if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
+                    if meta.file_type().is_file() {
+                        let label =
+                            format!("ancestor:{}", relative_path(&gitignore_path, &repo_root));
+                        hash_ignore_file_stamp(
+                            gitignore_hasher,
+                            &label,
+                            FileStamp::from_metadata(&meta),
+                        );
+                        let mut builder = GitignoreBuilder::new(&ancestor_dir);
+                        let _ = builder.add(&gitignore_path);
+                        if let Ok(matcher) = builder.build() {
+                            ignore_stack.push(matcher);
+                        }
+                    }
+                }
+                ancestor_dir.push(part);
+            }
+        }
+    }
+    true
+}
+
+fn is_gitignored(ignore_stack: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    for matcher in ignore_stack.iter().rev() {
+        match matcher.matched(path, is_dir) {
+            ignore::Match::Ignore(_) => return true,
+            ignore::Match::Whitelist(_) => return false,
+            ignore::Match::None => continue,
+        }
+    }
+    false
+}
+
+/// Evaluates `.git/info/exclude` and ancestor `.gitignore` rules along the path
+/// from `root` to `absolute`, mirroring `collect_files` top-down pruning.
+fn is_path_gitignored(root: &Path, absolute: &Path, is_dir: bool) -> bool {
+    let Ok(relative) = absolute.strip_prefix(root) else {
+        return false;
+    };
+    let mut ignore_stack = Vec::new();
+    let mut dummy_hasher = Sha256::new();
+    if !init_git_repo_excludes(root, &mut ignore_stack, &mut dummy_hasher) {
+        return false;
+    }
+    let components: Vec<OsString> = relative
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return false;
+    }
+    let mut current_dir = root.to_path_buf();
+    for (idx, component) in components.iter().enumerate() {
+        let gitignore_path = current_dir.join(".gitignore");
+        if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
+            if meta.file_type().is_file() {
+                let mut builder = GitignoreBuilder::new(&current_dir);
+                let _ = builder.add(&gitignore_path);
+                if let Ok(matcher) = builder.build() {
+                    ignore_stack.push(matcher);
+                }
+            }
+        }
+        let candidate = current_dir.join(component);
+        let candidate_is_dir = idx + 1 < components.len() || is_dir;
+        if is_gitignored(&ignore_stack, &candidate, candidate_is_dir) {
+            return true;
+        }
+        current_dir = candidate;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_files(
     root: &Path,
     path: &Path,
     rules: &VisibilityRules,
-    files: &mut Vec<PathBuf>,
+    in_git_repo: bool,
+    ignore_stack: &mut Vec<Gitignore>,
+    gitignore_hasher: &mut Sha256,
+    files: &mut Vec<(PathBuf, FileStamp)>,
     skipped_paths: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     crate::protocol::cancellation::check()?;
@@ -797,9 +1082,32 @@ fn collect_files(
             return Ok(());
         }
     };
+
+    let mut pushed_gitignore = false;
+    if in_git_repo {
+        let gitignore_path = path.join(".gitignore");
+        if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
+            if meta.file_type().is_file() {
+                let rel = relative_path(&gitignore_path, root);
+                hash_ignore_file_stamp(gitignore_hasher, &rel, FileStamp::from_metadata(&meta));
+                let mut builder = GitignoreBuilder::new(path);
+                let _ = builder.add(&gitignore_path);
+                if let Ok(matcher) = builder.build() {
+                    ignore_stack.push(matcher);
+                    pushed_gitignore = true;
+                }
+            }
+        }
+    }
+
     let mut children = Vec::new();
     for entry_result in read_dir {
-        crate::protocol::cancellation::check()?;
+        if let Err(err) = crate::protocol::cancellation::check() {
+            if pushed_gitignore {
+                ignore_stack.pop();
+            }
+            return Err(err);
+        }
         let Ok(entry) = entry_result else {
             skipped_paths.push(relative_path(path, root));
             continue;
@@ -812,10 +1120,15 @@ fn collect_files(
         if metadata.file_type().is_symlink() {
             continue;
         }
+        let is_dir = metadata.is_dir();
         let relative = relative_path(&child_path, root);
-        if !rules.is_hidden(&relative, metadata.is_dir()) {
-            children.push((child_path, metadata.is_dir()));
+        if rules.is_hidden(&relative, is_dir) {
+            continue;
         }
+        if in_git_repo && is_gitignored(ignore_stack, &child_path, is_dir) {
+            continue;
+        }
+        children.push((child_path, is_dir, FileStamp::from_metadata(&metadata)));
     }
     children.sort_by(|left, right| {
         right.1.cmp(&left.1).then_with(|| {
@@ -834,12 +1147,30 @@ fn collect_files(
                 )
         })
     });
-    for (child, is_directory) in children {
+    for (child, is_directory, stamp) in children {
         if is_directory {
-            collect_files(root, &child, rules, files, skipped_paths)?;
+            let result = collect_files(
+                root,
+                &child,
+                rules,
+                in_git_repo,
+                ignore_stack,
+                gitignore_hasher,
+                files,
+                skipped_paths,
+            );
+            if let Err(err) = result {
+                if pushed_gitignore {
+                    ignore_stack.pop();
+                }
+                return Err(err);
+            }
         } else {
-            files.push(child);
+            files.push((child, stamp));
         }
+    }
+    if pushed_gitignore {
+        ignore_stack.pop();
     }
     Ok(())
 }
@@ -1149,5 +1480,309 @@ mod cache_eviction_tests {
         assert_eq!(first_id, 0);
         assert_eq!(last_id as usize, extra_files - 1);
         assert_eq!(index.exact_symbols("fn_0260").len(), 1);
+    }
+
+    #[test]
+    fn gitignore_and_git_exclude_filter_indexed_files_with_whitelist_override() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("gitignore");
+        // Mark as git repo with `.git/info/exclude` + root `.gitignore` + nested `.gitignore`.
+        fs::create_dir_all(canonical.join(".git/info")).expect("create .git/info");
+        fs::write(canonical.join(".git/info/exclude"), "excluded.tmp\n").expect("write exclude");
+        fs::write(
+            canonical.join(".gitignore"),
+            "*.log\n!keep.log\ngenerated/\n",
+        )
+        .expect("write root gitignore");
+        fs::create_dir_all(canonical.join("generated")).expect("create generated dir");
+        fs::write(canonical.join("generated/big.go"), "package gen\n").expect("write generated");
+        fs::write(canonical.join("debug.log"), "ignored log\n").expect("write ignored log");
+        fs::write(canonical.join("keep.log"), "whitelisted log\n").expect("write keep log");
+        fs::write(canonical.join("excluded.tmp"), "local exclude\n").expect("write exclude file");
+
+        fs::create_dir_all(canonical.join("sub")).expect("create sub dir");
+        fs::write(canonical.join("sub/.gitignore"), "secret.txt\n")
+            .expect("write nested gitignore");
+        fs::write(canonical.join("sub/secret.txt"), "hidden secret\n").expect("write secret");
+        fs::write(
+            canonical.join("sub/visible.go"),
+            "package sub\nfunc Visible() {}\n",
+        )
+        .expect("write visible");
+
+        let rules = VisibilityRules {
+            hidden_directories: vec![".git".to_string()],
+            hidden_file_patterns: Vec::new(),
+        };
+        let (index, _) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, None).expect("build");
+
+        assert!(index.id_for_path("main.go").is_some());
+        assert!(index.id_for_path("keep.log").is_some());
+        assert!(index.id_for_path("sub/visible.go").is_some());
+        assert!(index.id_for_path("debug.log").is_none());
+        assert!(index.id_for_path("generated/big.go").is_none());
+        assert!(index.id_for_path("excluded.tmp").is_none());
+        assert!(index.id_for_path("sub/secret.txt").is_none());
+    }
+
+    #[test]
+    fn persistent_disk_cache_reuses_unchanged_files_and_invalidates_on_mutations_or_corruption() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("persist-ws");
+        let (_, cache_dir) = guard.create_workspace("persist-cache");
+        fs::write(
+            canonical.join("lib.rs"),
+            "pub fn alpha_symbol() -> usize { 1 }\n",
+        )
+        .expect("write lib.rs");
+
+        let rules = VisibilityRules {
+            hidden_directories: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        };
+
+        // 1. Cold build populates cache with 0 reused entries.
+        let (cold, cold_reused) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .expect("cold build");
+        assert_eq!(cold_reused, 0);
+        assert_eq!(cold.exact_symbols("alpha_symbol").len(), 1);
+
+        // 2. Warm rebuild reuses ALL files directly from disk snapshot without re-extracting.
+        let (warm, warm_reused) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .expect("warm build");
+        assert_eq!(warm_reused, warm.stats().file_count);
+        assert_eq!(warm.exact_symbols("alpha_symbol").len(), 1);
+
+        // 3. Modifying one file invalidates only that file while still reusing untouched files.
+        fs::write(
+            canonical.join("lib.rs"),
+            "pub fn beta_symbol_renamed() -> usize { 42 }\n",
+        )
+        .expect("modify lib.rs");
+        let (updated, updated_reused) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .expect("updated build");
+        assert_eq!(updated_reused, updated.stats().file_count - 1);
+        assert_eq!(updated.exact_symbols("alpha_symbol").len(), 0);
+        assert_eq!(updated.exact_symbols("beta_symbol_renamed").len(), 1);
+
+        // 4. Corrupting the cache file falls back cleanly to live extraction.
+        let rules_fp = index_persistence::fingerprint_rules(&rules);
+        let cache_file = index_persistence::snapshot_path_in(&cache_dir, &canonical, &rules_fp);
+        fs::write(&cache_file, b"corrupted garbage bytes").expect("corrupt cache");
+        let (recovered, recovered_reused) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .expect("recovered build");
+        assert_eq!(recovered_reused, 0);
+        assert_eq!(recovered.exact_symbols("beta_symbol_renamed").len(), 1);
+    }
+
+    #[test]
+    fn workspace_snapshot_invalidates_stale_ram_index_and_reflects_external_changes() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("snapshot-invalidate");
+        let rules = VisibilityRules {
+            hidden_directories: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        };
+        let initial = get_or_build(&canonical, &rules).expect("warm index");
+        assert!(initial.read().unwrap().id_for_path("main.go").is_some());
+        assert!(get_cached(&canonical).is_some());
+
+        // Simulate external filesystem add + delete without watcher updates.
+        fs::remove_file(canonical.join("main.go")).expect("remove main.go");
+        fs::write(
+            canonical.join("added.go"),
+            "package main\nfunc externallyAdded() {}\n",
+        )
+        .expect("write added.go");
+
+        let _ = crate::project::files::snapshot(crate::project::WorkspaceSnapshotRequest {
+            root: canonical.to_string_lossy().to_string(),
+            hidden_directory_names: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        })
+        .expect("workspace snapshot");
+        assert!(
+            get_cached(&canonical).is_none(),
+            "workspace.snapshot must invalidate stale RAM search index"
+        );
+
+        let rebuilt = get_or_build(&canonical, &rules).expect("rebuilt index");
+        let guard_index = rebuilt.read().unwrap();
+        assert!(guard_index.id_for_path("main.go").is_none());
+        assert!(guard_index.id_for_path("added.go").is_some());
+        assert_eq!(guard_index.exact_symbols("externallyAdded").len(), 1);
+        drop(guard_index);
+        invalidate_root(&canonical);
+    }
+
+    #[test]
+    fn incremental_updates_respect_gitignore_and_exclude_rules() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("incremental-gitignore");
+        fs::create_dir_all(canonical.join(".git/info")).expect("create .git/info");
+        fs::write(canonical.join(".git/info/exclude"), "excluded.tmp\n").expect("write exclude");
+        fs::write(
+            canonical.join(".gitignore"),
+            "*.log\n!keep.log\ngenerated/\n",
+        )
+        .expect("write root gitignore");
+        fs::create_dir_all(canonical.join("generated")).expect("create generated dir");
+        fs::create_dir_all(canonical.join("sub")).expect("create sub dir");
+        fs::write(canonical.join("sub/.gitignore"), "secret.txt\n")
+            .expect("write nested gitignore");
+
+        let rules = VisibilityRules {
+            hidden_directories: vec![".git".to_string()],
+            hidden_file_patterns: Vec::new(),
+        };
+        let index = get_or_build(&canonical, &rules).expect("initial build");
+
+        // Write ignored and whitelisted files after the index is already warm.
+        let ignored_log = canonical.join("debug.log");
+        let ignored_nested = canonical.join("sub/secret.txt");
+        let ignored_dir_file = canonical.join("generated/out.go");
+        let ignored_exclude = canonical.join("excluded.tmp");
+        let whitelisted_log = canonical.join("keep.log");
+        fs::write(&ignored_log, "debug log line\n").expect("write debug.log");
+        fs::write(&ignored_nested, "secret text\n").expect("write secret.txt");
+        fs::write(&ignored_dir_file, "package gen\nfunc Generated() {}\n")
+            .expect("write generated/out.go");
+        fs::write(&ignored_exclude, "excluded content\n").expect("write excluded.tmp");
+        fs::write(&whitelisted_log, "keep log content\n").expect("write keep.log");
+
+        // Watcher incremental update must skip all ignored files and index whitelisted files.
+        let outcome = update_paths(
+            &canonical,
+            &rules,
+            &[
+                "debug.log".to_string(),
+                "sub/secret.txt".to_string(),
+                "generated/out.go".to_string(),
+                "excluded.tmp".to_string(),
+                "keep.log".to_string(),
+            ],
+        );
+        assert_eq!(outcome, UpdateOutcome::Updated);
+
+        {
+            let guard_index = index.read().unwrap();
+            assert!(guard_index.id_for_path("debug.log").is_none());
+            assert!(guard_index.id_for_path("sub/secret.txt").is_none());
+            assert!(guard_index.id_for_path("generated/out.go").is_none());
+            assert!(guard_index.id_for_path("excluded.tmp").is_none());
+            assert!(guard_index.id_for_path("keep.log").is_some());
+        }
+
+        // Direct file-write update_cached_file must also refuse to add ignored files.
+        update_cached_file(&canonical, &ignored_log);
+        update_cached_file(&canonical, &ignored_dir_file);
+        update_cached_file(&canonical, &ignored_nested);
+        update_cached_file(&canonical, &ignored_exclude);
+
+        {
+            let guard_index = index.read().unwrap();
+            assert!(guard_index.id_for_path("debug.log").is_none());
+            assert!(guard_index.id_for_path("sub/secret.txt").is_none());
+            assert!(guard_index.id_for_path("generated/out.go").is_none());
+            assert!(guard_index.id_for_path("excluded.tmp").is_none());
+        }
+
+        invalidate_root(&canonical);
+    }
+
+    #[test]
+    fn nested_workspace_inherits_ancestor_gitignore_and_exclude_rules() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, repo_root) = guard.create_workspace("nested-repo");
+        fs::create_dir_all(repo_root.join(".git/info")).expect("create .git/info");
+        fs::write(repo_root.join(".git/info/exclude"), "local.tmp\n").expect("write exclude");
+        fs::write(
+            repo_root.join(".gitignore"),
+            "*.log\n/packages/app/anchored.txt\n",
+        )
+        .expect("write root gitignore");
+
+        let app_root = repo_root.join("packages/app");
+        fs::create_dir_all(&app_root).expect("create nested app workspace");
+        fs::write(
+            app_root.join("index.ts"),
+            "export function nestedVisible() {}\n",
+        )
+        .expect("write index.ts");
+        fs::write(app_root.join("trace.log"), "ignored by parent gitignore\n")
+            .expect("write trace.log");
+        fs::write(app_root.join("anchored.txt"), "anchored ignore\n").expect("write anchored.txt");
+        fs::write(app_root.join("local.tmp"), "excluded by info/exclude\n")
+            .expect("write local.tmp");
+
+        let rules = VisibilityRules {
+            hidden_directories: vec![".git".to_string()],
+            hidden_file_patterns: Vec::new(),
+        };
+        let (index, _) =
+            WorkspaceSearchIndex::build_with_cache_dir(&app_root, &rules, None).expect("build");
+        assert!(index.id_for_path("index.ts").is_some());
+        assert!(index.id_for_path("trace.log").is_none());
+        assert!(index.id_for_path("anchored.txt").is_none());
+        assert!(index.id_for_path("local.tmp").is_none());
+
+        // Incremental updates inside the nested workspace must also honor ancestor ignores.
+        let cached = get_or_build(&app_root, &rules).expect("warm nested index");
+        fs::write(app_root.join("late.log"), "late ignored log\n").expect("write late.log");
+        let outcome = update_paths(&app_root, &rules, &["late.log".to_string()]);
+        assert_eq!(outcome, UpdateOutcome::Updated);
+        assert!(cached.read().unwrap().id_for_path("late.log").is_none());
+        invalidate_root(&app_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_disk_cache_invalidates_entry_when_file_permissions_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        struct RestoreFileMode(PathBuf);
+        impl Drop for RestoreFileMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("persist-chmod-ws");
+        let (_, cache_dir) = guard.create_workspace("persist-chmod-cache");
+        let locked_file = canonical.join("secret.rs");
+        fs::write(&locked_file, "pub fn unlocked_symbol() {}\n").expect("write secret.rs");
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000))
+            .expect("lock secret.rs");
+        let _restore = RestoreFileMode(locked_file.clone());
+
+        let rules = VisibilityRules {
+            hidden_directories: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        };
+
+        let (initial, _) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .expect("initial build with unreadable file");
+        assert_eq!(initial.exact_symbols("unlocked_symbol").len(), 0);
+
+        // Restore read permissions without altering content, size, mtime, or inode.
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o644))
+            .expect("unlock secret.rs");
+
+        let (after_chmod, reused) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .expect("rebuild after chmod");
+        assert_eq!(reused, after_chmod.stats().file_count - 1);
+        assert_eq!(after_chmod.exact_symbols("unlocked_symbol").len(), 1);
     }
 }

@@ -6479,34 +6479,42 @@ pub fn status(request: GitStatusRequest) -> Result<GitStatusResponse, CoreError>
             "Workspace does not exist",
         ));
     }
-    let repository_root_output = run_git(&root, &["rev-parse", "--show-toplevel"])?;
-    if !repository_root_output.status.success() {
-        return Ok(GitStatusResponse {
-            repository_root: None,
-            branch: None,
-            ahead: 0,
-            behind: 0,
-            changes: Vec::new(),
-        });
-    }
-    let repository_root_text = String::from_utf8_lossy(&repository_root_output.stdout);
-    let repository_root_path = PathBuf::from(repository_root_text.trim());
-    let repository_root = repository_root_path
-        .canonicalize()
-        .unwrap_or(repository_root_path);
-    let branch = run_git(&repository_root, &["branch", "--show-current"])
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|branch| !branch.is_empty())
-        .or_else(|| Some("detached".to_string()));
+
+    // Fast path for standard repository roots: avoid spawning `rev-parse` when
+    // `<root>/.git` is a regular directory containing `HEAD` (not a symlink or
+    // nested subdir). Subdirectories, worktrees, and non-git roots fall back to
+    // `git rev-parse --show-toplevel` for exact repository resolution.
+    let repository_root = if is_direct_git_repository_root(&root) {
+        root.clone()
+    } else {
+        let repository_root_output = run_git(&root, &["rev-parse", "--show-toplevel"])?;
+        if !repository_root_output.status.success() {
+            return Ok(GitStatusResponse {
+                repository_root: None,
+                branch: None,
+                ahead: 0,
+                behind: 0,
+                changes: Vec::new(),
+            });
+        }
+        let repository_root_text = String::from_utf8_lossy(&repository_root_output.stdout);
+        let repository_root_path = PathBuf::from(repository_root_text.trim());
+        repository_root_path
+            .canonicalize()
+            .unwrap_or(repository_root_path)
+    };
+
+    // Porcelain v2 with `--branch` returns branch head, upstream ahead/behind,
+    // and every staged/worktree/untracked entry in a single subprocess call.
     let status_output = run_git(
         &repository_root,
         &[
             "-c",
             "core.quotepath=false",
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
             "-z",
+            "--branch",
             "--untracked-files=all",
         ],
     )?;
@@ -6516,34 +6524,189 @@ pub fn status(request: GitStatusRequest) -> Result<GitStatusResponse, CoreError>
                 .with_details(String::from_utf8_lossy(&status_output.stderr)),
         );
     }
-    let changes = parse_status(&status_output.stdout);
-    let (ahead, behind) = tracking_counts(&repository_root);
+    let parsed = parse_status_v2(&status_output.stdout);
     Ok(GitStatusResponse {
         repository_root: Some(relative_or_absolute(&repository_root, &root)),
-        branch,
-        ahead,
-        behind,
-        changes,
+        branch: parsed.branch,
+        ahead: parsed.ahead,
+        behind: parsed.behind,
+        changes: parsed.changes,
     })
 }
 
-fn tracking_counts(repository_root: &Path) -> (usize, usize) {
-    let Ok(output) = run_git(
-        repository_root,
-        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
-    ) else {
-        return (0, 0);
-    };
-    if !output.status.success() {
-        return (0, 0);
+fn has_git_repo_env_overrides() -> bool {
+    [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+}
+
+fn is_direct_git_repository_root(root: &Path) -> bool {
+    is_direct_git_repository_root_with_env_overrides(root, has_git_repo_env_overrides())
+}
+
+fn is_direct_git_repository_root_with_env_overrides(root: &Path, has_env_overrides: bool) -> bool {
+    if has_env_overrides {
+        return false;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut values = text
-        .split_whitespace()
-        .filter_map(|value| value.parse().ok());
-    let behind = values.next().unwrap_or(0);
-    let ahead = values.next().unwrap_or(0);
-    (ahead, behind)
+    let dot_git = root.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    std::fs::symlink_metadata(dot_git.join("HEAD"))
+        .map(|head| head.file_type().is_file())
+        .unwrap_or(false)
+}
+
+struct ParsedStatusV2 {
+    branch: Option<String>,
+    ahead: usize,
+    behind: usize,
+    changes: Vec<GitChange>,
+}
+
+/// Parses `git status --porcelain=v2 -z --branch --untracked-files=all` output
+/// into branch metadata, ahead/behind counts, and sorted `GitChange` entries.
+fn parse_status_v2(output: &[u8]) -> ParsedStatusV2 {
+    let mut branch: Option<String> = None;
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut changes = Vec::new();
+    let records: Vec<&[u8]> = output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .collect();
+    let mut index = 0;
+    while index < records.len() {
+        let record = String::from_utf8_lossy(records[index]);
+        if let Some(head) = record.strip_prefix("# branch.head ") {
+            let trimmed = head.trim();
+            if trimmed == "(detached)" || trimmed.is_empty() {
+                branch = Some("detached".to_string());
+            } else {
+                branch = Some(trimmed.to_string());
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(ab) = record.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            if let Some(a) = parts.next() {
+                ahead = a.trim_start_matches('+').parse().unwrap_or(0);
+            }
+            if let Some(b) = parts.next() {
+                behind = b.trim_start_matches('-').parse().unwrap_or(0);
+            }
+            index += 1;
+            continue;
+        }
+        if record.starts_with('#') {
+            index += 1;
+            continue;
+        }
+        if let Some(path) = record.strip_prefix("? ") {
+            changes.push(GitChange {
+                path: path.to_string(),
+                original_path: None,
+                status: "??".to_string(),
+                staged: false,
+                worktree: false,
+                untracked: true,
+            });
+            index += 1;
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix("1 ") {
+            // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (6 fields between XY and path)
+            if let Some((xy, path)) = parse_v2_xy_and_path(rest, 6) {
+                push_v2_change(&mut changes, xy, path, None);
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix("2 ") {
+            // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\0<origPath>\0` (7 fields between XY and path)
+            let orig = if index + 1 < records.len() {
+                index += 1;
+                Some(String::from_utf8_lossy(records[index]).to_string())
+            } else {
+                None
+            };
+            if let Some((xy, path)) = parse_v2_xy_and_path(rest, 7) {
+                push_v2_change(&mut changes, xy, path, orig);
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix("u ") {
+            // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>` (8 fields between XY and path)
+            if let Some((xy, path)) = parse_v2_xy_and_path(rest, 8) {
+                push_v2_change(&mut changes, xy, path, None);
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    changes.sort_by(|left, right| left.path.cmp(&right.path));
+    ParsedStatusV2 {
+        branch: branch.or_else(|| Some("detached".to_string())),
+        ahead,
+        behind,
+        changes,
+    }
+}
+
+fn parse_v2_xy_and_path(rest: &str, fields_after_xy: usize) -> Option<(&str, String)> {
+    let mut iter = rest.splitn(fields_after_xy + 2, ' ');
+    let xy = iter.next()?;
+    if xy.len() != 2 {
+        return None;
+    }
+    for _ in 0..fields_after_xy {
+        iter.next()?;
+    }
+    let path = iter.next()?;
+    Some((xy, path.to_string()))
+}
+
+fn push_v2_change(
+    changes: &mut Vec<GitChange>,
+    xy: &str,
+    path: String,
+    original_path: Option<String>,
+) {
+    let bytes = xy.as_bytes();
+    let x = if bytes[0] == b'.' {
+        ' '
+    } else {
+        bytes[0] as char
+    };
+    let y = if bytes[1] == b'.' {
+        ' '
+    } else {
+        bytes[1] as char
+    };
+    // The commit checkbox represents the final worktree snapshot. A path
+    // added only to the index and then deleted is identical to HEAD.
+    if x == 'A' && y == 'D' {
+        return;
+    }
+    changes.push(GitChange {
+        path,
+        original_path,
+        status: format!("{x}{y}"),
+        staged: x != ' ' && x != '?',
+        worktree: y != ' ' && y != '?',
+        untracked: x == '?' && y == '?',
+    });
 }
 
 fn run_git(directory: &Path, arguments: &[&str]) -> Result<std::process::Output, CoreError> {
@@ -6560,48 +6723,6 @@ fn run_git(directory: &Path, arguments: &[&str]) -> Result<std::process::Output,
             CoreError::new(ErrorCode::ProcessStartFailed, "Could not start Git")
                 .with_details(error.to_string())
         })
-}
-
-fn parse_status(output: &[u8]) -> Vec<GitChange> {
-    let mut changes = Vec::new();
-    let records = output
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-        .collect::<Vec<_>>();
-    let mut index = 0;
-    while index < records.len() {
-        let record = String::from_utf8_lossy(records[index]).to_string();
-        let bytes = record.as_bytes();
-        if bytes.len() < 3 {
-            index += 1;
-            continue;
-        }
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        // The commit checkbox represents the final worktree snapshot. A path
-        // added only to the index and then deleted is identical to HEAD.
-        if x == 'A' && y == 'D' {
-            index += 1;
-            continue;
-        }
-        let path = record[3..].to_string();
-        let mut original_path = None;
-        if (matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C')) && index + 1 < records.len() {
-            original_path = Some(String::from_utf8_lossy(records[index + 1]).to_string());
-            index += 1;
-        }
-        changes.push(GitChange {
-            path,
-            original_path,
-            status: format!("{}{}", x, y),
-            staged: x != ' ' && x != '?',
-            worktree: y != ' ' && y != '?',
-            untracked: x == '?' && y == '?',
-        });
-        index += 1;
-    }
-    changes.sort_by(|left, right| left.path.cmp(&right.path));
-    changes
 }
 
 fn relative_or_absolute(path: &Path, root: &Path) -> String {
@@ -7286,5 +7407,74 @@ mod tests {
             "lines differing after 512 chars must not pair as a modification: {pairs:?}"
         );
         assert!(pairs.contains(&(Some(1), Some(1))));
+    }
+
+    #[test]
+    fn parse_status_v2_extracts_branch_ahead_behind_renames_conflicts_and_skips_ad() {
+        let payload = concat!(
+            "# branch.oid 0123456789abcdef0123456789abcdef01234567\0",
+            "# branch.head feature/fast-status\0",
+            "# branch.upstream origin/feature/fast-status\0",
+            "# branch.ab +3 -2\0",
+            "1 M. N... 100644 100644 100644 aaaa bbbb src/staged.rs\0",
+            "1 .M N... 100644 100644 100644 aaaa bbbb src/worktree with space.rs\0",
+            "1 AD N... 000000 100644 000000 0000 aaaa src/added_then_deleted.rs\0",
+            "2 R. N... 100644 100644 100644 aaaa bbbb R100 src/new name.rs\0",
+            "src/old name.rs\0",
+            "u UU N... 100644 100644 100644 100644 aaaa bbbb cccc src/conflict.rs\0",
+            "? untracked file.txt\0"
+        );
+        let parsed = super::parse_status_v2(payload.as_bytes());
+        assert_eq!(parsed.branch.as_deref(), Some("feature/fast-status"));
+        assert_eq!(parsed.ahead, 3);
+        assert_eq!(parsed.behind, 2);
+        assert_eq!(parsed.changes.len(), 5);
+        assert!(parsed
+            .changes
+            .iter()
+            .all(|c| c.path != "src/added_then_deleted.rs"));
+        let renamed = parsed
+            .changes
+            .iter()
+            .find(|c| c.path == "src/new name.rs")
+            .expect("renamed entry");
+        assert_eq!(renamed.original_path.as_deref(), Some("src/old name.rs"));
+        assert_eq!(renamed.status, "R ");
+        assert!(renamed.staged && !renamed.worktree);
+        let conflict = parsed
+            .changes
+            .iter()
+            .find(|c| c.path == "src/conflict.rs")
+            .expect("conflict entry");
+        assert_eq!(conflict.status, "UU");
+        assert!(conflict.staged && conflict.worktree);
+        let untracked = parsed
+            .changes
+            .iter()
+            .find(|c| c.path == "untracked file.txt")
+            .expect("untracked entry");
+        assert!(untracked.untracked && !untracked.staged && !untracked.worktree);
+
+        let detached = super::parse_status_v2(b"# branch.head (detached)\0");
+        assert_eq!(detached.branch.as_deref(), Some("detached"));
+        assert_eq!(detached.ahead, 0);
+        assert_eq!(detached.behind, 0);
+    }
+
+    #[test]
+    fn direct_git_root_shortcut_bypasses_when_git_env_overrides_are_present() {
+        let dir =
+            std::env::temp_dir().join(format!("macidea-git-direct-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).expect("create .git dir");
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        assert!(super::is_direct_git_repository_root_with_env_overrides(
+            &dir, false
+        ));
+        assert!(!super::is_direct_git_repository_root_with_env_overrides(
+            &dir, true
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
