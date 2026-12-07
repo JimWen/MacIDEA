@@ -86,6 +86,16 @@ impl<'a> LineTable<'a> {
         start_line: usize,
         end_line: usize,
     ) -> Option<JavaFoldRegionResponse> {
+        self.make_brace_region_with_summary(kind, start_line, end_line, None)
+    }
+
+    fn make_brace_region_with_summary(
+        &self,
+        kind: &str,
+        start_line: usize,
+        end_line: usize,
+        summary: Option<String>,
+    ) -> Option<JavaFoldRegionResponse> {
         if end_line <= start_line || end_line >= self.line_count() {
             return None;
         }
@@ -100,7 +110,7 @@ impl<'a> LineTable<'a> {
             end_line,
             hidden_start,
             hidden_length: hidden_end - hidden_start,
-            summary: None,
+            summary,
         })
     }
 
@@ -109,6 +119,16 @@ impl<'a> LineTable<'a> {
         kind: &str,
         start_line: usize,
         end_line: usize,
+    ) -> Option<JavaFoldRegionResponse> {
+        self.make_inclusive_region_with_summary(kind, start_line, end_line, None)
+    }
+
+    fn make_inclusive_region_with_summary(
+        &self,
+        kind: &str,
+        start_line: usize,
+        end_line: usize,
+        summary: Option<String>,
     ) -> Option<JavaFoldRegionResponse> {
         if end_line <= start_line || end_line >= self.line_count() {
             return None;
@@ -124,7 +144,7 @@ impl<'a> LineTable<'a> {
             end_line,
             hidden_start,
             hidden_length: hidden_end - hidden_start,
-            summary: None,
+            summary,
         })
     }
 }
@@ -134,6 +154,9 @@ enum FoldLanguage {
     Go,
     Rust,
     Python,
+    Sql,
+    ConfigSections,
+    Markup,
     GenericBrace,
 }
 
@@ -159,6 +182,9 @@ pub(crate) fn fold_regions(request: EditorFoldRegionsRequest) -> EditorFoldRegio
         FoldLanguage::Python => scan_python_folds(&table),
         FoldLanguage::Go => scan_brace_language_folds(&table, FoldLanguage::Go),
         FoldLanguage::Rust => scan_brace_language_folds(&table, FoldLanguage::Rust),
+        FoldLanguage::Sql => scan_sql_folds(&table),
+        FoldLanguage::ConfigSections => scan_config_section_folds(&table),
+        FoldLanguage::Markup => scan_markup_folds(&table),
         FoldLanguage::GenericBrace => scan_brace_language_folds(&table, FoldLanguage::GenericBrace),
     };
     EditorFoldRegionsResponse {
@@ -167,11 +193,28 @@ pub(crate) fn fold_regions(request: EditorFoldRegionsRequest) -> EditorFoldRegio
 }
 
 fn fold_language_for_path(path: &str) -> Option<FoldLanguage> {
-    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-    match ext.as_str() {
+    let file_name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if matches!(
+        file_name.as_str(),
+        ".editorconfig" | ".gitconfig" | ".env" | ".env.local" | ".env.example"
+    ) || file_name.starts_with(".env.")
+    {
+        return Some(FoldLanguage::ConfigSections);
+    }
+    let ext = file_name.rsplit('.').next()?;
+    match ext {
         "go" => Some(FoldLanguage::Go),
         "rs" => Some(FoldLanguage::Rust),
         "py" | "pyi" | "pyw" => Some(FoldLanguage::Python),
+        "sql" | "psql" | "mysql" | "sqlite" | "ddl" | "dml" | "plsql" => Some(FoldLanguage::Sql),
+        "ini" | "conf" | "cfg" | "cnf" | "properties" => Some(FoldLanguage::ConfigSections),
+        "html" | "htm" | "xhtml" | "gohtml" | "tmpl" | "vue" | "svelte" => {
+            Some(FoldLanguage::Markup)
+        }
         "java" | "kt" | "kts" | "swift" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts"
         | "cts" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "cs" | "php"
         | "css" | "scss" | "less" | "json" | "jsonc" | "zig" | "dart" | "scala" => {
@@ -457,7 +500,10 @@ fn classify_brace_header(header: &str, language: FoldLanguage) -> &'static str {
                 "block"
             }
         }
-        FoldLanguage::Python => "block",
+        FoldLanguage::Python
+        | FoldLanguage::Sql
+        | FoldLanguage::ConfigSections
+        | FoldLanguage::Markup => "block",
     }
 }
 
@@ -500,7 +546,10 @@ fn collect_line_runs(
             FoldLanguage::GenericBrace => {
                 trimmed.starts_with("import ") || trimmed.starts_with("#include ")
             }
-            FoldLanguage::Python => false,
+            FoldLanguage::Python
+            | FoldLanguage::Sql
+            | FoldLanguage::ConfigSections
+            | FoldLanguage::Markup => false,
         };
         if is_import_line {
             if import_start.is_none() {
@@ -753,6 +802,596 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     haystack
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|token| token == needle)
+}
+
+/// Single-pass SQL fold scanner covering multi-line statements, parenthesized
+/// blocks (`CREATE TABLE (...)`, CTEs, subqueries), `BEGIN...END`/`CASE...END`,
+/// `/*...*/` block comments, and consecutive `--` comment blocks.
+fn scan_sql_folds(table: &LineTable<'_>) -> Vec<JavaFoldRegionResponse> {
+    let mut regions = Vec::new();
+    let bytes = table.source.as_bytes();
+    let mut index = 0usize;
+    let mut paren_stack: Vec<usize> = Vec::new();
+    let mut block_stack: Vec<usize> = Vec::new();
+    let mut stmt_start_line: Option<usize> = None;
+    let mut stmt_last_code_line: usize = 0;
+
+    // Collect consecutive `--` comment blocks first.
+    let mut comment_start: Option<usize> = None;
+    let mut comment_end: usize = 0;
+    for line in 0..table.line_count() {
+        let trimmed = table.line_str(line).trim();
+        if trimmed.starts_with("--") {
+            if comment_start.is_none() {
+                comment_start = Some(line);
+            }
+            comment_end = line;
+        } else if let Some(start) = comment_start.take() {
+            if comment_end > start {
+                let count = comment_end - start + 1;
+                if let Some(region) = table.make_inclusive_region_with_summary(
+                    "comment",
+                    start,
+                    comment_end,
+                    Some(format!("-- … ({count} lines)")),
+                ) {
+                    regions.push(region);
+                }
+            }
+        }
+    }
+    if let Some(start) = comment_start {
+        if comment_end > start {
+            let count = comment_end - start + 1;
+            if let Some(region) = table.make_inclusive_region_with_summary(
+                "comment",
+                start,
+                comment_end,
+                Some(format!("-- … ({count} lines)")),
+            ) {
+                regions.push(region);
+            }
+        }
+    }
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let next = bytes.get(index + 1).copied().unwrap_or(0);
+
+        // Skip whitespace without starting a statement.
+        if byte.is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+
+        // Single-line SQL comment `-- ...`
+        if byte == b'-' && next == b'-' {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+
+        // Block comment `/* ... */`
+        if byte == b'/' && next == b'*' {
+            let start_byte = index;
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            let start_line = table.line_for_byte(start_byte);
+            let end_line = table.line_for_byte(index.saturating_sub(1));
+            if let Some(region) = table.make_inclusive_region_with_summary(
+                "comment",
+                start_line,
+                end_line,
+                Some("/* … */".to_string()),
+            ) {
+                regions.push(region);
+            }
+            continue;
+        }
+
+        let current_line = table.line_for_byte(index);
+        if stmt_start_line.is_none() && byte != b';' {
+            stmt_start_line = Some(current_line);
+        }
+
+        // Quoted strings / identifiers: `'...'`, `"..."`, `` `...` ``
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
+            let quote = byte;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' && quote != b'"' && index + 1 < bytes.len() {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == quote {
+                    if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                index += 1;
+            }
+            stmt_last_code_line = table.line_for_byte(index.saturating_sub(1));
+            continue;
+        }
+
+        // PostgreSQL dollar-quoted body `$tag$ ... $tag$`
+        if byte == b'$' {
+            if let Some((tag_end, body_start_line)) = match_sql_dollar_tag(bytes, index, table) {
+                let tag = &bytes[index..tag_end];
+                let mut cursor = tag_end;
+                while cursor + tag.len() <= bytes.len() {
+                    if &bytes[cursor..cursor + tag.len()] == tag {
+                        cursor += tag.len();
+                        break;
+                    }
+                    cursor += 1;
+                }
+                let end_line = table.line_for_byte(cursor.saturating_sub(1));
+                if let Some(region) = table.make_brace_region_with_summary(
+                    "block",
+                    body_start_line,
+                    end_line,
+                    Some("$$ … $$".to_string()),
+                ) {
+                    regions.push(region);
+                }
+                stmt_last_code_line = end_line;
+                index = cursor;
+                continue;
+            }
+        }
+
+        // Parenthesized blocks: `( ... )`
+        if byte == b'(' {
+            paren_stack.push(current_line);
+            stmt_last_code_line = current_line;
+            index += 1;
+            continue;
+        }
+        if byte == b')' {
+            stmt_last_code_line = current_line;
+            if let Some(open_line) = paren_stack.pop() {
+                if let Some(region) = table.make_brace_region_with_summary(
+                    "block",
+                    open_line,
+                    current_line,
+                    Some("( … )".to_string()),
+                ) {
+                    regions.push(region);
+                }
+            }
+            index += 1;
+            continue;
+        }
+
+        // Statement terminator `;`
+        if byte == b';' {
+            if let Some(start_line) = stmt_start_line.take() {
+                let end_line = current_line.max(stmt_last_code_line);
+                if end_line > start_line && block_stack.is_empty() && paren_stack.is_empty() {
+                    let summary = sql_statement_summary(
+                        table.line_str(start_line),
+                        end_line - start_line + 1,
+                    );
+                    if let Some(region) = table.make_inclusive_region_with_summary(
+                        "method",
+                        start_line,
+                        end_line,
+                        Some(summary),
+                    ) {
+                        regions.push(region);
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+
+        // SQL keywords: `BEGIN`, `CASE`, `END`
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let word_start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let word = &table.source[word_start..index];
+            stmt_last_code_line = current_line;
+            if word.eq_ignore_ascii_case("CASE")
+                || (word.eq_ignore_ascii_case("BEGIN")
+                    && !is_sql_transaction_begin(table.source, index))
+            {
+                block_stack.push(current_line);
+            } else if word.eq_ignore_ascii_case("END") {
+                if let Some(open_line) = block_stack.pop() {
+                    if let Some(region) = table.make_brace_region_with_summary(
+                        "block",
+                        open_line,
+                        current_line,
+                        Some("… END".to_string()),
+                    ) {
+                        regions.push(region);
+                    }
+                }
+            }
+            continue;
+        }
+
+        stmt_last_code_line = current_line;
+        index += 1;
+    }
+
+    // Emit final statement without trailing semicolon if it spans multiple lines.
+    if let Some(start_line) = stmt_start_line {
+        if stmt_last_code_line > start_line {
+            let summary = sql_statement_summary(
+                table.line_str(start_line),
+                stmt_last_code_line - start_line + 1,
+            );
+            if let Some(region) = table.make_inclusive_region_with_summary(
+                "method",
+                start_line,
+                stmt_last_code_line,
+                Some(summary),
+            ) {
+                regions.push(region);
+            }
+        }
+    }
+
+    regions
+}
+
+fn match_sql_dollar_tag(
+    bytes: &[u8],
+    start: usize,
+    table: &LineTable<'_>,
+) -> Option<(usize, usize)> {
+    let mut cursor = start + 1;
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+        && cursor - start <= 32
+    {
+        cursor += 1;
+    }
+    if cursor < bytes.len() && bytes[cursor] == b'$' {
+        Some((cursor + 1, table.line_for_byte(start)))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `BEGIN` starts an SQL transaction (`BEGIN;`,
+/// `BEGIN TRANSACTION;`, `BEGIN WORK;`, `BEGIN DEFERRED;`, etc.) rather than a
+/// procedural `BEGIN ... END` compound block.
+fn is_sql_transaction_begin(source: &str, after_begin: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = after_begin;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    if i >= bytes.len() || bytes[i] == b';' {
+        return true;
+    }
+    if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let next_word = &source[start..i];
+        return matches!(
+            next_word.to_ascii_uppercase().as_str(),
+            "TRANSACTION"
+                | "TRAN"
+                | "WORK"
+                | "DEFERRED"
+                | "IMMEDIATE"
+                | "EXCLUSIVE"
+                | "ISOLATION"
+                | "READ"
+                | "DISTRIBUTED"
+        );
+    }
+    false
+}
+
+fn sql_statement_summary(first_line: &str, line_count: usize) -> String {
+    let trimmed = first_line.trim();
+    let mut words = trimmed.split_whitespace();
+    let first = words.next().unwrap_or("SQL");
+    let second = words.next();
+    let third = words.next();
+    match (first.to_ascii_uppercase().as_str(), second, third) {
+        ("CREATE" | "ALTER" | "DROP", Some(kind), Some(name)) => {
+            let clean_name = name.trim_end_matches(['(', ';']);
+            format!("{first} {kind} {clean_name} … ({line_count} lines)")
+        }
+        ("SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE", _, _) => {
+            format!("… ({line_count} lines)")
+        }
+        _ => format!("… ({line_count} lines)"),
+    }
+}
+
+/// Folds INI / CONF / Properties / `.editorconfig` / `.gitconfig` `[section]`
+/// headers and consecutive `#` or `;` comment blocks.
+fn scan_config_section_folds(table: &LineTable<'_>) -> Vec<JavaFoldRegionResponse> {
+    let mut regions = Vec::new();
+    let count = table.line_count();
+    let mut section_start: Option<(usize, String, usize)> = None;
+    let mut comment_start: Option<usize> = None;
+    let mut comment_end = 0usize;
+
+    for line in 0..count {
+        let trimmed = table.line_str(line).trim();
+        let is_comment = trimmed.starts_with('#') || trimmed.starts_with(';');
+        if is_comment {
+            if comment_start.is_none() {
+                comment_start = Some(line);
+            }
+            comment_end = line;
+        } else if let Some(start) = comment_start.take() {
+            if comment_end > start {
+                let lines = comment_end - start + 1;
+                if let Some(region) = table.make_inclusive_region_with_summary(
+                    "comment",
+                    start,
+                    comment_end,
+                    Some(format!("# … ({lines} lines)")),
+                ) {
+                    regions.push(region);
+                }
+            }
+        }
+
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3 {
+            if let Some((start_line, header, entry_count)) = section_start.take() {
+                let mut end_line = line.saturating_sub(1);
+                while end_line > start_line && table.line_str(end_line).trim().is_empty() {
+                    end_line -= 1;
+                }
+                let summary = format!("{header} … {entry_count} keys");
+                if let Some(region) = table.make_inclusive_region_with_summary(
+                    "object",
+                    start_line,
+                    end_line,
+                    Some(summary),
+                ) {
+                    regions.push(region);
+                }
+            }
+            section_start = Some((line, trimmed.to_string(), 0));
+        } else if !trimmed.is_empty() && !is_comment {
+            if let Some((_, _, ref mut entries)) = section_start {
+                *entries += 1;
+            }
+        }
+    }
+
+    if let Some(start) = comment_start {
+        if comment_end > start {
+            let lines = comment_end - start + 1;
+            if let Some(region) = table.make_inclusive_region_with_summary(
+                "comment",
+                start,
+                comment_end,
+                Some(format!("# … ({lines} lines)")),
+            ) {
+                regions.push(region);
+            }
+        }
+    }
+    if let Some((start_line, header, entry_count)) = section_start {
+        let mut end_line = count.saturating_sub(1);
+        while end_line > start_line && table.line_str(end_line).trim().is_empty() {
+            end_line -= 1;
+        }
+        let summary = format!("{header} … {entry_count} keys");
+        if let Some(region) =
+            table.make_inclusive_region_with_summary("object", start_line, end_line, Some(summary))
+        {
+            regions.push(region);
+        }
+    }
+    regions
+}
+
+/// Folds multi-line HTML / Vue / Svelte element tags and `<!-- ... -->` comments.
+fn scan_markup_folds(table: &LineTable<'_>) -> Vec<JavaFoldRegionResponse> {
+    const HTML_VOID_ELEMENTS: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+
+    let mut regions = Vec::new();
+    let bytes = table.source.as_bytes();
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            index += 1;
+            continue;
+        }
+        if bytes[index..].starts_with(b"<!--") {
+            let start_line = table.line_for_byte(index);
+            let search = &table.source[index + 4..];
+            let end_offset = search
+                .find("-->")
+                .map(|pos| index + 4 + pos + 3)
+                .unwrap_or(bytes.len());
+            let end_line = table.line_for_byte(end_offset.saturating_sub(1));
+            if let Some(region) = table.make_inclusive_region_with_summary(
+                "comment",
+                start_line,
+                end_line,
+                Some("<!-- … -->".to_string()),
+            ) {
+                regions.push(region);
+            }
+            index = end_offset;
+            continue;
+        }
+        if index + 1 >= bytes.len() {
+            break;
+        }
+        let next = bytes[index + 1];
+        if next == b'!' || next == b'?' {
+            if let Some(rel) = table.source[index + 2..].find('>') {
+                index = index + 2 + rel + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        let is_closing = next == b'/';
+        let name_start = if is_closing { index + 2 } else { index + 1 };
+        if name_start >= bytes.len()
+            || !(bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_')
+        {
+            index += 1;
+            continue;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric()
+                || matches!(bytes[name_end], b'-' | b':' | b'_' | b'.'))
+        {
+            name_end += 1;
+        }
+        let tag_name = table.source[name_start..name_end].to_ascii_lowercase();
+
+        // Scan forward to `>` while respecting quoted attribute values.
+        let mut cursor = name_end;
+        let mut quote: Option<u8> = None;
+        let mut gt_pos = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                gt_pos = Some(cursor);
+                break;
+            }
+            cursor += 1;
+        }
+        let Some(gt) = gt_pos else {
+            break;
+        };
+
+        let tag_start_line = table.line_for_byte(index);
+        let tag_end_line = table.line_for_byte(gt);
+        let is_self_closing = !is_closing && gt > name_start && bytes[gt - 1] == b'/';
+        if is_closing {
+            if let Some(pos) = stack.iter().rposition(|(name, _)| *name == tag_name) {
+                let (matched_name, open_line) = stack.remove(pos);
+                stack.truncate(pos);
+                if let Some(region) = table.make_brace_region_with_summary(
+                    "block",
+                    open_line,
+                    tag_end_line,
+                    Some(format!("<{matched_name}> … </{matched_name}>")),
+                ) {
+                    regions.push(region);
+                }
+            }
+            index = gt + 1;
+            continue;
+        }
+
+        // Raw-text elements (`<script>` and `<style>`) contain JS/CSS that may
+        // embed `<...>` strings or comparisons. Skip directly to their matching
+        // closing tag instead of parsing raw script/style contents as HTML tags.
+        if !is_self_closing && matches!(tag_name.as_str(), "script" | "style") {
+            let close_needle = format!("</{tag_name}");
+            let body_start = gt + 1;
+            if let Some((close_start, close_gt)) =
+                find_raw_element_close(table.source, body_start, &close_needle)
+            {
+                let close_line = table.line_for_byte(close_start);
+                if let Some(region) = table.make_brace_region_with_summary(
+                    "block",
+                    tag_start_line,
+                    close_line,
+                    Some(format!("<{tag_name}> … </{tag_name}>")),
+                ) {
+                    regions.push(region);
+                }
+                index = close_gt + 1;
+                continue;
+            }
+            // Unclosed raw-text tag: stop scanning so trailing JS/CSS isn't parsed as HTML.
+            break;
+        }
+
+        if !is_self_closing && !HTML_VOID_ELEMENTS.contains(&tag_name.as_str()) {
+            stack.push((tag_name, tag_start_line));
+        }
+
+        index = gt + 1;
+    }
+
+    regions
+}
+
+fn find_raw_element_close(
+    source: &str,
+    from: usize,
+    close_needle_lower: &str,
+) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let needle = close_needle_lower.as_bytes();
+    let mut i = from;
+    while i + needle.len() < bytes.len() {
+        if bytes[i] == b'<' && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let after = i + needle.len();
+            if after < bytes.len() && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
+                let mut gt = after;
+                while gt < bytes.len() && bytes[gt] != b'>' {
+                    gt += 1;
+                }
+                if gt < bytes.len() {
+                    return Some((i, gt));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn finalize_regions(regions: Vec<JavaFoldRegionResponse>) -> Vec<JavaFoldRegionResponse> {

@@ -1,5 +1,15 @@
 import Foundation
 
+/// A web browser application installed on the host machine.
+struct InstalledWebBrowser: Identifiable, Equatable, Hashable, Sendable {
+    let bundleIdentifier: String
+    let displayName: String
+    let applicationURL: URL
+    let isDefault: Bool
+
+    var id: String { bundleIdentifier }
+}
+
 enum FocusHandoffTarget: Equatable, Sendable {
     case terminal
     case searchEverywhere
@@ -21,6 +31,10 @@ protocol PlatformUI: AnyObject {
     func open(_ url: URL)
     /// Opens a URL in the system default web browser, regardless of its file association.
     func openInBrowser(_ url: URL)
+    /// Returns installed web browsers discovered on the host machine (default browser marked).
+    func installedWebBrowsers() -> [InstalledWebBrowser]
+    /// Opens a URL in a specific installed browser by bundle identifier, falling back to default browser.
+    func openInBrowser(_ url: URL, bundleIdentifier: String?)
     func copyToClipboard(_ value: String)
     func readClipboardString() -> String?
     func markdownImageFromClipboard() -> MarkdownImageSource?
@@ -31,6 +45,8 @@ extension PlatformUI {
     func activateApplication() {}
     func beginFocusHandoff(to target: FocusHandoffTarget) {}
     func cancelFocusHandoff(for target: FocusHandoffTarget) {}
+    func installedWebBrowsers() -> [InstalledWebBrowser] { [] }
+    func openInBrowser(_ url: URL, bundleIdentifier: String?) { openInBrowser(url) }
     func readClipboardString() -> String? { nil }
     func startAccessingProject(_ url: URL) -> Bool { false }
     func stopAccessingProject(_ url: URL) {}

@@ -402,21 +402,35 @@ fn json_folds(source: &str, table: &OffsetTable<'_>) -> Vec<JavaFoldRegionRespon
     };
     if let Ok(result) = parse_to_ast(source, &collect, &json_parse_options()) {
         if let Some(comments) = result.comments {
+            let mut single_line_comment_lines: Vec<usize> = Vec::new();
             for group in comments.values() {
                 for comment in group.iter() {
                     let span = comment.range();
                     let (start_line, _) = table.byte_to_line_utf16(span.start);
                     let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
-                    if let Some(region) = table.make_inclusive_fold(
-                        "comment",
-                        start_line,
-                        end_line,
-                        Some("/* … */".to_string()),
-                    ) {
-                        regions.push(region);
+                    if end_line > start_line {
+                        if let Some(region) = table.make_inclusive_fold(
+                            "comment",
+                            start_line,
+                            end_line,
+                            Some("/* … */".to_string()),
+                        ) {
+                            regions.push(region);
+                        }
+                    } else if table.source[span.start..span.end]
+                        .trim_start()
+                        .starts_with("//")
+                    {
+                        single_line_comment_lines.push(start_line);
                     }
                 }
             }
+            collect_consecutive_line_comment_folds(
+                &mut single_line_comment_lines,
+                table,
+                "//",
+                &mut regions,
+            );
         }
         if let Some(value) = result.value {
             collect_json_value_folds(&value, table, &mut regions);
@@ -425,6 +439,57 @@ fn json_folds(source: &str, table: &OffsetTable<'_>) -> Vec<JavaFoldRegionRespon
     }
     // Fallback delimiter scanner for partially edited invalid JSON buffers.
     scan_json_fallback_folds(source, table)
+}
+
+fn collect_consecutive_line_comment_folds(
+    lines: &mut [usize],
+    table: &OffsetTable<'_>,
+    prefix: &str,
+    regions: &mut Vec<JavaFoldRegionResponse>,
+) {
+    lines.sort_unstable();
+    let mut run_start: Option<usize> = None;
+    let mut run_end = 0usize;
+    for &line in lines.iter() {
+        match run_start {
+            None => {
+                run_start = Some(line);
+                run_end = line;
+            }
+            Some(start) if line <= run_end + 1 => {
+                run_end = line;
+                let _ = start;
+            }
+            Some(start) => {
+                if run_end > start {
+                    let count = run_end - start + 1;
+                    if let Some(region) = table.make_inclusive_fold(
+                        "comment",
+                        start,
+                        run_end,
+                        Some(format!("{prefix} … ({count} lines)")),
+                    ) {
+                        regions.push(region);
+                    }
+                }
+                run_start = Some(line);
+                run_end = line;
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        if run_end > start {
+            let count = run_end - start + 1;
+            if let Some(region) = table.make_inclusive_fold(
+                "comment",
+                start,
+                run_end,
+                Some(format!("{prefix} … ({count} lines)")),
+            ) {
+                regions.push(region);
+            }
+        }
+    }
 }
 
 fn collect_json_value_folds(
@@ -1552,11 +1617,80 @@ fn xml_matching_tag_range(
 
 fn toml_folds(source: &str, table: &OffsetTable<'_>) -> Vec<JavaFoldRegionResponse> {
     let mut regions = Vec::new();
-    let Ok(doc) = TomlImDocument::parse(source) else {
-        return scan_toml_fallback_folds(table);
-    };
-    collect_toml_table_folds(doc.as_table(), table, &mut regions);
+    collect_hash_comment_folds(table, &mut regions);
+    if let Ok(doc) = TomlImDocument::parse(source) {
+        collect_toml_table_folds(doc.as_table(), table, &mut regions);
+        return regions;
+    }
+    regions.extend(scan_toml_fallback_folds(table));
     regions
+}
+
+/// Collects consecutive `#` comment lines while ignoring `#` characters that
+/// appear inside TOML multiline basic (`"""..."""`) or literal (`'''...'''`)
+/// strings.
+fn collect_hash_comment_folds(table: &OffsetTable<'_>, regions: &mut Vec<JavaFoldRegionResponse>) {
+    let mut comment_lines: Vec<usize> = Vec::new();
+    let mut multiline_delim: Option<u8> = None;
+
+    for line in 0..table.line_count() {
+        let raw = &table.source[table.starts[line].0..table.starts[line + 1].0];
+        let trimmed = raw.trim();
+        if multiline_delim.is_none() && trimmed.starts_with('#') {
+            comment_lines.push(line);
+            continue;
+        }
+        // Advance TOML string lexer across `raw` to track multiline `"""` / `'''` boundaries.
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        let mut single_quote: Option<u8> = None;
+        while i < bytes.len() {
+            if let Some(delim) = multiline_delim {
+                if delim == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len()
+                    && bytes[i] == delim
+                    && bytes[i + 1] == delim
+                    && bytes[i + 2] == delim
+                {
+                    multiline_delim = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = single_quote {
+                if q == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    single_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                break;
+            }
+            if i + 2 < bytes.len()
+                && ((bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"')
+                    || (bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\''))
+            {
+                multiline_delim = Some(bytes[i]);
+                i += 3;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                single_quote = Some(bytes[i]);
+            }
+            i += 1;
+        }
+    }
+    collect_consecutive_line_comment_folds(&mut comment_lines, table, "#", regions);
 }
 
 fn toml_table_full_span(table: &toml_edit::Table) -> Option<std::ops::Range<usize>> {
@@ -1663,6 +1797,26 @@ fn collect_toml_value_folds(
                     regions.push(region);
                 }
             }
+            for (_, child) in inline.iter() {
+                collect_toml_value_folds(child, table, regions);
+            }
+        }
+        toml_edit::Value::String(text) => {
+            if let Some(span) = text.span() {
+                let (start_line, _) = table.byte_to_line_utf16(span.start);
+                let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
+                if end_line > start_line {
+                    let count = end_line - start_line + 1;
+                    if let Some(region) = table.make_delimited_fold(
+                        "block",
+                        start_line,
+                        end_line,
+                        Some(format!("\"…\" ({count} lines)")),
+                    ) {
+                        regions.push(region);
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -1672,9 +1826,10 @@ fn scan_toml_fallback_folds(table: &OffsetTable<'_>) -> Vec<JavaFoldRegionRespon
     let mut regions = Vec::new();
     let count = table.line_count();
     let mut section_start: Option<(usize, String)> = None;
+    let mut array_stack: Vec<usize> = Vec::new();
     for line in 0..count {
         let trimmed = table.source[table.starts[line].0..table.starts[line + 1].0].trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=') {
             if let Some((start_line, header)) = section_start.take() {
                 let end_line = yaml_effective_end_line(table, start_line, line.saturating_sub(1));
                 if let Some(region) =
@@ -1684,6 +1839,21 @@ fn scan_toml_fallback_folds(table: &OffsetTable<'_>) -> Vec<JavaFoldRegionRespon
                 }
             }
             section_start = Some((line, trimmed.to_string()));
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.ends_with('[') {
+            array_stack.push(line);
+        } else if (trimmed == "]" || trimmed == "],") && !array_stack.is_empty() {
+            if let Some(open_line) = array_stack.pop() {
+                if let Some(region) =
+                    table.make_delimited_fold("array", open_line, line, Some("[ … ]".to_string()))
+                {
+                    regions.push(region);
+                }
+            }
         }
     }
     if let Some((start_line, header)) = section_start {

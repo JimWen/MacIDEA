@@ -247,7 +247,7 @@ struct EditorAreaView: View {
             EditorOpenTabsMenu(selectedTab: selectedTab)
             if let document = model.activeDocument,
                model.activeEditorTerminalSession == nil,
-               (isMarkdownFile(document) || isSVGFile(document) || isHTMLFile(document)),
+               (isMarkdownFile(document) || isSVGFile(document) || (isHTMLFile(document) && model.isWebPreviewEnabled)),
                splitDocumentID == nil {
                 documentPreviewModePicker
             }
@@ -1145,7 +1145,7 @@ struct EditorAreaView: View {
 
     private var selectedDocumentPreviewMode: DocumentPreviewMode {
         guard let document = model.activeDocument else { return .editor }
-        return documentPreviewModes[document.id] ?? (isSVGFile(document) || isHTMLFile(document) ? .split : .editor)
+        return documentPreviewModes[document.id] ?? (isSVGFile(document) ? .split : .editor)
     }
 
     private func selectDocumentPreviewMode(_ mode: DocumentPreviewMode) {
@@ -1158,7 +1158,7 @@ struct EditorAreaView: View {
     }
 
     private func isHTMLFile(_ document: EditorDocument) -> Bool {
-        ["html", "htm"].contains(document.url.pathExtension.lowercased())
+        WebLanguageScope.isHTMLPreviewable(document.url)
     }
 
     private func isMarkdownFile(_ document: EditorDocument) -> Bool {
@@ -1448,8 +1448,8 @@ struct EditorAreaView: View {
                 case .preview:
                     MarkdownPreviewView(document: document)
                 }
-            } else if isHTMLFile(document) {
-                switch documentPreviewModes[document.id] ?? .split {
+            } else if isHTMLFile(document) && model.isWebPreviewEnabled {
+                switch documentPreviewModes[document.id] ?? .editor {
                 case .editor:
                     editorWithFindBar(document)
                 case .split:
@@ -1558,9 +1558,21 @@ struct EditorAreaView: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                EditorSoftWrapToggle()
-                    .padding(.top, 8)
-                    .padding(.trailing, 10)
+                HStack(spacing: 6) {
+                    if isHTMLFile(activeDocument) {
+                        HTMLBrowserFloatingBar(
+                            document: activeDocument,
+                            previewMode: documentPreviewModes[activeDocument.id] ?? .editor,
+                            onToggleBuiltInPreview: {
+                                let current = documentPreviewModes[activeDocument.id] ?? .editor
+                                documentPreviewModes[activeDocument.id] = current == .editor ? .split : .editor
+                            }
+                        )
+                    }
+                    EditorSoftWrapToggle()
+                }
+                .padding(.top, 8)
+                .padding(.trailing, 10)
             }
         }
     }
@@ -1617,9 +1629,21 @@ struct EditorAreaView: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                EditorSoftWrapToggle()
-                    .padding(.top, 8)
-                    .padding(.trailing, 10)
+                HStack(spacing: 6) {
+                    if isHTMLFile(document) {
+                        HTMLBrowserFloatingBar(
+                            document: document,
+                            previewMode: documentPreviewModes[document.id] ?? .editor,
+                            onToggleBuiltInPreview: {
+                                let current = documentPreviewModes[document.id] ?? .editor
+                                documentPreviewModes[document.id] = current == .editor ? .split : .editor
+                            }
+                        )
+                    }
+                    EditorSoftWrapToggle()
+                }
+                .padding(.top, 8)
+                .padding(.trailing, 10)
             }
     }
 

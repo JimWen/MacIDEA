@@ -1204,6 +1204,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         languageEditGeneration &+= 1
         languageEditContexts.removeAll()
         cancelJavaLanguageServerPreparation()
+        stopWebPreviewServer()
         beginModuleRuntimeShutdown()
         if let workspaceURL {
             workspaceFeature.persistWorkspaceSession(for: workspaceURL)
@@ -1278,6 +1279,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
 
     private func performCloseStandaloneFile() {
+        stopWebPreviewServer()
         standaloneFileURL = nil
         resetStandaloneSessionState()
         editorChrome.setGoToLineVisible(false)

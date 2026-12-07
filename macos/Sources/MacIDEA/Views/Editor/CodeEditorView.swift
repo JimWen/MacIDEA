@@ -1109,6 +1109,19 @@ struct CodeEditorView: NSViewRepresentable {
             }
             textView.onFormatRequested = { [weak model] in model?.requestLanguageFormatting() }
             textView.structuredDataFormatKind = model.structuredDataFormatKind(for: document.url)
+            textView.autoClosePairsEnabled = settings.editorAutoClosePairs
+            textView.autoRenameHTMLTagsEnabled = settings.editorAutoRenameHTMLTags
+            textView.isWebEditingAssistanceEnabled = model.isWebEditingAssistanceEnabled
+            textView.workspaceRootURL = model.workspaceURL
+            textView.onOpenWebDocumentLink = { [weak model] target in
+                guard let model else { return }
+                switch target {
+                case .localFile(let fileURL):
+                    model.openFile(fileURL, allowExternal: true)
+                case .externalURL(let externalURL):
+                    model.platformUI.openInBrowser(externalURL)
+                }
+            }
             textView.onCopyStructuredPath = { [weak model] line, column in
                 model?.copyStructuredPathAtCursor(line: line, utf16Column: column)
             }
@@ -1194,6 +1207,7 @@ struct CodeEditorView: NSViewRepresentable {
         context.coordinator.updateDiagnostics()
         model.refreshStructuredDiagnostics(for: document)
         context.coordinator.refreshRunnableMarkersIfNeeded()
+        context.coordinator.refreshColorSwatchesIfNeeded()
         context.coordinator.scheduleDocumentSymbolRefresh()
         context.coordinator.scheduleSemanticTokensRefresh()
         context.coordinator.scheduleInlayHintRefresh()
@@ -1315,6 +1329,10 @@ struct CodeEditorView: NSViewRepresentable {
             codeTextView.hasActivePrecisionLanguageServer = hasActivePrecisionLanguageServer
             codeTextView.documentFileURL = document.url
             codeTextView.structuredDataFormatKind = model.structuredDataFormatKind(for: document.url)
+            codeTextView.autoClosePairsEnabled = settings.editorAutoClosePairs
+            codeTextView.autoRenameHTMLTagsEnabled = settings.editorAutoRenameHTMLTags
+            codeTextView.isWebEditingAssistanceEnabled = model.isWebEditingAssistanceEnabled
+            codeTextView.workspaceRootURL = model.workspaceURL
         }
         let chromeChanged = context.coordinator.applyEditorChromeIfNeeded(
             fontSize: fontSize,
@@ -1450,6 +1468,7 @@ struct CodeEditorView: NSViewRepresentable {
             }
         }
         context.coordinator.refreshRunnableMarkersIfNeeded()
+        context.coordinator.refreshColorSwatchesIfNeeded()
         context.coordinator.applySynchronizedMarkdownScrollIfNeeded(to: container.scrollView)
     }
 
@@ -1467,6 +1486,12 @@ struct CodeEditorView: NSViewRepresentable {
         private var lastRunnableURL: URL?
         private var lastRunnableLanguageEnabled: Bool?
         private var runnableRefreshTask: Task<Void, Never>?
+        private var lastColorSwatchRevision: UInt64?
+        private var lastColorSwatchURL: URL?
+        private var lastColorSwatchEnabled: Bool?
+        private var colorSwatchRefreshTask: Task<Void, Never>?
+        private var webPreviewReloadTask: Task<Void, Never>?
+        private let colorSwatchPicker = EditorColorSwatchPickerController()
         weak var textView: NSTextView?
         weak var gutter: LineNumberGutterView?
         weak var container: EditorContainerView?
@@ -1646,6 +1671,8 @@ struct CodeEditorView: NSViewRepresentable {
             foldRefreshTask?.cancel()
             javaMarkerRefreshTask?.cancel()
             runnableRefreshTask?.cancel()
+            colorSwatchRefreshTask?.cancel()
+            webPreviewReloadTask?.cancel()
             decorationRefreshTask?.cancel()
             documentChangeTask?.cancel()
             caretUpdateTask?.cancel()
@@ -1676,6 +1703,11 @@ struct CodeEditorView: NSViewRepresentable {
             inlayHintRefreshTask = nil
             editorOverlayRelayoutTask?.cancel()
             editorOverlayRelayoutTask = nil
+            colorSwatchRefreshTask?.cancel()
+            colorSwatchRefreshTask = nil
+            webPreviewReloadTask?.cancel()
+            webPreviewReloadTask = nil
+            colorSwatchPicker.dismiss()
         }
 
         func teardown(container nsView: EditorContainerView) {
@@ -1694,6 +1726,11 @@ struct CodeEditorView: NSViewRepresentable {
             javaMarkerRefreshTask = nil
             runnableRefreshTask?.cancel()
             runnableRefreshTask = nil
+            colorSwatchRefreshTask?.cancel()
+            colorSwatchRefreshTask = nil
+            webPreviewReloadTask?.cancel()
+            webPreviewReloadTask = nil
+            colorSwatchPicker.dismiss()
             decorationRefreshTask?.cancel()
             decorationRefreshTask = nil
             documentChangeTask?.cancel()
@@ -3104,8 +3141,30 @@ struct CodeEditorView: NSViewRepresentable {
                 collapsedFoldIDs.remove(region.id)
             } else {
                 collapsedFoldIDs.insert(region.id)
+                relocateCaretOutOfCollapsedFolds()
             }
             applyFoldState()
+        }
+
+        private func relocateCaretOutOfCollapsedFolds() {
+            guard let codeTextView = textView as? CodeTextView else { return }
+            let caretLine = currentEditorZeroBasedLine()
+            // Find the outermost collapsed fold that strictly hides `caretLine`.
+            let enclosing = foldRegions
+                .filter { collapsedFoldIDs.contains($0.id) && $0.startLine < caretLine && caretLine <= $0.endLine }
+                .min { $0.startLine < $1.startLine }
+            guard let enclosing else { return }
+            let source = codeTextView.string as NSString
+            let startOffset = codeTextView.characterOffset(forLine: enclosing.startLine, in: source)
+            guard startOffset >= 0, startOffset <= source.length else { return }
+            let lineRange = source.lineRange(for: NSRange(location: min(startOffset, max(0, source.length - 1)), length: 0))
+            var lineEnd = NSMaxRange(lineRange)
+            while lineEnd > lineRange.location,
+                  [10, 13].contains(source.character(at: lineEnd - 1)) {
+                lineEnd -= 1
+            }
+            codeTextView.setSelectedRange(NSRange(location: lineEnd, length: 0))
+            codeTextView.scrollRangeToVisible(NSRange(location: lineEnd, length: 0))
         }
 
         func performFoldCommand(_ kind: EditorFoldCommandKind) {
@@ -3135,6 +3194,7 @@ struct CodeEditorView: NSViewRepresentable {
                 let allIDs = Set(foldRegions.map(\.id))
                 guard collapsedFoldIDs != allIDs else { return }
                 collapsedFoldIDs = allIDs
+                relocateCaretOutOfCollapsedFolds()
                 applyFoldState()
             case .toggleCurrent, .expandCurrent, .collapseCurrent,
                  .expandRecursively, .collapseRecursively:
@@ -3153,6 +3213,7 @@ struct CodeEditorView: NSViewRepresentable {
                     }
                 case .collapseCurrent:
                     if collapsedFoldIDs.insert(target.id).inserted {
+                        relocateCaretOutOfCollapsedFolds()
                         applyFoldState()
                     }
                 case .expandRecursively:
@@ -3168,7 +3229,10 @@ struct CodeEditorView: NSViewRepresentable {
                         .map(\.id)
                     let before = collapsedFoldIDs
                     for id in nestedIDs { collapsedFoldIDs.insert(id) }
-                    if collapsedFoldIDs != before { applyFoldState() }
+                    if collapsedFoldIDs != before {
+                        relocateCaretOutOfCollapsedFolds()
+                        applyFoldState()
+                    }
                 default:
                     break
                 }
@@ -3398,7 +3462,76 @@ struct CodeEditorView: NSViewRepresentable {
                 model?.resolveJavaNavigation(marker, in: document.url)
             }
             refreshRunnableMarkersIfNeeded()
+            refreshColorSwatchesIfNeeded()
+            scheduleWebPreviewLiveReloadIfNeeded()
             scheduleEditorOverlayRelayout()
+        }
+
+        private func scheduleWebPreviewLiveReloadIfNeeded() {
+            guard let model,
+                  let document,
+                  model.activeWebPreviewEndpoint != nil,
+                  WebLanguageScope.triggersLiveReload(document.url) else {
+                return
+            }
+            // Delegates to AppModel's single coalesced live-reload scheduler so edits
+            // never broadcast duplicate SSE reloads alongside `HTMLPreviewContent`.
+            model.scheduleWebPreviewLiveReload(for: document.url)
+        }
+
+        func refreshColorSwatchesIfNeeded() {
+            guard let document else { return }
+            if document.documentTier.isLargeFileMode {
+                colorSwatchRefreshTask?.cancel()
+                colorSwatchRefreshTask = nil
+                lastColorSwatchRevision = nil
+                lastColorSwatchURL = nil
+                lastColorSwatchEnabled = nil
+                gutter?.updateColorSwatches([:], onSelect: { _, _ in })
+                return
+            }
+            let url = document.url.standardizedFileURL
+            let enabled = (model?.isCSSColorSwatchEnabled ?? false)
+                && (model?.settings.editorShowColorSwatchesInGutter ?? true)
+                && WebLanguageScope.isColorSwatchEligible(document.url)
+            guard lastColorSwatchRevision != textRevision
+                || lastColorSwatchURL != url
+                || lastColorSwatchEnabled != enabled else { return }
+            lastColorSwatchRevision = textRevision
+            lastColorSwatchURL = url
+            lastColorSwatchEnabled = enabled
+            colorSwatchRefreshTask?.cancel()
+            colorSwatchRefreshTask = nil
+            guard enabled else {
+                gutter?.updateColorSwatches([:], onSelect: { _, _ in })
+                return
+            }
+            let text = textView?.string ?? ""
+            let documentURL = document.url
+            let expectedDocumentID = document.id
+            let expectedRevision = textRevision
+            colorSwatchRefreshTask = Task { @MainActor [weak self] in
+                let swatches = await Task.detached(priority: .utility) {
+                    EditorColorSwatchDiscovery.discover(in: text, url: documentURL)
+                }.value
+                guard !Task.isCancelled,
+                      let self,
+                      let document = self.document,
+                      document.id == expectedDocumentID,
+                      self.textRevision == expectedRevision,
+                      document.url.standardizedFileURL == url else { return }
+                self.gutter?.updateColorSwatches(swatches) { [weak self] swatch, rect in
+                    guard let self,
+                          let gutter = self.gutter,
+                          let codeTextView = self.textView as? CodeTextView else { return }
+                    self.colorSwatchPicker.present(
+                        swatch: swatch,
+                        relativeTo: rect,
+                        of: gutter,
+                        textView: codeTextView
+                    )
+                }
+            }
         }
 
         private func isRunnableLanguageEnabled(for url: URL) -> Bool {
@@ -4179,6 +4312,13 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     var onLanguageActionMessage: ((String) -> Void)?
     var onFormatRequested: (() -> Void)?
     var structuredDataFormatKind: String?
+    var autoClosePairsEnabled = true
+    var autoRenameHTMLTagsEnabled = true
+    var isWebEditingAssistanceEnabled = false
+    var workspaceRootURL: URL?
+    var onOpenWebDocumentLink: ((WebDocumentLinkResolver.Target) -> Void)?
+    private var activeWebLinkTarget: WebDocumentLinkResolver.Target?
+    private var isApplyingPairedTagRename = false
     var onCopyStructuredPath: ((Int, Int) -> Void)?
     var onStructuredDataTransform: ((StructuredDataAction) -> Void)?
     var onAskAIAgent: ((String?) -> Void)?
@@ -4331,6 +4471,23 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         super.cut(sender)
     }
 
+    /// Atomically replaces a UTF-16 range (used by the gutter color swatch picker)
+    /// through AppKit's native edit & undo pipeline.
+    func replaceLiteralAtomically(in range: NSRange, with replacement: String) {
+        guard isEditable else { return }
+        let nsLength = (string as NSString).length
+        guard range.location != NSNotFound,
+              range.location >= 0,
+              NSMaxRange(range) <= nsLength else { return }
+        beginNativeEditScope(forceAtomic: true)
+        defer { endNativeEditScope() }
+        if shouldChangeText(in: range, replacementString: replacement) {
+            replaceCharacters(in: range, with: replacement)
+            didChangeText()
+            completionTextRevision &+= 1
+        }
+    }
+
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
         let wasComposing = hasMarkedText()
         if wasComposing { isCommittingMarkedTextViaInsert = true }
@@ -4342,18 +4499,82 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
                 if !hasMarkedText() { onNativeCompositionEnded?() }
             }
         }
+
+        let insertedString = (insertString as? String) ?? (insertString as? NSAttributedString)?.string
+        let fileExt = documentFileURL?.pathExtension.lowercased() ?? ""
+        let shouldAttemptPairedTagRename = !wasComposing
+            && isEditable
+            && autoRenameHTMLTagsEnabled
+            && !isApplyingPairedTagRename
+            && (isWebEditingAssistanceEnabled || structuredDataFormatKind == "xml")
+            && WebLanguageScope.tagEditableExtensions.contains(fileExt)
+            && (string as NSString).length <= 512 * 1024
+        let oldTextForTagRename: String? = shouldAttemptPairedTagRename ? string : nil
+        let oldSelectionForTagRename: NSRange = replacementRange.location != NSNotFound
+            ? replacementRange
+            : selectedRange()
+
+        // Smart auto-closing pairs (wrap selection, skip-over closing delimiter, insert matching pair).
+        if !wasComposing,
+           isEditable,
+           autoClosePairsEnabled,
+           replacementRange.location == NSNotFound,
+           let inserted = insertedString,
+           let pairAction = EditorAutoPairEngine.action(
+               for: inserted,
+               in: string,
+               selectedRange: selectedRange()
+           ) {
+            let currentSelection = selectedRange()
+            switch pairAction {
+            case .wrapSelection(let open, let close):
+                let selectedText = (string as NSString).substring(with: currentSelection)
+                let wrapped = open + selectedText + close
+                super.insertText(wrapped, replacementRange: currentSelection)
+                setSelectedRange(NSRange(location: currentSelection.location + open.utf16.count, length: currentSelection.length))
+                completionTextRevision &+= 1
+                return
+            case .skipClosingCharacter:
+                setSelectedRange(NSRange(location: currentSelection.location + 1, length: 0))
+                return
+            case .insertPair(let open, let close):
+                let pair = open + close
+                super.insertText(pair, replacementRange: currentSelection)
+                setSelectedRange(NSRange(location: currentSelection.location + open.utf16.count, length: 0))
+                completionTextRevision &+= 1
+                if open == "(" && languageServerFeatures.contains(.signatureHelp) {
+                    requestSignatureHelp()
+                }
+                onTextEditedForGhostText?(selectedRange().location)
+                return
+            }
+        }
+
         super.insertText(insertString, replacementRange: replacementRange)
         completionTextRevision &+= 1
         if !hasMarkedText(),
-           let inserted = (insertString as? String) ?? (insertString as? NSAttributedString)?.string {
+           let inserted = insertedString {
             if inserted == "(" || inserted == "," {
                 if languageServerFeatures.contains(.signatureHelp) {
                     requestSignatureHelp()
                 }
             } else if inserted == ")" || inserted.contains("\n") {
                 signatureHelpPanel.dismiss()
-            } else if inserted == ">", isEditable, structuredDataFormatKind == "xml" {
-                autoCloseXMLTagIfNeeded()
+            } else if inserted == ">",
+                      isEditable,
+                      autoClosePairsEnabled,
+                      (structuredDataFormatKind == "xml"
+                          || (isWebEditingAssistanceEnabled && WebLanguageScope.tagEditableExtensions.contains(fileExt))) {
+                autoCloseWebOrXMLTagIfNeeded(fileExtension: fileExt.isEmpty ? "xml" : fileExt)
+            } else if let oldText = oldTextForTagRename {
+                let insertedLen = (inserted as NSString).length
+                let newEditedRange = NSRange(location: oldSelectionForTagRename.location, length: insertedLen)
+                applyPairedTagRenameIfNeeded(
+                    oldText: oldText,
+                    oldEditedRange: oldSelectionForTagRename,
+                    newEditedRange: newEditedRange,
+                    fileExtension: fileExt
+                )
             }
             handlePostInsertCompletionTrigger(inserted: inserted)
             onTextEditedForGhostText?(selectedRange().location)
@@ -4362,55 +4583,96 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         }
     }
 
-    private func autoCloseXMLTagIfNeeded() {
+    private func autoCloseWebOrXMLTagIfNeeded(fileExtension: String) {
         let caret = selectedRange().location
-        let source = string as NSString
-        guard caret >= 2, caret <= source.length, source.character(at: caret - 1) == 62 else { return } // '>'
-        // Skip self-closing `/>`, processing instructions `?>`, comments `-->`.
-        let prev = source.character(at: caret - 2)
-        if prev == 47 || prev == 63 || prev == 45 { return }
-        let scanStart = max(0, caret - 256)
-        var openIndex: Int?
-        var idx = caret - 2
-        while idx >= scanStart {
-            let ch = source.character(at: idx)
-            if ch == 62 || ch == 10 || ch == 13 { break }
-            if ch == 60 { // '<'
-                openIndex = idx
-                break
-            }
-            idx -= 1
-        }
-        guard let start = openIndex, start + 1 < caret - 1 else { return }
-        let firstAfterOpen = source.character(at: start + 1)
-        // Skip closing tags `</`, declarations `<!`, processing instructions `<?`.
-        if firstAfterOpen == 47 || firstAfterOpen == 33 || firstAfterOpen == 63 { return }
-        var nameEnd = start + 1
-        while nameEnd < caret - 1 {
-            let ch = source.character(at: nameEnd)
-            let isTagChar = (ch >= 65 && ch <= 90)
-                || (ch >= 97 && ch <= 122)
-                || (ch >= 48 && ch <= 57)
-                || ch == 95 || ch == 45 || ch == 58 || ch == 46
-            if !isTagChar { break }
-            nameEnd += 1
-        }
-        guard nameEnd > start + 1 else { return }
-        let tagName = source.substring(with: NSRange(location: start + 1, length: nameEnd - (start + 1)))
-        guard let firstChar = tagName.first, firstChar.isLetter || firstChar == "_" else { return }
-        let closing = "</\(tagName)>"
-        // Avoid duplicating if the user already has the closing tag immediately ahead.
-        let lookaheadLen = min(closing.utf16.count, source.length - caret)
-        if lookaheadLen == closing.utf16.count,
-           source.substring(with: NSRange(location: caret, length: lookaheadLen)) == closing {
-            return
-        }
+        guard let closing = WebTagEditingEngine.autoClosingTagInsertion(
+            in: string,
+            caretUTF16: caret,
+            fileExtension: fileExtension
+        ) else { return }
         super.insertText(closing, replacementRange: NSRange(location: caret, length: 0))
         setSelectedRange(NSRange(location: caret, length: 0))
     }
 
+    private func applyPairedTagRenameIfNeeded(
+        oldText: String,
+        oldEditedRange: NSRange,
+        newEditedRange: NSRange,
+        fileExtension: String
+    ) {
+        guard !isApplyingPairedTagRename,
+              let mirror = WebTagEditingEngine.pairedTagRenameMirrorEdit(
+                  oldText: oldText,
+                  newText: string,
+                  oldEditedRange: oldEditedRange,
+                  newEditedRange: newEditedRange,
+                  fileExtension: fileExtension
+              ) else {
+            return
+        }
+        let savedSelection = selectedRange()
+        let delta = (mirror.replacement as NSString).length - mirror.range.length
+        isApplyingPairedTagRename = true
+        defer { isApplyingPairedTagRename = false }
+        super.insertText(mirror.replacement, replacementRange: mirror.range)
+        let restoredLocation: Int
+        if mirror.range.location < savedSelection.location {
+            restoredLocation = max(0, savedSelection.location + delta)
+        } else {
+            restoredLocation = savedSelection.location
+        }
+        let maxLen = (string as NSString).length
+        setSelectedRange(NSRange(location: min(restoredLocation, maxLen), length: 0))
+    }
+
     override func deleteBackward(_ sender: Any?) {
+        let selection = selectedRange()
+        let fileExt = documentFileURL?.pathExtension.lowercased() ?? ""
+
+        // Paired empty bracket/quote deletion: Backspace between `(|)` removes both.
+        if !hasMarkedText(),
+           isEditable,
+           autoClosePairsEnabled,
+           selection.length == 0,
+           EditorAutoPairEngine.isBetweenEmptyPair(in: string, caretUTF16: selection.location) {
+            beginNativeEditScope(forceAtomic: true)
+            defer { endNativeEditScope() }
+            let pairRange = NSRange(location: selection.location - 1, length: 2)
+            if shouldChangeText(in: pairRange, replacementString: "") {
+                replaceCharacters(in: pairRange, with: "")
+                didChangeText()
+                setSelectedRange(NSRange(location: pairRange.location, length: 0))
+            }
+            completionTextRevision &+= 1
+            cancelLanguageDwellHover()
+            languageHoverPopover?.close()
+            return
+        }
+
+        let shouldAttemptPairedTagRename = !hasMarkedText()
+            && isEditable
+            && autoRenameHTMLTagsEnabled
+            && !isApplyingPairedTagRename
+            && (isWebEditingAssistanceEnabled || structuredDataFormatKind == "xml")
+            && WebLanguageScope.tagEditableExtensions.contains(fileExt)
+            && (string as NSString).length <= 512 * 1024
+        let oldTextForTagRename: String? = shouldAttemptPairedTagRename ? string : nil
+        let oldDeletedRange: NSRange = selection.length > 0
+            ? selection
+            : NSRange(location: max(0, selection.location - 1), length: selection.location > 0 ? 1 : 0)
+
+        beginNativeEditScope(forceAtomic: nativeEditScopeDepth == 0)
+        defer { endNativeEditScope() }
         super.deleteBackward(sender)
+        if let oldText = oldTextForTagRename, oldDeletedRange.length > 0 {
+            let newEditedRange = NSRange(location: oldDeletedRange.location, length: 0)
+            applyPairedTagRenameIfNeeded(
+                oldText: oldText,
+                oldEditedRange: oldDeletedRange,
+                newEditedRange: newEditedRange,
+                fileExtension: fileExt
+            )
+        }
         completionTextRevision &+= 1
         cancelLanguageDwellHover()
         languageHoverPopover?.close()
@@ -4458,7 +4720,23 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     override func insertNewline(_ sender: Any?) {
         beginNativeEditScope(forceAtomic: true)
         defer { endNativeEditScope() }
-        super.insertNewline(sender)
+        if !hasMarkedText(),
+           isEditable,
+           autoClosePairsEnabled,
+           selectedRange().length == 0,
+           let fileExt = documentFileURL?.pathExtension.lowercased(),
+           let smart = EditorAutoPairEngine.smartNewlineInsertion(
+               in: string,
+               caretUTF16: selectedRange().location,
+               indentUnit: String(repeating: " ", count: indentationWidth),
+               fileExtension: fileExt
+           ) {
+            let caretStart = selectedRange().location
+            super.insertText(smart.insertion, replacementRange: NSRange(location: caretStart, length: 0))
+            setSelectedRange(NSRange(location: caretStart + smart.caretOffsetUTF16, length: 0))
+        } else {
+            super.insertNewline(sender)
+        }
         guard isEditable else { return }
         // Resolve only the local character range around the insertion point so
         // non-contiguous layout stays lazy on multi-megabyte documents.
@@ -4978,6 +5256,15 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             layoutManager.addTemporaryAttribute(.backgroundColor, value: bracketColor, forCharacterRange: range)
             lastCaretBackgroundRanges.append(range)
         }
+        if isWebEditingAssistanceEnabled || structuredDataFormatKind == "xml",
+           let fileExt = documentFileURL?.pathExtension.lowercased(),
+           WebLanguageScope.tagEditableExtensions.contains(fileExt) {
+            for range in WebTagEditingEngine.matchingTagRanges(in: string, caretUTF16: caret, fileExtension: fileExt)
+            where NSMaxRange(range) <= source.length {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: bracketColor, forCharacterRange: range)
+                lastCaretBackgroundRanges.append(range)
+            }
+        }
 
         applySymbolHighlights(in: source, caret: caret, layoutManager: layoutManager)
 
@@ -5008,6 +5295,15 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         for range in matchingBracketRanges(in: source, caret: caret) {
             layoutManager.addTemporaryAttribute(.backgroundColor, value: bracketColor, forCharacterRange: range)
             lastCaretBackgroundRanges.append(range)
+        }
+        if isWebEditingAssistanceEnabled || structuredDataFormatKind == "xml",
+           let fileExt = documentFileURL?.pathExtension.lowercased(),
+           WebLanguageScope.tagEditableExtensions.contains(fileExt) {
+            for range in WebTagEditingEngine.matchingTagRanges(in: string, caretUTF16: caret, fileExtension: fileExt)
+            where NSMaxRange(range) <= source.length {
+                layoutManager.addTemporaryAttribute(.backgroundColor, value: bracketColor, forCharacterRange: range)
+                lastCaretBackgroundRanges.append(range)
+            }
         }
 
         applySymbolHighlights(in: source, caret: caret, layoutManager: layoutManager)
@@ -5775,6 +6071,10 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             if let linkRange,
                let characterIndex = characterIndex(at: point),
                NSLocationInRange(characterIndex, linkRange) {
+                if let webTarget = activeWebLinkTarget {
+                    onOpenWebDocumentLink?(webTarget)
+                    return
+                }
                 let (line, column) = lineAndColumn(for: linkRange.location)
                 onNavigateToSymbol?(line, column)
                 return
@@ -5829,13 +6129,18 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         needsDisplay = true
     }
 
+    private var isAnyNavigationEnabled: Bool {
+        isLanguageNavigationEnabled
+            || (isWebEditingAssistanceEnabled && documentFileURL.map(WebLanguageScope.isWebLinkEligible) == true)
+    }
+
     override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
         guard let window,
               isEditorHitTarget(at: convert(window.mouseLocationOutsideOfEventStream, from: nil)) else {
             return
         }
-        guard isLanguageNavigationEnabled, hasNavigationModifier(event.modifierFlags) else {
+        guard isAnyNavigationEnabled, hasNavigationModifier(event.modifierFlags) else {
             clearLinkHighlight()
             NSCursor.iBeam.set()
             return
@@ -5875,7 +6180,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             NSCursor.pointingHand.set()
             return
         }
-        if isLanguageNavigationEnabled,
+        if isAnyNavigationEnabled,
            hasNavigationModifier(event.modifierFlags) {
             updateLinkHighlight(at: point)
             if linkRange != nil {
@@ -5964,17 +6269,19 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     private func updateLinkHighlight(at point: NSPoint) {
-        guard isLanguageNavigationEnabled,
-              let target = linkRange(at: point) else {
+        guard isAnyNavigationEnabled,
+              let resolved = resolveLinkAtPoint(point) else {
+            activeWebLinkTarget = nil
             clearLinkHighlight()
             NSCursor.iBeam.set()
             return
         }
-        guard linkRange != target else {
+        activeWebLinkTarget = resolved.webTarget
+        guard linkRange != resolved.range else {
             NSCursor.pointingHand.set()
             return
         }
-        linkRange = target
+        linkRange = resolved.range
         updateEditorDecorations()
         NSCursor.pointingHand.set()
     }
@@ -5982,13 +6289,14 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     private func clearLinkHighlight() {
         // Cleanup also runs after the pointer leaves or the window loses focus.
         // Only pointer handlers that still own the hit target may change its cursor.
+        activeWebLinkTarget = nil
         guard linkRange != nil else { return }
         linkRange = nil
         updateEditorDecorations()
     }
 
     private func applyLinkHighlight() {
-        guard isLanguageNavigationEnabled,
+        guard isAnyNavigationEnabled,
               let linkRange,
               linkRange.location >= 0,
               NSMaxRange(linkRange) <= string.utf16.count,
@@ -6010,10 +6318,30 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         )
     }
 
-    private func linkRange(at point: NSPoint) -> NSRange? {
+    private func resolveLinkAtPoint(_ point: NSPoint) -> (range: NSRange, webTarget: WebDocumentLinkResolver.Target?)? {
         guard let characterIndex = characterIndex(at: point),
               let layoutManager,
               let textContainer else { return nil }
+        let containerPoint = NSPoint(
+            x: point.x - textContainerOrigin.x,
+            y: point.y - textContainerOrigin.y
+        )
+        if isWebEditingAssistanceEnabled,
+           let documentFileURL,
+           let webLink = WebDocumentLinkResolver.link(
+               in: string,
+               atUTF16Index: characterIndex,
+               documentURL: documentFileURL,
+               workspaceRootURL: workspaceRootURL,
+               fileExists: { FileManager.default.fileExists(atPath: $0.path) }
+           ) {
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: webLink.utf16Range, actualCharacterRange: nil)
+            let glyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            if glyphRect.insetBy(dx: -2, dy: -2).contains(containerPoint) {
+                return (webLink.utf16Range, webLink.target)
+            }
+        }
+        guard isLanguageNavigationEnabled else { return nil }
         let source = string as NSString
         guard let identifier = identifier(at: characterIndex, in: source) else { return nil }
         let glyphRange = layoutManager.glyphRange(
@@ -6021,12 +6349,8 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             actualCharacterRange: nil
         )
         let glyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-        let containerPoint = NSPoint(
-            x: point.x - textContainerOrigin.x,
-            y: point.y - textContainerOrigin.y
-        )
         guard glyphRect.insetBy(dx: -2, dy: -2).contains(containerPoint) else { return nil }
-        return identifier.range
+        return (identifier.range, nil)
     }
 
     private func characterIndex(at point: NSPoint) -> Int? {
@@ -6359,6 +6683,25 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     }
 
     override func insertTab(_ sender: Any?) {
+        if !hasMarkedText(),
+           isEditable,
+           !completionPopup.isVisible,
+           selectedRange().length == 0,
+           isWebEditingAssistanceEnabled,
+           let fileExt = documentFileURL?.pathExtension.lowercased(),
+           let expansion = WebEmmetExpander.expand(
+               in: string,
+               caretUTF16: selectedRange().location,
+               fileExtension: fileExt,
+               indentUnit: String(repeating: " ", count: indentationWidth)
+           ) {
+            beginNativeEditScope(forceAtomic: true)
+            defer { endNativeEditScope() }
+            super.insertText(expansion.insertion, replacementRange: expansion.replaceRange)
+            setSelectedRange(NSRange(location: expansion.replaceRange.location + expansion.caretOffsetUTF16, length: 0))
+            completionTextRevision &+= 1
+            return
+        }
         insertText(String(repeating: " ", count: indentationWidth), replacementRange: selectedRange())
     }
 
@@ -7234,6 +7577,8 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         onLayoutGeometryChanged = nil
         onWindowAttached = nil
         onNavigateToSymbol = nil
+        onOpenWebDocumentLink = nil
+        activeWebLinkTarget = nil
         onGoToDefinition = nil
         onGoToImplementation = nil
         onFindUsages = nil
@@ -7418,6 +7763,8 @@ final class LineNumberGutterView: NSView {
     private var implementationMarkersByLine: [Int: [JavaImplementationMarker]] = [:]
     private var runnableMarkers: [DocumentRunnable] = []
     private var runnableMarkersByLine: [Int: [DocumentRunnable]] = [:]
+    private var colorSwatchesByLine: [Int: EditorColorSwatch] = [:]
+    private var onSelectColorSwatch: ((EditorColorSwatch, NSRect) -> Void)?
     private var onRunRunnable: ((DocumentRunnable) -> Void)?
     private var onDebugRunnable: ((DocumentRunnable) -> Void)?
     private var onModifyRunnable: ((DocumentRunnable) -> Void)?
@@ -7440,6 +7787,7 @@ final class LineNumberGutterView: NSView {
     private var areBreakpointsMuted = false
     private var scrollRefreshScheduled = false
     private var hoveredFoldID: String?
+    private var isPointerInGutter = false
     private var foldIndicatorOpacities: [String: CGFloat] = [:]
     private var foldIndicatorAnimationTimer: Timer?
     private var trackingArea: NSTrackingArea?
@@ -7605,6 +7953,19 @@ final class LineNumberGutterView: NSView {
         onRunRunnable = onRun
         onDebugRunnable = onDebug
         onModifyRunnable = onModify
+        needsDisplay = true
+    }
+
+    func updateColorSwatches(
+        _ swatches: [Int: EditorColorSwatch],
+        onSelect: @escaping (EditorColorSwatch, NSRect) -> Void
+    ) {
+        guard colorSwatchesByLine != swatches else {
+            onSelectColorSwatch = onSelect
+            return
+        }
+        colorSwatchesByLine = swatches
+        onSelectColorSwatch = onSelect
         needsDisplay = true
     }
 
@@ -7910,6 +8271,8 @@ final class LineNumberGutterView: NSView {
                 } else {
                     if let lineRunnables = runnableMarkersByLine[lineNumber], !lineRunnables.isEmpty {
                         drawRunnableMarker(y: y, height: lineRect.height)
+                    } else if let swatch = colorSwatchesByLine[lineNumber] {
+                        drawColorSwatch(swatch, y: y, height: lineRect.height)
                     }
                     let markers = implementationMarkersByLine[lineNumber - 1] ?? []
                     for marker in markers {
@@ -8012,8 +8375,72 @@ final class LineNumberGutterView: NSView {
             let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
             let y = lineRect.minY + (textView?.textContainerOrigin.y ?? 0) - visibleRect.minY
             guard y + lineRect.height >= 0, y <= bounds.height else { continue }
+            if hoveredFoldID == region.id && !collapsedFoldIDs.contains(region.id) {
+                drawHoveredFoldScopeGuide(
+                    for: region,
+                    startY: y,
+                    startHeight: max(lineRect.height, 16),
+                    source: source,
+                    visibleRect: visibleRect,
+                    layoutManager: layoutManager
+                )
+            }
             drawFoldIndicator(region, y: y, height: max(lineRect.height, 16))
         }
+    }
+
+    /// Draws JetBrains-style vertical fold scope guide along the fold gutter lane
+    /// when hovering an expanded fold chevron so the user sees the exact block scope.
+    private func drawHoveredFoldScopeGuide(
+        for region: JavaFoldRegion,
+        startY: CGFloat,
+        startHeight: CGFloat,
+        source: NSString,
+        visibleRect: NSRect,
+        layoutManager: NSLayoutManager
+    ) {
+        let centerX = editorGutterOriginX + gutterLayout.foldRange.lowerBound
+            + EditorGutterLayout.width(of: gutterLayout.foldRange) / 2
+        let guideStartY = startY + startHeight / 2 + 5
+        var guideEndY = bounds.height
+        var hasBottomCap = false
+
+        let endCharOffset = characterOffset(forLine: region.endLine, in: source)
+        if endCharOffset < source.length {
+            let endGlyphIndex = layoutManager.glyphIndexForCharacter(at: endCharOffset)
+            if endGlyphIndex < layoutManager.numberOfGlyphs {
+                let endLineRect = layoutManager.lineFragmentRect(forGlyphAt: endGlyphIndex, effectiveRange: nil)
+                let endY = endLineRect.minY + (textView?.textContainerOrigin.y ?? 0) - visibleRect.minY
+                let cappedEnd = endY + max(endLineRect.height, 16) / 2
+                if cappedEnd <= bounds.height + 2 {
+                    guideEndY = cappedEnd
+                    hasBottomCap = true
+                }
+            }
+        }
+        guard guideEndY > guideStartY else { return }
+
+        let laneX = editorGutterOriginX + gutterLayout.foldRange.lowerBound
+        let laneWidth = EditorGutterLayout.width(of: gutterLayout.foldRange)
+        palette.foldHover.withAlphaComponent(palette.effectiveIsDark ? 0.16 : 0.12).setFill()
+        NSRect(
+            x: laneX + 1,
+            y: startY,
+            width: max(2, laneWidth - 2),
+            height: max(startHeight, guideEndY - startY + 6)
+        ).fill()
+
+        let guide = NSBezierPath()
+        guide.move(to: NSPoint(x: centerX, y: guideStartY))
+        guide.line(to: NSPoint(x: centerX, y: guideEndY))
+        if hasBottomCap {
+            guide.move(to: NSPoint(x: centerX - 3, y: guideEndY))
+            guide.line(to: NSPoint(x: centerX + 3, y: guideEndY))
+        }
+        palette.foldIndicatorHover.withAlphaComponent(0.75).setStroke()
+        guide.lineWidth = 1.2
+        guide.lineCapStyle = .round
+        guide.stroke()
     }
 
     private func drawLineNumber(_ number: Int, y: CGFloat, height: CGFloat) {
@@ -8072,10 +8499,12 @@ final class LineNumberGutterView: NSView {
             path.line(to: NSPoint(x: centerX, y: centerY + symbolWidth / 2))
             path.line(to: NSPoint(x: centerX + symbolSize / 2, y: centerY - symbolWidth / 2))
         }
+        let isCollapsed = collapsedFoldIDs.contains(region.id)
+        let isHovered = hoveredFoldID == region.id
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.cgContext.setAlpha(opacity)
-        palette.foldIndicator.setStroke()
-        path.lineWidth = 1.3
+        (isCollapsed || isHovered ? palette.foldIndicatorHover : palette.foldIndicator).setStroke()
+        path.lineWidth = (isCollapsed || isHovered) ? 1.5 : 1.3
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
         path.stroke()
@@ -8131,6 +8560,49 @@ final class LineNumberGutterView: NSView {
         path.close()
         NSColor.systemGreen.setFill()
         path.fill()
+    }
+
+    private func colorSwatchRect(y: CGFloat, height: CGFloat) -> NSRect {
+        let size: CGFloat = 11
+        return NSRect(
+            x: editorGutterOriginX + gutterLayout.implementationRange.lowerBound
+                + (EditorGutterLayout.width(of: gutterLayout.implementationRange) - size) / 2,
+            y: y + max(0, (height - size) / 2),
+            width: size,
+            height: size
+        )
+    }
+
+    private func drawColorSwatch(_ swatch: EditorColorSwatch, y: CGFloat, height: CGFloat) {
+        let rect = colorSwatchRect(y: y, height: height)
+        let clipPath = NSBezierPath(roundedRect: rect, xRadius: 2.5, yRadius: 2.5)
+        NSGraphicsContext.saveGraphicsState()
+        clipPath.addClip()
+        // Subtle 2x2 checkerboard backing so translucent RGBA/HSLA swatches remain legible.
+        if swatch.alpha < 0.99 {
+            NSColor.white.setFill()
+            rect.fill()
+            NSColor(white: 0.78, alpha: 1.0).setFill()
+            let halfW = rect.width / 2
+            let halfH = rect.height / 2
+            NSRect(x: rect.minX, y: rect.minY, width: halfW, height: halfH).fill()
+            NSRect(x: rect.minX + halfW, y: rect.minY + halfH, width: halfW, height: halfH).fill()
+        }
+        NSColor(
+            srgbRed: CGFloat(swatch.red),
+            green: CGFloat(swatch.green),
+            blue: CGFloat(swatch.blue),
+            alpha: CGFloat(swatch.alpha)
+        ).setFill()
+        rect.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let strokeColor: NSColor = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor.white.withAlphaComponent(0.38)
+            : NSColor.black.withAlphaComponent(0.28)
+        strokeColor.setStroke()
+        clipPath.lineWidth = 1
+        clipPath.stroke()
     }
 
     private func drawDebugBreakpoint(
@@ -8291,6 +8763,10 @@ final class LineNumberGutterView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        if !isPointerInGutter {
+            isPointerInGutter = true
+            needsDisplay = true
+        }
         let point = convert(event.locationInWindow, from: nil)
         updateFoldHover(at: point)
         updateBreakpointHover(at: point)
@@ -8299,11 +8775,26 @@ final class LineNumberGutterView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        if !isPointerInGutter {
+            isPointerInGutter = true
+            needsDisplay = true
+        }
         let point = convert(event.locationInWindow, from: nil)
         updateFoldHover(at: point)
         updateBreakpointHover(at: point)
         updateBreakpointToolTip(at: point)
-        if foldRegion(at: point) != nil || isBreakpointTarget(at: point) {
+        if let swatch = colorSwatch(at: point) {
+            toolTip = String(format: NSLocalizedString("Color %@ — Click to edit", comment: ""), swatch.rawText)
+            NSCursor.pointingHand.set()
+        } else if let region = foldRegion(at: point) {
+            let lineSpan = max(1, region.endLine - region.startLine + 1)
+            let isCollapsed = collapsedFoldIDs.contains(region.id)
+            let label = region.summary ?? "\(lineSpan) lines"
+            toolTip = isCollapsed
+                ? "Expand \(label) (⌘+ / ⌃+)"
+                : "Collapse \(label) (⌘- / ⌃-)"
+            NSCursor.pointingHand.set()
+        } else if isBreakpointTarget(at: point) {
             NSCursor.pointingHand.set()
         } else {
             // Tracking events do not always trigger `cursorUpdate` when the
@@ -8315,6 +8806,10 @@ final class LineNumberGutterView: NSView {
 
     override func cursorUpdate(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        if colorSwatch(at: point) != nil {
+            NSCursor.pointingHand.set()
+            return
+        }
         if foldRegion(at: point) != nil {
             NSCursor.pointingHand.set()
             return
@@ -8326,8 +8821,22 @@ final class LineNumberGutterView: NSView {
         super.cursorUpdate(with: event)
     }
 
+    private func colorSwatch(at point: NSPoint) -> EditorColorSwatch? {
+        let localX = point.x - editorGutterOriginX
+        guard gutterLayout.implementationRange.contains(localX),
+              let line = editorLine(at: point),
+              runnableMarkersByLine[line + 1]?.isEmpty ?? true else {
+            return nil
+        }
+        return colorSwatchesByLine[line + 1]
+    }
+
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        if isPointerInGutter {
+            isPointerInGutter = false
+            needsDisplay = true
+        }
         updateFoldHover(at: nil)
         updateBreakpointHover(at: nil)
         toolTip = nil
@@ -8389,8 +8898,9 @@ final class LineNumberGutterView: NSView {
     }
 
     private func foldIndicatorOpacity(for region: JavaFoldRegion) -> CGFloat {
-        if collapsedFoldIDs.contains(region.id) { return 1 }
-        return foldIndicatorOpacities[region.id] ?? 0
+        if collapsedFoldIDs.contains(region.id) || hoveredFoldID == region.id { return 1 }
+        let floor: CGFloat = isPointerInGutter ? 0.82 : 0.46
+        return max(floor, foldIndicatorOpacities[region.id] ?? floor)
     }
 
     private func animateFoldIndicators() {
@@ -8495,6 +9005,13 @@ final class LineNumberGutterView: NSView {
         case .implementation:
             if let runnable = runnableMarkers.first(where: { $0.line == line + 1 }) {
                 presentRunnableMenu(runnable, event: event)
+                return
+            }
+            if let swatch = colorSwatchesByLine[line + 1] {
+                let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                let y = lineRect.minY + textView.textContainerOrigin.y - scrollView.documentVisibleRect.minY
+                let rect = colorSwatchRect(y: y, height: lineRect.height)
+                onSelectColorSwatch?(swatch, rect)
                 return
             }
             let markers = implementationMarkers.filter { $0.line == line }

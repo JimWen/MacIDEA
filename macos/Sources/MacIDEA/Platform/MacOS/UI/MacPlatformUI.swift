@@ -46,9 +46,20 @@ final class MacPlatformUI: PlatformUI {
     }
 
     func openInBrowser(_ url: URL) {
-        guard let browserURL = Self.browserApplicationURL(resolving: {
-            NSWorkspace.shared.urlForApplication(toOpen: $0)
-        }) else {
+        openInBrowser(url, bundleIdentifier: nil)
+    }
+
+    func openInBrowser(_ url: URL, bundleIdentifier: String?) {
+        let browserURL: URL?
+        if let bundleIdentifier, !bundleIdentifier.isEmpty {
+            browserURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+                ?? Self.browserApplicationURL(resolving: { NSWorkspace.shared.urlForApplication(toOpen: $0) })
+        } else {
+            browserURL = Self.browserApplicationURL(resolving: {
+                NSWorkspace.shared.urlForApplication(toOpen: $0)
+            })
+        }
+        guard let browserURL else {
             presentCommandFailure(String(localized: "No default web browser is available."))
             return
         }
@@ -63,6 +74,66 @@ final class MacPlatformUI: PlatformUI {
                 self?.presentCommandFailure(message)
             }
         }
+    }
+
+    func installedWebBrowsers() -> [InstalledWebBrowser] {
+        let defaultAppURL = Self.browserApplicationURL(resolving: {
+            NSWorkspace.shared.urlForApplication(toOpen: $0)
+        })?.standardizedFileURL
+        let defaultBundleID = defaultAppURL.flatMap { Bundle(url: $0)?.bundleIdentifier }
+
+        let knownCatalog: [(bundleID: String, fallbackName: String)] = [
+            ("com.google.Chrome", "Google Chrome"),
+            ("com.apple.Safari", "Safari"),
+            ("com.microsoft.edgemac", "Microsoft Edge"),
+            ("org.mozilla.firefox", "Firefox"),
+            ("company.thebrowser.Browser", "Arc"),
+            ("com.brave.Browser", "Brave Browser"),
+            ("com.vivaldi.Vivaldi", "Vivaldi"),
+            ("com.operasoftware.Opera", "Opera"),
+            ("org.chromium.Chromium", "Chromium"),
+            ("com.google.Chrome.canary", "Chrome Canary"),
+            ("org.mozilla.firefoxdeveloperedition", "Firefox Developer Edition")
+        ]
+
+        var seenBundleIDs: Set<String> = []
+        var browsers: [InstalledWebBrowser] = []
+
+        for entry in knownCatalog {
+            guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: entry.bundleID)?.standardizedFileURL else {
+                continue
+            }
+            seenBundleIDs.insert(entry.bundleID)
+            let displayName = FileManager.default.displayName(atPath: appURL.path)
+                .replacingOccurrences(of: ".app", with: "")
+            let resolvedName = displayName.isEmpty ? entry.fallbackName : displayName
+            browsers.append(InstalledWebBrowser(
+                bundleIdentifier: entry.bundleID,
+                displayName: resolvedName,
+                applicationURL: appURL,
+                isDefault: entry.bundleID == defaultBundleID || appURL == defaultAppURL
+            ))
+        }
+
+        // Include the system default browser if it wasn't in the well-known catalog (e.g. Orion, Zen, Dia).
+        if let defaultAppURL,
+           let bundleID = defaultBundleID,
+           !seenBundleIDs.contains(bundleID) {
+            let displayName = FileManager.default.displayName(atPath: defaultAppURL.path)
+                .replacingOccurrences(of: ".app", with: "")
+            browsers.insert(
+                InstalledWebBrowser(
+                    bundleIdentifier: bundleID,
+                    displayName: displayName.isEmpty ? "Browser" : displayName,
+                    applicationURL: defaultAppURL,
+                    isDefault: true
+                ),
+                at: 0
+            )
+        }
+
+        // Place default browser first while keeping the remaining known order deterministic.
+        return browsers.filter(\.isDefault) + browsers.filter { !$0.isDefault }
     }
 
     /// Scheme lookup selects a browser without consulting the HTML file association

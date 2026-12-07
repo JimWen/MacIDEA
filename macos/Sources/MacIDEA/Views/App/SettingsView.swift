@@ -754,6 +754,28 @@ struct SettingsView: View {
                     title: "Format document on save"
                 )
             }
+            group("Web & Smart Editing") {
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.showHTMLBrowserPopupInEditor,
+                    title: "Show floating browser popup in HTML editor"
+                )
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.htmlPreviewLiveReloadEnabled,
+                    title: "Auto-reload HTML preview on edit"
+                )
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.editorAutoClosePairs,
+                    title: "Auto-close brackets, quotes, and HTML/JSX tags"
+                )
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.editorAutoRenameHTMLTags,
+                    title: "Auto-rename paired HTML/JSX tags"
+                )
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.editorShowColorSwatchesInGutter,
+                    title: "Show CSS/HTML color swatches in editor gutter"
+                )
+            }
             group("Editor tabs") {
                 row("Layout") {
                     MacIDEASettingsSelect(

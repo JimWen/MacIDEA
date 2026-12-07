@@ -68,10 +68,46 @@ enum MacIDEACommandCatalog {
         command("previous-error", "Previous Highlighted Error", "Jump to the previous diagnostic in the active file", .navigation, "f2", [.shift]),
         command("previous-editor-tab", "Previous Tab", "Switch to the previous open editor tab", .navigation, "[", [.shift, .command]),
         command("next-editor-tab", "Next Tab", "Switch to the next open editor tab", .navigation, "]", [.shift, .command]),
-        command("fold-collapse", "Collapse", "Collapse the code fold at the caret", .navigation, "-", [.command]),
-        command("fold-expand", "Expand", "Expand the code fold at the caret", .navigation, "=", [.command]),
-        command("fold-collapse-all", "Collapse All", "Collapse all code folds in the active editor", .navigation, "-", [.shift, .command]),
-        command("fold-expand-all", "Expand All", "Expand all code folds in the active editor", .navigation, "=", [.shift, .command]),
+        MacIDEACommandDefinition(
+            id: "fold-collapse",
+            title: "Collapse",
+            subtitle: "Collapse the code fold at the caret",
+            group: .navigation,
+            defaultBindings: [
+                .keyPress(key: "-", modifiers: [.command]),
+                .keyPress(key: "-", modifiers: [.control])
+            ]
+        ),
+        MacIDEACommandDefinition(
+            id: "fold-expand",
+            title: "Expand",
+            subtitle: "Expand the code fold at the caret",
+            group: .navigation,
+            defaultBindings: [
+                .keyPress(key: "=", modifiers: [.command]),
+                .keyPress(key: "=", modifiers: [.control])
+            ]
+        ),
+        MacIDEACommandDefinition(
+            id: "fold-collapse-all",
+            title: "Collapse All",
+            subtitle: "Collapse all code folds in the active editor",
+            group: .navigation,
+            defaultBindings: [
+                .keyPress(key: "-", modifiers: [.shift, .command]),
+                .keyPress(key: "-", modifiers: [.control, .shift])
+            ]
+        ),
+        MacIDEACommandDefinition(
+            id: "fold-expand-all",
+            title: "Expand All",
+            subtitle: "Expand all code folds in the active editor",
+            group: .navigation,
+            defaultBindings: [
+                .keyPress(key: "=", modifiers: [.shift, .command]),
+                .keyPress(key: "=", modifiers: [.control, .shift])
+            ]
+        ),
         command("fold-collapse-recursively", "Collapse Recursively", "Collapse the current region and nested folds", .navigation, "-", [.option, .command]),
         command("fold-expand-recursively", "Expand Recursively", "Expand the current region and nested folds", .navigation, "=", [.option, .command]),
         command("fold-selection", "Fold Selection / Remove Region", "Toggle a custom fold over the selected lines", .navigation, ".", [.command]),

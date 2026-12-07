@@ -7,6 +7,20 @@ struct HTMLPreviewWebView: NSViewRepresentable {
     struct Payload: Equatable {
         let html: String
         let documentURL: URL
+        let liveServerURL: URL?
+        let reloadRevision: Int
+
+        init(
+            html: String,
+            documentURL: URL,
+            liveServerURL: URL? = nil,
+            reloadRevision: Int = 0
+        ) {
+            self.html = html
+            self.documentURL = documentURL
+            self.liveServerURL = liveServerURL
+            self.reloadRevision = reloadRevision
+        }
     }
 
     let payload: Payload
@@ -48,12 +62,23 @@ struct HTMLPreviewWebView: NSViewRepresentable {
 
         func update(_ payload: Payload, in webView: WKWebView) {
             guard payload != lastPayload else { return }
+            let previousServerURL = lastPayload?.liveServerURL
+            let previousReloadRevision = lastPayload?.reloadRevision
             lastPayload = payload
-            payloadBaseURL = assetHandler.update(documentURL: payload.documentURL)
-            payloadNavigation = webView.loadHTMLString(
-                payload.html,
-                baseURL: payloadBaseURL
-            )
+            if let liveServerURL = payload.liveServerURL {
+                payloadBaseURL = liveServerURL
+                if previousServerURL != liveServerURL || previousReloadRevision != payload.reloadRevision {
+                    var request = URLRequest(url: liveServerURL)
+                    request.cachePolicy = .reloadIgnoringLocalCacheData
+                    payloadNavigation = webView.load(request)
+                }
+            } else {
+                payloadBaseURL = assetHandler.update(documentURL: payload.documentURL)
+                payloadNavigation = webView.loadHTMLString(
+                    payload.html,
+                    baseURL: payloadBaseURL
+                )
+            }
         }
 
         func webView(
@@ -69,7 +94,8 @@ struct HTMLPreviewWebView: NSViewRepresentable {
                 currentPageURL: isMainFrame ? webView.url : navigationAction.sourceFrame.request.url,
                 htmlBaseURL: payloadBaseURL,
                 isMainFrameNavigation: isMainFrame,
-                allowsPayloadLoad: payloadNavigation != nil && navigationAction.navigationType == .other
+                allowsPayloadLoad: payloadNavigation != nil && navigationAction.navigationType == .other,
+                localPreviewOrigin: lastPayload?.liveServerURL
             )
             switch decision {
             case .allow:
@@ -119,7 +145,8 @@ enum HTMLPreviewNavigationPolicy {
     static func decision(
         destination: URL?, isActivatedLink: Bool,
         currentPageURL: URL?, htmlBaseURL: URL?,
-        isMainFrameNavigation: Bool = true, allowsPayloadLoad: Bool = false
+        isMainFrameNavigation: Bool = true, allowsPayloadLoad: Bool = false,
+        localPreviewOrigin: URL? = nil
     ) -> Decision {
         guard let destination else { return .cancel }
         // loadHTMLString may expose about:blank before its base URL becomes
@@ -130,6 +157,15 @@ enum HTMLPreviewNavigationPolicy {
         if destination.fragment != nil,
            sameDocument(destination, page) || sameDocument(destination, fragmentBase) {
             return .allow
+        }
+        if isSameLoopbackPreviewOrigin(destination, localPreviewOrigin) {
+            if isActivatedLink || !isMainFrameNavigation || allowsPayloadLoad || destination.absoluteURL == localPreviewOrigin?.absoluteURL {
+                return .allow
+            }
+            // Allow SSE-triggered `window.location.reload()` on the active local preview page.
+            if sameDocument(destination, page) || sameDocument(destination, localPreviewOrigin) {
+                return .allow
+            }
         }
         if isActivatedLink {
             if let scheme = destination.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) {
@@ -151,6 +187,19 @@ enum HTMLPreviewNavigationPolicy {
             return .cancel
         }
         return .allow
+    }
+
+    private static func isSameLoopbackPreviewOrigin(_ destination: URL, _ origin: URL?) -> Bool {
+        guard let origin,
+              destination.scheme?.lowercased() == "http",
+              origin.scheme?.lowercased() == "http",
+              destination.host?.lowercased() == "127.0.0.1",
+              origin.host?.lowercased() == "127.0.0.1",
+              let destPort = destination.port,
+              let originPort = origin.port else {
+            return false
+        }
+        return destPort == originPort
     }
 
     private static func isAboutBlankPage(_ url: URL) -> Bool {

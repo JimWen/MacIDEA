@@ -51,6 +51,7 @@ final class AppServices {
     let aiAgentWorkspaceHostBuilder: any AIAgentWorkspaceHostBuilding
     let aiStreamingTransport: (any AIHTTPStreamingTransport)?
     let ideMCPServer: (any IDEMCPServing)?
+    let webPreviewServer: (any WebPreviewServing)?
     let recentProjectsStore: RecentProjectsStore
     let workspaceSessionStore: WorkspaceSessionStore
     let directoryMarkStore: any WorkspaceDirectoryMarkStoring
@@ -97,6 +98,7 @@ final class AppServices {
         aiAgentWorkspaceHostBuilder: any AIAgentWorkspaceHostBuilding = UnavailableAIAgentWorkspaceHostBuilder(),
         aiStreamingTransport: (any AIHTTPStreamingTransport)? = nil,
         ideMCPServer: (any IDEMCPServing)? = nil,
+        webPreviewServer: (any WebPreviewServing)? = nil,
         recentProjectsStore: RecentProjectsStore,
         workspaceSessionStore: WorkspaceSessionStore,
         directoryMarkStore: any WorkspaceDirectoryMarkStoring,
@@ -156,6 +158,7 @@ final class AppServices {
         self.aiAgentWorkspaceHostBuilder = aiAgentWorkspaceHostBuilder
         self.aiStreamingTransport = aiStreamingTransport
         self.ideMCPServer = ideMCPServer
+        self.webPreviewServer = webPreviewServer
         self.recentProjectsStore = recentProjectsStore
         self.workspaceSessionStore = workspaceSessionStore
         self.directoryMarkStore = directoryMarkStore

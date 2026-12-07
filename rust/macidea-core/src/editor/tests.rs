@@ -851,3 +851,213 @@ fn fold_regions_handles_python_multibyte_utf8_docstrings_safely() {
         .iter()
         .any(|r| r.kind == "comment" && r.start_line == 1 && r.end_line == 3));
 }
+
+#[test]
+fn fold_regions_handles_sql_statements_parens_begin_end_and_comments() {
+    let source = concat!(
+        "-- Schema header line 1\n",    // 0
+        "-- Schema header line 2\n",    // 1
+        "CREATE TABLE users (\n",       // 2
+        "    id BIGINT PRIMARY KEY,\n", // 3
+        "    bio TEXT DEFAULT ';)'\n",  // 4 (semicolon & paren inside string!)
+        ");\n",                         // 5
+        "/* Multi-line\n",              // 6
+        "   block comment */\n",        // 7
+        "WITH active AS (\n",           // 8
+        "    SELECT id\n",              // 9
+        "    FROM users\n",             // 10
+        ")\n",                          // 11
+        "SELECT *\n",                   // 12
+        "FROM active;\n",               // 13
+    );
+    let response = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "schema.sql".to_string(),
+        source: source.to_string(),
+    });
+    assert!(response
+        .fold_regions
+        .iter()
+        .any(|r| r.kind == "comment" && r.start_line == 0 && r.end_line == 1));
+    assert!(response
+        .fold_regions
+        .iter()
+        .any(|r| r.kind == "method" && r.start_line == 2 && r.end_line == 5));
+    assert!(response
+        .fold_regions
+        .iter()
+        .any(|r| r.kind == "comment" && r.start_line == 6 && r.end_line == 7));
+    assert!(response
+        .fold_regions
+        .iter()
+        .any(|r| r.kind == "block" && r.start_line == 8 && r.end_line == 11));
+    assert!(response
+        .fold_regions
+        .iter()
+        .any(|r| r.kind == "method" && r.start_line == 8 && r.end_line == 13));
+}
+
+#[test]
+fn fold_regions_handles_toml_jsonc_ini_and_html_files() {
+    let toml = concat!(
+        "# Comment 1\n",   // 0
+        "# Comment 2\n",   // 1
+        "[workspace]\n",   // 2
+        "members = [\n",   // 3
+        "  \"a\",\n",      // 4
+        "  \"b\",\n",      // 5
+        "]\n",             // 6
+        "desc = \"\"\"\n", // 7
+        "line 1\n",        // 8
+        "line 2\n",        // 9
+        "\"\"\"\n",        // 10
+    );
+    let toml_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "Cargo.toml".to_string(),
+        source: toml.to_string(),
+    })
+    .fold_regions;
+    assert!(toml_folds
+        .iter()
+        .any(|r| r.kind == "comment" && r.start_line == 0 && r.end_line == 1));
+    assert!(toml_folds
+        .iter()
+        .any(|r| r.kind == "object" && r.start_line == 2 && r.end_line == 10));
+    assert!(toml_folds
+        .iter()
+        .any(|r| r.kind == "array" && r.start_line == 3 && r.end_line == 6));
+    assert!(toml_folds
+        .iter()
+        .any(|r| r.kind == "block" && r.start_line == 7 && r.end_line == 10));
+
+    let jsonc = concat!(
+        "// Config header 1\n",    // 0
+        "// Config header 2\n",    // 1
+        "{\n",                     // 2
+        "  \"scripts\": {\n",      // 3
+        "    \"dev\": \"vite\"\n", // 4
+        "  }\n",                   // 5
+        "}\n",                     // 6
+    );
+    let jsonc_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "tsconfig.json".to_string(),
+        source: jsonc.to_string(),
+    })
+    .fold_regions;
+    assert!(jsonc_folds
+        .iter()
+        .any(|r| r.kind == "comment" && r.start_line == 0 && r.end_line == 1));
+    assert!(jsonc_folds
+        .iter()
+        .any(|r| r.kind == "object" && r.start_line == 2 && r.end_line == 6));
+    assert!(jsonc_folds
+        .iter()
+        .any(|r| r.kind == "object" && r.start_line == 3 && r.end_line == 5));
+
+    let ini = concat!(
+        "[server]\n",       // 0
+        "host = 0.0.0.0\n", // 1
+        "port = 8080\n",    // 2
+        "\n",               // 3
+        "[database]\n",     // 4
+        "url = sqlite\n",   // 5
+    );
+    let ini_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "app.conf".to_string(),
+        source: ini.to_string(),
+    })
+    .fold_regions;
+    assert!(ini_folds
+        .iter()
+        .any(|r| r.kind == "object" && r.start_line == 0 && r.end_line == 2));
+    assert!(ini_folds
+        .iter()
+        .any(|r| r.kind == "object" && r.start_line == 4 && r.end_line == 5));
+
+    let html = concat!(
+        "<section>\n",         // 0
+        "  <img src=\"a\">\n", // 1 (void tag must not break pairing)
+        "  <div>\n",           // 2
+        "    <p>Hi</p>\n",     // 3
+        "  </div>\n",          // 4
+        "</section>\n",        // 5
+    );
+    let html_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "index.html".to_string(),
+        source: html.to_string(),
+    })
+    .fold_regions;
+    assert!(html_folds
+        .iter()
+        .any(|r| r.kind == "block" && r.start_line == 0 && r.end_line == 5));
+    assert!(html_folds
+        .iter()
+        .any(|r| r.kind == "block" && r.start_line == 2 && r.end_line == 4));
+}
+
+#[test]
+fn fold_regions_handle_sql_transaction_begin_toml_multiline_hashes_and_html_script_text() {
+    // 1. SQL `BEGIN TRANSACTION;` must not block subsequent statement folds.
+    let sql = concat!(
+        "BEGIN TRANSACTION;\n",     // 0
+        "INSERT INTO logs (msg)\n", // 1
+        "VALUES ('ok');\n",         // 2
+        "COMMIT;\n",                // 3
+        "SELECT id\n",              // 4
+        "FROM logs;\n",             // 5
+    );
+    let sql_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "tx.sql".to_string(),
+        source: sql.to_string(),
+    })
+    .fold_regions;
+    assert!(sql_folds
+        .iter()
+        .any(|r| r.kind == "method" && r.start_line == 1 && r.end_line == 2));
+    assert!(sql_folds
+        .iter()
+        .any(|r| r.kind == "method" && r.start_line == 4 && r.end_line == 5));
+
+    // 2. `#` lines inside TOML multiline strings must NOT become comment folds.
+    let toml = concat!(
+        "[docs]\n",                      // 0
+        "template = \"\"\"\n",           // 1
+        "# Heading inside string\n",     // 2
+        "# Second line inside string\n", // 3
+        "\"\"\"\n",                      // 4
+    );
+    let toml_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "doc.toml".to_string(),
+        source: toml.to_string(),
+    })
+    .fold_regions;
+    assert!(
+        !toml_folds
+            .iter()
+            .any(|r| r.kind == "comment" && r.start_line == 2 && r.end_line == 3),
+        "lines starting with # inside a TOML multiline string must not fold as comments"
+    );
+    assert!(toml_folds
+        .iter()
+        .any(|r| r.kind == "block" && r.start_line == 1 && r.end_line == 4));
+
+    // 3. `<script>` raw text containing HTML strings must NOT produce bogus nested folds.
+    let html = concat!(
+        "<script>\n",           // 0
+        "const tpl = `<div>\n", // 1
+        "  hello\n",            // 2
+        "</div>`;\n",           // 3
+        "</script>\n",          // 4
+    );
+    let html_folds = super::fold_regions(super::EditorFoldRegionsRequest {
+        path: "app.html".to_string(),
+        source: html.to_string(),
+    })
+    .fold_regions;
+    assert!(html_folds
+        .iter()
+        .any(|r| r.kind == "block" && r.start_line == 0 && r.end_line == 4));
+    assert!(
+        !html_folds.iter().any(|r| r.start_line == 1),
+        "HTML tags inside <script> raw text must not produce markup folds"
+    );
+}

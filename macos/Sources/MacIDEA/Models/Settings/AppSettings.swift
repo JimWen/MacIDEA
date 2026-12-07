@@ -28,6 +28,11 @@ final class AppSettings: ObservableObject {
         static let showCodeVision = "settings.showCodeVision"
         static let showInlayHints = "settings.showInlayHints"
         static let formatOnSave = "settings.formatOnSave"
+        static let showHTMLBrowserPopupInEditor = "settings.showHTMLBrowserPopupInEditor"
+        static let htmlPreviewLiveReloadEnabled = "settings.htmlPreviewLiveReloadEnabled"
+        static let editorAutoClosePairs = "settings.editorAutoClosePairs"
+        static let editorAutoRenameHTMLTags = "settings.editorAutoRenameHTMLTags"
+        static let editorShowColorSwatchesInGutter = "settings.editorShowColorSwatchesInGutter"
         static let languageIntelligenceMode = "settings.languageIntelligenceMode"
         static let autoSave = "settings.autoSave"
         static let autoSaveDelay = "settings.autoSaveDelay"
@@ -196,6 +201,21 @@ final class AppSettings: ObservableObject {
     @Published var showCodeVision: Bool { didSet { defaults.set(showCodeVision, forKey: Key.showCodeVision) } }
     @Published var showInlayHints: Bool { didSet { defaults.set(showInlayHints, forKey: Key.showInlayHints) } }
     @Published var formatOnSave: Bool { didSet { defaults.set(formatOnSave, forKey: Key.formatOnSave) } }
+    @Published var showHTMLBrowserPopupInEditor: Bool {
+        didSet { defaults.set(showHTMLBrowserPopupInEditor, forKey: Key.showHTMLBrowserPopupInEditor) }
+    }
+    @Published var htmlPreviewLiveReloadEnabled: Bool {
+        didSet { defaults.set(htmlPreviewLiveReloadEnabled, forKey: Key.htmlPreviewLiveReloadEnabled) }
+    }
+    @Published var editorAutoClosePairs: Bool {
+        didSet { defaults.set(editorAutoClosePairs, forKey: Key.editorAutoClosePairs) }
+    }
+    @Published var editorAutoRenameHTMLTags: Bool {
+        didSet { defaults.set(editorAutoRenameHTMLTags, forKey: Key.editorAutoRenameHTMLTags) }
+    }
+    @Published var editorShowColorSwatchesInGutter: Bool {
+        didSet { defaults.set(editorShowColorSwatchesInGutter, forKey: Key.editorShowColorSwatchesInGutter) }
+    }
     @Published var languageIntelligenceMode: LanguageIntelligenceMode {
         didSet { defaults.set(languageIntelligenceMode.rawValue, forKey: Key.languageIntelligenceMode) }
     }
@@ -328,6 +348,11 @@ final class AppSettings: ObservableObject {
         showCodeVision = defaults.object(forKey: Key.showCodeVision) as? Bool ?? true
         showInlayHints = defaults.object(forKey: Key.showInlayHints) as? Bool ?? true
         formatOnSave = defaults.object(forKey: Key.formatOnSave) as? Bool ?? false
+        showHTMLBrowserPopupInEditor = defaults.object(forKey: Key.showHTMLBrowserPopupInEditor) as? Bool ?? true
+        htmlPreviewLiveReloadEnabled = defaults.object(forKey: Key.htmlPreviewLiveReloadEnabled) as? Bool ?? true
+        editorAutoClosePairs = defaults.object(forKey: Key.editorAutoClosePairs) as? Bool ?? true
+        editorAutoRenameHTMLTags = defaults.object(forKey: Key.editorAutoRenameHTMLTags) as? Bool ?? true
+        editorShowColorSwatchesInGutter = defaults.object(forKey: Key.editorShowColorSwatchesInGutter) as? Bool ?? true
         languageIntelligenceMode = LanguageIntelligenceMode(
             rawValue: defaults.string(forKey: Key.languageIntelligenceMode) ?? ""
         ) ?? .lightweight
@@ -570,6 +595,11 @@ final class AppSettings: ObservableObject {
         showCodeVision = true
         showInlayHints = true
         formatOnSave = false
+        showHTMLBrowserPopupInEditor = true
+        htmlPreviewLiveReloadEnabled = true
+        editorAutoClosePairs = true
+        editorAutoRenameHTMLTags = true
+        editorShowColorSwatchesInGutter = true
         languageIntelligenceMode = .lightweight
         autoSave = true
         autoSaveDelay = 1.5

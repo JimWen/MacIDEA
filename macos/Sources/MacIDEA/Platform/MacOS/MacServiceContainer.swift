@@ -629,6 +629,7 @@ final class MacServiceContainer {
             ),
             aiStreamingTransport: MacURLSessionTransport(),
             ideMCPServer: MacIDEMCPServer(),
+            webPreviewServer: MacLocalWebPreviewServer(),
             recentProjectsStore: RecentProjectsStore(store: store),
             workspaceSessionStore: WorkspaceSessionStore(store: store),
             directoryMarkStore: directoryMarkStore,

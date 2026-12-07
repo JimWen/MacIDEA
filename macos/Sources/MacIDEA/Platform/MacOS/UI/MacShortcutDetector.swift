@@ -126,7 +126,9 @@ enum MacKeyboardShortcutEventMapper {
         126: "up",
         24: "=",
         27: "-",
-        50: "`"
+        50: "`",
+        69: "=",
+        78: "-"
     ]
 
     static func binding(
@@ -139,7 +141,12 @@ enum MacKeyboardShortcutEventMapper {
             key = specialKey
         } else if let charactersIgnoringModifiers,
                   charactersIgnoringModifiers.count == 1 {
-            key = charactersIgnoringModifiers.lowercased()
+            let lowered = charactersIgnoringModifiers.lowercased()
+            switch lowered {
+            case "+": key = "="
+            case "_": key = "-"
+            default: key = lowered
+            }
         } else {
             return nil
         }
