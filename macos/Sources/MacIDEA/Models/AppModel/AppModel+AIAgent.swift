@@ -23,6 +23,7 @@ extension AppModel {
         guard isAIAgentAvailable else { return }
         isAIAgentVisible.toggle()
         if isAIAgentVisible {
+            workbenchDockFeature.setActiveCustomTool(nil, in: .rightTop)
             isGoVisible = false
             isCargoVisible = false
             isHTTPClientVisible = false
@@ -34,6 +35,7 @@ extension AppModel {
 
     func openNewAIAgentThread() {
         guard isAIAgentAvailable else { return }
+        workbenchDockFeature.setActiveCustomTool(nil, in: .rightTop)
         isAIAgentVisible = true
         isGoVisible = false
         isCargoVisible = false
@@ -110,6 +112,7 @@ extension AppModel {
 
     func askAIAgentFromEditor(presetPrompt: String? = nil) {
         guard isAIAgentAvailable else { return }
+        workbenchDockFeature.setActiveCustomTool(nil, in: .rightTop)
         isAIAgentVisible = true
         isGoVisible = false
         isCargoVisible = false

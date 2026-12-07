@@ -36,6 +36,7 @@ struct RunEntryPointTests {
     @Test
     func runToolCommandActivatesExecutionAndSwitchesTheVisibleTool() async throws {
         try await withToolCommandModel { model, workspace in
+            model.settings.workbenchLayoutPreset = .classicBottomTerminal
             model.openProjectDirectly(workspace.root)
             model.isTerminalVisible = true
             model.isGitLogVisible = true
@@ -63,6 +64,7 @@ struct RunEntryPointTests {
             workspaceOperations: SequencedWorkspaceOperations(snapshots: [workspace.snapshot]),
             runConfigurationOperations: operations
         )
+        model.settings.workbenchLayoutPreset = .classicBottomTerminal
         model.openProjectDirectly(workspace.root)
         model.isTerminalVisible = true
         model.isGitLogVisible = true
@@ -507,6 +509,7 @@ struct RunEntryPointTests {
             gitWatchContextProvider: watchContext
         )
         defer { model.closeProject() }
+        model.settings.workbenchLayoutPreset = .classicBottomTerminal
         model.openProjectDirectly(workspace.root)
         model.isTerminalVisible = true
         model.isProblemsVisible = true

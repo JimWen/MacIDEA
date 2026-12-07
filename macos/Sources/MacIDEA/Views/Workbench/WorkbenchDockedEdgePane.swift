@@ -53,7 +53,7 @@ enum WorkbenchDockCatalog {
             guard let renderer = moduleUIRegistry.renderer(for: contribution),
                   renderer.isVisible(model) else { continue }
             let toolID = WorkbenchToolID(rawValue: renderer.id)
-            let defaultZone = WorkbenchDockZone.bottomLeft
+            let defaultZone = toolID == .terminal ? model.terminalDefaultDockZone : WorkbenchDockZone.bottomLeft
             let commandID = moduleUIRegistry.commandID(for: contribution)
             let isEnabled = commandID.map { model.canPerformShortcutCommand(id: $0) } ?? true
             entries.append(WorkbenchDockToolEntry(

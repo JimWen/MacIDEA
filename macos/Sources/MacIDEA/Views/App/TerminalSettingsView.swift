@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import MacIDEATerminalModule
 
@@ -11,6 +12,8 @@ struct TerminalSettingsView: View {
     @State private var detectedShells: [String] = []
     @State private var knownShells: [String] = []
     @State private var missingShellPath: String?
+    @State private var iterm2Snapshot: ITerm2ProfileSnapshot?
+    @State private var iterm2Feedback: String?
 
     init(settings: AppSettings, displayDiagnostics: [String], retryDisplay: @escaping () -> Void) {
         self.settings = settings
@@ -22,6 +25,7 @@ struct TerminalSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            iterm2AndAppearanceSection
             TerminalTypographySettingsView(settings: settings, diagnostics: displayDiagnostics, retry: retryDisplay)
             TerminalInteractionSettingsView(settings: settings)
             Text("Launch settings apply to new terminals. Restart keeps the original session configuration.")
@@ -114,6 +118,7 @@ struct TerminalSettingsView: View {
         }
         .font(.system(size: 13)).foregroundStyle(MacIDEATheme.primaryText)
         .task {
+            iterm2Snapshot = MacITerm2ProfileReader.shared.loadDefaultProfile(forceRefresh: true)
             guard await model.activateTerminalModule(), !Task.isCancelled else { return }
             refreshShellChoices()
         }
@@ -133,6 +138,109 @@ struct TerminalSettingsView: View {
         .onChange(of: settings.terminalConfiguration.environment.count) { count in
             if environmentIDs.count != count { environmentIDs = (0..<count).map { _ in UUID() } }
         }
+    }
+
+    private var iterm2AndAppearanceSection: some View {
+        let layoutSelection = Binding<WorkbenchLayoutPreset>(
+            get: { settings.workbenchLayoutPreset },
+            set: { model.applyWorkbenchLayoutPreset($0) }
+        )
+        return section("Appearance & iTerm2 Alignment") {
+            row("Color scheme") {
+                MacIDEASettingsSelect(
+                    selection: $settings.terminalDisplayConfiguration.colorSource,
+                    options: TerminalDisplayConfiguration.ColorSource.allCases,
+                    width: 240,
+                    accessibilityLabel: "Terminal color scheme",
+                    title: \.title
+                )
+            }
+
+            row("Terminal dock layout") {
+                MacIDEASettingsSelect(
+                    selection: layoutSelection,
+                    options: WorkbenchLayoutPreset.allCases,
+                    width: 260,
+                    accessibilityLabel: "Terminal dock layout",
+                    title: \.title
+                )
+            }
+
+            MacIDEASettingsCheckbox(
+                isOn: $settings.terminalDisplayConfiguration.syncITerm2Typography,
+                title: "Sync font and size with iTerm2 default profile"
+            )
+            MacIDEASettingsCheckbox(
+                isOn: $settings.terminalDisplayConfiguration.useBrightBold,
+                title: "Use bright colors for bold text"
+            )
+            MacIDEASettingsCheckbox(
+                isOn: $settings.terminalDisplayConfiguration.drawPowerlineGlyphs,
+                title: "Enable Powerline and Nerd Font glyph fallback"
+            )
+
+            HStack(spacing: 10) {
+                Button("Import iTerm2 Default Profile") {
+                    importITerm2Profile()
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle())
+                .disabled(iterm2Snapshot == nil)
+
+                if let profile = iterm2Snapshot {
+                    let fontDetail = [
+                        profile.fontPostScriptName,
+                        profile.fontSize.map { "\(Int($0.rounded())) pt" }
+                    ].compactMap { $0 }.joined(separator: " ")
+                    Text(verbatim: fontDetail.isEmpty
+                         ? "iTerm2: \(profile.profileName)"
+                         : "iTerm2: \(profile.profileName) · \(fontDetail)")
+                        .font(MacIDEATheme.smallFont)
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                        .lineLimit(1)
+                } else {
+                    Text("iTerm2 preferences were not found; using active IDE color scheme.")
+                        .font(MacIDEATheme.smallFont)
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                }
+            }
+
+            if let feedback = iterm2Feedback {
+                Text(feedback)
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.success)
+            }
+        }
+    }
+
+    private func importITerm2Profile() {
+        guard let profile = MacITerm2ProfileReader.shared.loadDefaultProfile(forceRefresh: true) else {
+            iterm2Snapshot = nil
+            return
+        }
+        iterm2Snapshot = profile
+        var display = settings.terminalDisplayConfiguration
+        display.colorSource = .syncITerm2
+        display.useBrightBold = profile.useBrightBold
+        display.drawPowerlineGlyphs = profile.drawPowerlineGlyphs
+        display.optionAsMeta = profile.optionKeySendsMeta
+        if let fontName = profile.fontPostScriptName,
+           NSFont(name: fontName, size: CGFloat(profile.fontSize ?? display.fontSize)) != nil {
+            display.fontName = fontName
+        }
+        if let fontSize = profile.fontSize {
+            display.fontSize = fontSize
+        }
+        if let cursorShape = profile.cursorShape {
+            display.cursorShape = cursorShape
+        }
+        if let cursorBlink = profile.cursorBlink {
+            display.cursorBlink = cursorBlink
+        }
+        if let scrollback = profile.scrollbackLines {
+            display.scrollback = scrollback
+        }
+        settings.terminalDisplayConfiguration = display
+        iterm2Feedback = "Imported iTerm2 profile \"\(profile.profileName)\"."
     }
 
     private var shellOptions: [String] {

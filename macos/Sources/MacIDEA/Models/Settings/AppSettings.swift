@@ -14,6 +14,7 @@ final class AppSettings: ObservableObject {
         static let preferredDarkUITheme = "settings.preferredDarkUITheme"
         static let editorColorSchemeID = "settings.editorColorSchemeID"
         static let importedEditorColorSchemes = "settings.importedEditorColorSchemes"
+        static let workbenchLayoutPreset = "settings.workbenchLayoutPreset"
         static let language = "settings.language"
         static let dismissedChinesePackPrompt = "settings.dismissedChinesePackPrompt"
         static let editorFontSize = "settings.editorFontSize"
@@ -122,6 +123,9 @@ final class AppSettings: ObservableObject {
         }
     }
     @Published private(set) var themeRevision: UInt64 = 0
+    @Published var workbenchLayoutPreset: WorkbenchLayoutPreset {
+        didSet { defaults.set(workbenchLayoutPreset.rawValue, forKey: Key.workbenchLayoutPreset) }
+    }
     @Published var language: AppLanguage {
         didSet {
             guard !isSyncingLanguageSelection else { return }
@@ -273,6 +277,9 @@ final class AppSettings: ObservableObject {
         } else {
             importedEditorColorSchemes = []
         }
+        workbenchLayoutPreset = WorkbenchLayoutPreset(
+            rawValue: defaults.string(forKey: Key.workbenchLayoutPreset) ?? ""
+        ) ?? .aiCodingRightTerminal
         let savedLanguageRaw = defaults.string(forKey: Key.language) ?? AppLanguage.english.rawValue
         let normalizedLanguageID = savedLanguageRaw.isEmpty ? AppLanguage.english.rawValue : savedLanguageRaw
         language = AppLanguage(rawValue: normalizedLanguageID) ?? .english
@@ -518,6 +525,7 @@ final class AppSettings: ObservableObject {
         colorTheme = .macidea
         themePreference = .dark
         editorColorSchemeID = EditorColorSchemeRegistry.followUIThemeID
+        workbenchLayoutPreset = .aiCodingRightTerminal
         language = .english
         editorFontSize = 13
         editorSoftWrapEnabled = false
@@ -1080,6 +1088,27 @@ enum AppThemePreference: String, CaseIterable, Identifiable {
         case .system: "System"
         case .light: "Light"
         case .dark: "Dark"
+        }
+    }
+}
+
+enum WorkbenchLayoutPreset: String, CaseIterable, Identifiable {
+    case aiCodingRightTerminal
+    case classicBottomTerminal
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .aiCodingRightTerminal: "AI Coding (Right Terminal)"
+        case .classicBottomTerminal: "Classic GoLand (Bottom Terminal)"
+        }
+    }
+
+    var terminalDefaultZone: WorkbenchDockZone {
+        switch self {
+        case .aiCodingRightTerminal: .rightBottom
+        case .classicBottomTerminal: .bottomLeft
         }
     }
 }

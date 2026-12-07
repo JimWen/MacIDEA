@@ -174,7 +174,21 @@ struct QuickSwitchSchemeView: View {
                     model.dismissQuickSwitchScheme()
                 },
                 SwitchRow(
-                    id: "reset-layout", number: 4, title: "Reset Default Layout",
+                    id: "layout-preset", number: 4,
+                    title: settings.workbenchLayoutPreset == .aiCodingRightTerminal
+                        ? "Switch to Classic Bottom Terminal"
+                        : "Switch to AI Right Terminal",
+                    subtitle: settings.workbenchLayoutPreset == .aiCodingRightTerminal ? "Right" : "Bottom",
+                    isActive: false, hasSubmenu: false, onPreview: nil
+                ) {
+                    let next: WorkbenchLayoutPreset = settings.workbenchLayoutPreset == .aiCodingRightTerminal
+                        ? .classicBottomTerminal
+                        : .aiCodingRightTerminal
+                    model.applyWorkbenchLayoutPreset(next)
+                    model.dismissQuickSwitchScheme()
+                },
+                SwitchRow(
+                    id: "reset-layout", number: 5, title: "Reset Default Layout",
                     subtitle: nil, isActive: false, hasSubmenu: false, onPreview: nil
                 ) {
                     model.resetWorkbenchLayout()

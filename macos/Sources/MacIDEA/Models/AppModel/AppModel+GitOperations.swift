@@ -36,7 +36,7 @@ extension AppModel {
         if gitFeature.gitRepositoryRoot?.standardizedFileURL != repositoryRoot.standardizedFileURL {
             await gitFeature.selectRepository(repositoryRoot)
         }
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false
@@ -150,7 +150,7 @@ extension AppModel {
 
     func showGitWorktreesTab() async {
         guard let gitFeature = await activateGitModule() else { return }
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false
@@ -497,7 +497,7 @@ extension AppModel {
         isGitLogVisible.toggle()
         if isGitLogVisible {
             isTestsVisible = false
-            isTerminalVisible = false
+            hideBottomDockedTerminalIfNeeded()
             isReferencesVisible = false
             isProblemsVisible = false
             isRunVisible = false
@@ -569,7 +569,7 @@ extension AppModel {
         guard let gitFeature = await activateGitModule(),
               gitFeature.gitRepositoryRoot != nil,
               !hash.allSatisfy({ $0 == "0" }) else { return }
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false

@@ -9,6 +9,8 @@ import MacIDEATerminalModule
 final class MacIDEATerminalView: SwiftTerm.TerminalView {
     private var showsWorkbenchBackground = false
     private weak var metalActivationFailedWindow: NSWindow?
+    var colorSource: TerminalDisplayConfiguration.ColorSource = .followIDETheme
+    var iterm2ProfileReader: MacITerm2ProfileReader = .shared
     var copyOnSelect = false {
         didSet { if !copyOnSelect { selectionGesture = nil } }
     }
@@ -32,12 +34,27 @@ final class MacIDEATerminalView: SwiftTerm.TerminalView {
         self.linkActivation = linkActivation
         super.init(frame: frameRect)
         configureRendererPolicy()
+        observeThemeChanges()
     }
 
     required init?(coder: NSCoder) {
         linkActivation = MacTerminalLinkActivation()
         super.init(coder: coder)
         configureRendererPolicy()
+        observeThemeChanges()
+    }
+
+    private func observeThemeChanges() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleThemeDidChange),
+            name: .macideaThemeDidChange,
+            object: nil
+        )
+    }
+
+    @objc private func handleThemeDidChange() {
+        applyThemeColors()
     }
 
     override func viewDidMoveToWindow() {
@@ -224,18 +241,44 @@ final class MacIDEATerminalView: SwiftTerm.TerminalView {
 
     func applyThemeColors() {
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        nativeBackgroundColor = MacIDEATheme.nsColor(.editor, isDark: isDark)
-            .withAlphaComponent(showsWorkbenchBackground ? 0 : 1)
-        nativeForegroundColor = isDark
-            ? NSColor(srgbRed: 0.86, green: 0.87, blue: 0.89, alpha: 1)
-            : NSColor(srgbRed: 0.15, green: 0.16, blue: 0.18, alpha: 1)
-        caretColor = isDark
-            ? NSColor(srgbRed: 0.35, green: 0.67, blue: 0.98, alpha: 1)
-            : NSColor(srgbRed: 0.18, green: 0.43, blue: 0.79, alpha: 1)
-        selectedTextBackgroundColor = isDark
-            ? NSColor(srgbRed: 0.16, green: 0.31, blue: 0.48, alpha: 1)
-            : NSColor(srgbRed: 0.69, green: 0.82, blue: 0.98, alpha: 1)
+        let resolvedPalette = resolvedANSIPalette(isDark: isDark)
+
+        let bgBase = NSColor.fromHex(resolvedPalette.background) ?? MacIDEATheme.nsColor(.editor, isDark: isDark)
+        let fgBase = NSColor.fromHex(resolvedPalette.foreground) ?? MacIDEATheme.nsColor(.primaryText, isDark: isDark)
+        let cursorBase = NSColor.fromHex(resolvedPalette.cursor) ?? MacIDEATheme.nsColor(.accent, isDark: isDark)
+        let selBgBase = NSColor.fromHex(resolvedPalette.selectionBackground)
+            ?? MacIDEATheme.nsColor(.selection, isDark: isDark)
+        let selFgBase = NSColor.fromHex(resolvedPalette.selectionForeground)
+            ?? (isDark ? NSColor.white : fgBase)
+
+        nativeBackgroundColor = bgBase.withAlphaComponent(showsWorkbenchBackground ? 0 : 1)
+        nativeForegroundColor = fgBase
+        caretColor = cursorBase
+        selectedTextBackgroundColor = selBgBase
+        selectedTextForegroundColor = selFgBase
+
+        let swiftTermColors = (0..<16).compactMap { index -> SwiftTerm.Color? in
+            let hex = resolvedPalette.colorHex(ansiIndex: index)
+            guard let nsColor = NSColor.fromHex(hex)?.usingColorSpace(.sRGB) else { return nil }
+            return SwiftTerm.Color(
+                red: UInt16((min(max(nsColor.redComponent, 0), 1) * 65535).rounded()),
+                green: UInt16((min(max(nsColor.greenComponent, 0), 1) * 65535).rounded()),
+                blue: UInt16((min(max(nsColor.blueComponent, 0), 1) * 65535).rounded())
+            )
+        }
+        if swiftTermColors.count == 16 {
+            installColors(swiftTermColors)
+        }
         needsDisplay = true
+        invalidateCursorSurface()
+    }
+
+    func resolvedANSIPalette(isDark: Bool) -> ANSIColorPalette {
+        if colorSource == .syncITerm2,
+           let profile = iterm2ProfileReader.loadDefaultProfile() {
+            return profile.palette(isDark: isDark)
+        }
+        return AppThemeRuntime.shared.resolvedEditorColorScheme(isDark: isDark).ansi
     }
 
     func setWorkbenchBackgroundVisible(_ isVisible: Bool) {
@@ -327,6 +370,7 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
     private var cancelActivationTimeout: (() -> Void)?
     private let virtualEnvironmentProbe: MacTerminalVirtualEnvironmentProbe
     private let inheritedEnvironment: () -> [String: String]
+    private let loginShellEnvironment: () -> [String: String]
     private let scheduleActivationTimeout: (@escaping @MainActor @Sendable () -> Void) -> () -> Void
     private struct VirtualEnvironmentActivation {
         let nonce: String
@@ -341,12 +385,16 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
         let size: Double
         let fallbacks: [String]
         let spacing: Double
+        let syncITerm2Typography: Bool
+        let drawPowerlineGlyphs: Bool
 
         init(_ configuration: TerminalDisplayConfiguration) {
             name = configuration.fontName
             size = configuration.fontSize
             fallbacks = configuration.fallbackFontNames
             spacing = configuration.lineSpacing
+            syncITerm2Typography = configuration.syncITerm2Typography
+            drawPowerlineGlyphs = configuration.drawPowerlineGlyphs
         }
     }
     private var appliedTypography: Typography?
@@ -375,9 +423,11 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
     init(linkActivation: MacTerminalLinkActivation,
          virtualEnvironmentProbe: MacTerminalVirtualEnvironmentProbe? = nil,
          inheritedEnvironment: @escaping () -> [String: String] = { ProcessInfo.processInfo.environment },
+         loginShellEnvironment: @escaping () -> [String: String] = { MacLoginShellEnvironmentCache.shared.cachedEnvironment() },
          scheduleActivationTimeout: ((@escaping @MainActor @Sendable () -> Void) -> () -> Void)? = nil) {
         self.virtualEnvironmentProbe = virtualEnvironmentProbe ?? .shared
         self.inheritedEnvironment = inheritedEnvironment
+        self.loginShellEnvironment = loginShellEnvironment
         self.scheduleActivationTimeout = scheduleActivationTimeout ?? { action in
             let item = DispatchWorkItem { MainActor.assumeIsolated { action() } }
             DispatchQueue.main.asyncAfter(deadline: .now() + MacTerminalShellIntegration.acknowledgmentTimeout, execute: item)
@@ -448,6 +498,13 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
         view.optionAsMetaKey = configuration.optionAsMeta
         view.copyOnSelect = configuration.copyOnSelect
         view.keepSelectionOnCopy = configuration.keepSelectionOnCopy
+        let colorNeedsRefresh = view.colorSource != configuration.colorSource
+            || view.useBrightColors != configuration.useBrightBold
+        view.colorSource = configuration.colorSource
+        view.useBrightColors = configuration.useBrightBold
+        if colorNeedsRefresh {
+            view.applyThemeColors()
+        }
         let reporting: LinkReporting
         switch configuration.linkDetection {
         case .automatic: reporting = .implicit
@@ -478,9 +535,15 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
         if let error = configuration.typographyValidationMessage { return [error] }
         let typography = Typography(configuration)
         guard appliedTypography != typography else { return [] }
-        let size = CGFloat(configuration.fontSize)
+        var size = CGFloat(configuration.fontSize)
         let base: NSFont
-        if let name = configuration.fontName {
+        if configuration.syncITerm2Typography,
+           let itermProfile = view.iterm2ProfileReader.loadDefaultProfile(),
+           let itermFontName = itermProfile.fontPostScriptName,
+           let resolved = NSFont(name: itermFontName, size: CGFloat(itermProfile.fontSize ?? configuration.fontSize)) {
+            size = CGFloat(itermProfile.fontSize ?? configuration.fontSize)
+            base = resolved
+        } else if let name = configuration.fontName {
             guard let resolved = NSFont(name: name, size: size), resolved.fontName == name else {
                 return ["Terminal font settings were not applied because a font is unavailable. Choose installed fonts and retry."]
             }
@@ -494,6 +557,23 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
                 return ["Terminal font settings were not applied because a font is unavailable. Choose installed fonts and retry."]
             }
             fallbackDescriptors.append(font.fontDescriptor)
+        }
+        if configuration.drawPowerlineGlyphs, configuration.fallbackFontNames.isEmpty {
+            let powerlineCandidates = [
+                "MesloLGS NF",
+                "MesloLGS Nerd Font Mono",
+                "JetBrainsMono Nerd Font Mono",
+                "Symbols Nerd Font Mono",
+                "Hack Nerd Font Mono",
+                "FiraCode Nerd Font Mono"
+            ]
+            for candidate in powerlineCandidates where candidate != base.fontName
+                && !configuration.fallbackFontNames.contains(candidate) {
+                if let fallbackFont = NSFont(name: candidate, size: size) {
+                    fallbackDescriptors.append(fallbackFont.fontDescriptor)
+                    break
+                }
+            }
         }
         let descriptor = fallbackDescriptors.isEmpty ? base.fontDescriptor
             : base.fontDescriptor.addingAttributes([.cascadeList: fallbackDescriptors])
@@ -513,7 +593,41 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
     }
 
     func defaultEnvironment() -> [String: String] {
-        inheritedEnvironment()
+        var resolved = inheritedEnvironment()
+        for (key, value) in loginShellEnvironment() {
+            guard !value.isEmpty else { continue }
+            if key == "PATH" {
+                resolved["PATH"] = Self.mergeColonSeparatedPath(primary: resolved["PATH"], secondary: value)
+            } else if resolved[key]?.isEmpty ?? true {
+                resolved[key] = value
+            }
+        }
+        let hasLocale = !(resolved["LANG"] ?? "").isEmpty
+            || !(resolved["LC_ALL"] ?? "").isEmpty
+            || !(resolved["LC_CTYPE"] ?? "").isEmpty
+        if !hasLocale {
+            resolved["LANG"] = "en_US.UTF-8"
+        }
+        if (resolved["COLORTERM"] ?? "").isEmpty {
+            resolved["COLORTERM"] = "truecolor"
+        }
+        if (resolved["TERM_PROGRAM"] ?? "").isEmpty {
+            resolved["TERM_PROGRAM"] = "MacIDEA"
+        }
+        return resolved
+    }
+
+    private static func mergeColonSeparatedPath(primary: String?, secondary: String) -> String {
+        var seen: Set<String> = []
+        var merged: [String] = []
+        for source in [primary ?? "", secondary] {
+            for entry in source.split(separator: ":").map(String.init) where !entry.isEmpty {
+                if seen.insert(entry).inserted {
+                    merged.append(entry)
+                }
+            }
+        }
+        return merged.joined(separator: ":")
     }
 
     func prepareShellLaunch(

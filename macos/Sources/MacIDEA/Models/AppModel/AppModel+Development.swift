@@ -84,7 +84,7 @@ extension AppModel {
         isRunVisible = true
         isTestsVisible = false
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isDebugVisible = false
@@ -132,7 +132,7 @@ extension AppModel {
         guard isProblemsVisible else { return }
         isTestsVisible = false
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isRunVisible = false
         isDebugVisible = false
@@ -1003,7 +1003,7 @@ extension AppModel {
         }
         isTestsVisible = false
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false
@@ -1172,7 +1172,7 @@ extension AppModel {
             return
         }
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false
@@ -1274,7 +1274,7 @@ extension AppModel {
         }
         isTestsVisible = true
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false
@@ -1938,7 +1938,7 @@ extension AppModel {
     private func showDebugToolWindow() {
         isDebugVisible = true
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isReferencesVisible = false
         isProblemsVisible = false
         isRunVisible = false
@@ -2481,7 +2481,7 @@ extension AppModel {
 
     func presentLanguageNavigationResults(_ kind: LanguageNavigationResultKind) {
         isGitLogVisible = false
-        isTerminalVisible = false
+        hideBottomDockedTerminalIfNeeded()
         isProblemsVisible = false
         isRunVisible = false
         isReferencesVisible = kind != .implementations

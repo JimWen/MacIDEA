@@ -347,6 +347,22 @@ struct SettingsView: View {
 
                 Divider().padding(.vertical, 2)
 
+                let layoutSelection = Binding<WorkbenchLayoutPreset>(
+                    get: { settings.workbenchLayoutPreset },
+                    set: { model.applyWorkbenchLayoutPreset($0) }
+                )
+                row("Workspace layout") {
+                    MacIDEASettingsSelect(
+                        selection: layoutSelection,
+                        options: WorkbenchLayoutPreset.allCases,
+                        width: 260,
+                        accessibilityLabel: "Workspace layout",
+                        title: \WorkbenchLayoutPreset.title
+                    )
+                }
+
+                Divider().padding(.vertical, 2)
+
                 Text("Workbench background")
                     .font(.system(size: 11.5, weight: .medium))
 

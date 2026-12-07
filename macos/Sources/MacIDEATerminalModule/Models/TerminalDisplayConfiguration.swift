@@ -13,6 +13,17 @@ public struct TerminalDisplayConfiguration: Codable, Equatable, Sendable {
     public enum CursorShape: String, Codable, CaseIterable, Sendable { case block, underline, bar }
     public enum LinkDetection: String, Codable, CaseIterable, Sendable { case automatic, explicit, disabled }
     public enum LinkModifier: String, Codable, CaseIterable, Sendable { case command, none }
+    public enum ColorSource: String, Codable, CaseIterable, Sendable {
+        case followIDETheme
+        case syncITerm2
+
+        public var title: String {
+            switch self {
+            case .followIDETheme: "Follow IDE Theme"
+            case .syncITerm2: "Sync with iTerm2 Profile"
+            }
+        }
+    }
 
     /// A PostScript identifier; nil uses the platform's preferred terminal font.
     public var fontName: String?
@@ -28,6 +39,10 @@ public struct TerminalDisplayConfiguration: Codable, Equatable, Sendable {
     public var keepSelectionOnCopy: Bool = true
     public var linkDetection: LinkDetection = .automatic
     public var linkModifier: LinkModifier = .command
+    public var colorSource: ColorSource = .followIDETheme
+    public var syncITerm2Typography: Bool = false
+    public var useBrightBold: Bool = true
+    public var drawPowerlineGlyphs: Bool = true
 
     public init() {}
 
@@ -35,6 +50,7 @@ public struct TerminalDisplayConfiguration: Codable, Equatable, Sendable {
         case fontName, fontSize, fallbackFontNames, lineSpacing
         case scrollback, cursorShape, cursorBlink, optionAsMeta, scrollSensitivity
         case copyOnSelect, keepSelectionOnCopy, linkDetection, linkModifier
+        case colorSource, syncITerm2Typography, useBrightBold, drawPowerlineGlyphs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -52,6 +68,10 @@ public struct TerminalDisplayConfiguration: Codable, Equatable, Sendable {
         keepSelectionOnCopy = try values.decodeIfPresent(Bool.self, forKey: .keepSelectionOnCopy) ?? true
         linkDetection = try values.decodeIfPresent(LinkDetection.self, forKey: .linkDetection) ?? .automatic
         linkModifier = try values.decodeIfPresent(LinkModifier.self, forKey: .linkModifier) ?? .command
+        colorSource = try values.decodeIfPresent(ColorSource.self, forKey: .colorSource) ?? .followIDETheme
+        syncITerm2Typography = try values.decodeIfPresent(Bool.self, forKey: .syncITerm2Typography) ?? false
+        useBrightBold = try values.decodeIfPresent(Bool.self, forKey: .useBrightBold) ?? true
+        drawPowerlineGlyphs = try values.decodeIfPresent(Bool.self, forKey: .drawPowerlineGlyphs) ?? true
     }
 
     public var validationMessage: String? {

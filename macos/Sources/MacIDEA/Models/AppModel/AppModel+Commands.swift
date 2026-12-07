@@ -158,7 +158,7 @@ extension AppModel {
         if isDockedToolOpen(.find, defaultZone: .leftTop) { result.selected.insert(.find) }
         if isDockedToolOpen(.database, defaultZone: .leftTop) { result.selected.insert(.database) }
         if isDockedToolOpen(.git, defaultZone: .bottomLeft) { result.selected.insert(.git) }
-        if isDockedToolOpen(.terminal, defaultZone: .bottomLeft) { result.selected.insert(.terminal) }
+        if isDockedToolOpen(.terminal, defaultZone: terminalDefaultDockZone) { result.selected.insert(.terminal) }
         if isDockedToolOpen(.run, defaultZone: .bottomLeft) { result.selected.insert(.run) }
         if isDockedToolOpen(.debug, defaultZone: .bottomLeft) { result.selected.insert(.debug) }
         if isDockedToolOpen(.tests, defaultZone: .bottomLeft) { result.selected.insert(.tests) }

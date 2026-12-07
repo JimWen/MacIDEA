@@ -99,7 +99,7 @@ enum MacIDEAActionRegistry {
                 model.toggleDockedTool(.database, defaultZone: .leftTop) { model.toggleSidebar(.database) }
             },
             action("toggle-terminal", model: model) {
-                model.toggleDockedTool(.terminal, defaultZone: .bottomLeft) { model.toggleTerminal() }
+                model.toggleDockedTool(.terminal, defaultZone: model.terminalDefaultDockZone) { model.toggleTerminal() }
             },
             action("toggle-problems", model: model) {
                 model.toggleDockedTool(.problems, defaultZone: .bottomLeft) { model.toggleProblems() }

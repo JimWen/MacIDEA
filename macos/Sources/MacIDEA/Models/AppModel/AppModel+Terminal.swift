@@ -47,12 +47,14 @@ extension AppModel {
             return
         }
         platformUI.beginFocusHandoff(to: .terminal)
-        isTestsVisible = false
-        isGitLogVisible = false
-        isReferencesVisible = false
-        isProblemsVisible = false
-        isRunVisible = false
-        isDebugVisible = false
+        if terminalActiveDockZone == .bottomLeft {
+            isTestsVisible = false
+            isGitLogVisible = false
+            isReferencesVisible = false
+            isProblemsVisible = false
+            isRunVisible = false
+            isDebugVisible = false
+        }
         if terminalCapability == nil || activeTerminalSession == nil {
             _ = createTerminalSession()
         } else {
@@ -126,7 +128,39 @@ extension AppModel {
             ? normalized
             : normalized.deletingLastPathComponent()
         platformUI.beginFocusHandoff(to: .terminal)
+        revealTerminalDockZone()
         _ = createTerminalSession(workingDirectory: targetDirectory)
+    }
+
+    private func revealTerminalDockZone() {
+        let defaultZone = terminalDefaultDockZone
+        let currentZone = terminalActiveDockZone
+        if currentZone == defaultZone {
+            if workbenchDockFeature.activeCustomTool(in: currentZone) != nil {
+                workbenchDockFeature.setActiveCustomTool(nil, in: currentZone)
+            }
+            isTerminalVisible = true
+        } else {
+            workbenchDockFeature.setActiveCustomTool(.terminal, in: currentZone)
+            if !currentZone.isSecondary {
+                if currentZone == .leftTop { isSidebarVisible = false }
+                else if currentZone == .rightTop {
+                    if isAIAgentToolWindowSelected { toggleAIAgent() }
+                    if isHTTPClientToolWindowSelected { toggleHTTPClient() }
+                    if isGoToolWindowSelected { toggleGoProject() }
+                    if isCargoToolWindowSelected { toggleCargoProject() }
+                }
+            }
+            scheduleObjectWillChangeRelay()
+        }
+        if currentZone == .bottomLeft {
+            isTestsVisible = false
+            isGitLogVisible = false
+            isReferencesVisible = false
+            isProblemsVisible = false
+            isRunVisible = false
+            isDebugVisible = false
+        }
     }
 
     private func createTerminalSession(
@@ -137,13 +171,7 @@ extension AppModel {
         let session = feature.createSession(configuration: configuration, context: context)
         configureInteractiveTerminalSession(session)
         terminalPlacementFeature.registerSession(session.id)
-        isTerminalVisible = true
-        isTestsVisible = false
-        isGitLogVisible = false
-        isReferencesVisible = false
-        isProblemsVisible = false
-        isRunVisible = false
-        isDebugVisible = false
+        revealTerminalDockZone()
         return session
     }
 
@@ -448,6 +476,7 @@ extension AppModel {
         terminalPlacementFeature.removeSession(session.id)
         terminalFeature?.closeSession(session)
         if terminalSessions.isEmpty {
+            closeDockedTool(.terminal, defaultZone: terminalDefaultDockZone)
             isTerminalVisible = false
             try? services.moduleRuntime.markIdle(.terminal)
         }

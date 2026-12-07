@@ -113,7 +113,7 @@ struct TerminalView: View {
             .help("Terminal actions")
 
             Button {
-                model.isTerminalVisible = false
+                model.closeDockedTool(.terminal, defaultZone: model.terminalDefaultDockZone)
             } label: {
                 Image(systemName: "minus")
             }

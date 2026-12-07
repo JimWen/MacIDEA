@@ -143,6 +143,7 @@ struct JavaTestDebugLaunchServiceTests {
             ).services
         )
         let resultServer = TestJavaTestResultServer(port: 43_128)
+        model.settings.workbenchLayoutPreset = .classicBottomTerminal
         model.javaTestWorkflowState.resultServer = resultServer
         model.isTerminalVisible = true
 

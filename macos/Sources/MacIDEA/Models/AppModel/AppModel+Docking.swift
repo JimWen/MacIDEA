@@ -2,6 +2,67 @@ import Foundation
 
 @MainActor
 extension AppModel {
+    var terminalDefaultDockZone: WorkbenchDockZone {
+        settings.workbenchLayoutPreset.terminalDefaultZone
+    }
+
+    var terminalActiveDockZone: WorkbenchDockZone {
+        dockZone(for: .terminal, defaultZone: terminalDefaultDockZone)
+    }
+
+    func applyWorkbenchLayoutPreset(_ preset: WorkbenchLayoutPreset) {
+        let wasTerminalOpen = isDockedToolOpen(.terminal, defaultZone: terminalDefaultDockZone)
+        settings.workbenchLayoutPreset = preset
+        let nextDefaultZone = preset.terminalDefaultZone
+
+        // Always normalize any custom relocation override and custom active slot for Terminal
+        // so switching into a preset whose default zone matches the previous custom slot never
+        // leaves a stale custom slot stuck open while `isTerminalVisible` stays false.
+        workbenchDockFeature.moveTool(
+            .terminal,
+            to: nextDefaultZone,
+            defaultZone: nextDefaultZone,
+            activateInTarget: false
+        )
+        isTerminalVisible = wasTerminalOpen
+        if wasTerminalOpen, nextDefaultZone == .bottomLeft {
+            isTestsVisible = false
+            isGitLogVisible = false
+            isReferencesVisible = false
+            isProblemsVisible = false
+            isRunVisible = false
+            isDebugVisible = false
+        }
+        scheduleObjectWillChangeRelay()
+    }
+
+    func hideBottomDockedTerminalIfNeeded() {
+        if terminalActiveDockZone == .bottomLeft {
+            closeDockedTool(.terminal, defaultZone: terminalDefaultDockZone)
+        }
+    }
+
+    func openDockedTool(_ toolID: WorkbenchToolID, defaultZone: WorkbenchDockZone) {
+        let currentZone = workbenchDockFeature.zone(for: toolID, defaultZone: defaultZone)
+        if currentZone == defaultZone {
+            if workbenchDockFeature.activeCustomTool(in: currentZone) != nil {
+                workbenchDockFeature.setActiveCustomTool(nil, in: currentZone)
+            }
+            if !isDefaultDockedToolOpen(toolID) {
+                setDefaultDockedToolOpen(toolID, visible: true)
+            }
+        } else {
+            if workbenchDockFeature.activeCustomTool(in: currentZone) != toolID {
+                workbenchDockFeature.setActiveCustomTool(toolID, in: currentZone)
+            }
+            if !currentZone.isSecondary {
+                clearDefaultToolsInPrimaryZone(currentZone)
+            }
+            activateBackingModuleIfNeeded(for: toolID)
+            scheduleObjectWillChangeRelay()
+        }
+    }
+
     func dockZone(for toolID: WorkbenchToolID, defaultZone: WorkbenchDockZone) -> WorkbenchDockZone {
         workbenchDockFeature.zone(for: toolID, defaultZone: defaultZone)
     }
@@ -61,7 +122,18 @@ extension AppModel {
                 if !currentZone.isSecondary {
                     clearDefaultToolsInPrimaryZone(currentZone)
                 }
-                activateBackingModuleIfNeeded(for: toolID)
+                if toolID == .terminal {
+                    platformUI.beginFocusHandoff(to: .terminal)
+                    if terminalCapability == nil || activeTerminalSession == nil {
+                        _ = createTerminalSession()
+                    } else {
+                        activeTerminalSession?.focus()
+                    }
+                } else {
+                    activateBackingModuleIfNeeded(for: toolID)
+                }
+            } else if toolID == .terminal {
+                platformUI.cancelFocusHandoff(for: .terminal)
             }
             scheduleObjectWillChangeRelay()
         }
@@ -73,6 +145,9 @@ extension AppModel {
             setDefaultDockedToolOpen(toolID, visible: false)
         } else if workbenchDockFeature.activeCustomTool(in: currentZone) == toolID {
             workbenchDockFeature.setActiveCustomTool(nil, in: currentZone)
+            if toolID == .terminal {
+                platformUI.cancelFocusHandoff(for: .terminal)
+            }
             scheduleObjectWillChangeRelay()
         }
     }
@@ -154,7 +229,9 @@ extension AppModel {
             isSidebarVisible = false
         case .bottomLeft:
             isGitLogVisible = false
-            isTerminalVisible = false
+            if terminalActiveDockZone == .bottomLeft {
+                isTerminalVisible = false
+            }
             isRunVisible = false
             isDebugVisible = false
             isProblemsVisible = false
