@@ -318,8 +318,6 @@ struct MacIDEADataTableView: NSViewRepresentable {
         var onDidScrollToColumn: (() -> Void)?
         var contextMenuProvider: ((Int, Int?) -> [MacIDEADataTableContextAction])?
 
-        /// Retained action closures for the currently presented right-click menu.
-        private var pendingMenuActions: [Int: () -> Void] = [:]
         private var isSynchronizingSelection = false
         private var hasSampledRowWidths = false
 
@@ -748,9 +746,9 @@ struct MacIDEADataTableView: NSViewRepresentable {
             return pasteboard.setString(tsv, forType: .string)
         }
 
-        func buildContextMenu(forRow row: Int, visualColumn: Int) -> NSMenu? {
+        func contextMenuItems(forRow row: Int, visualColumn: Int) -> [MacIDEAContextMenuItem] {
             guard rows.indices.contains(row),
-                  let provider = contextMenuProvider else { return nil }
+                  let provider = contextMenuProvider else { return [] }
             let dataColIdx: Int?
             if let tableView, tableView.tableColumns.indices.contains(visualColumn) {
                 dataColIdx = MacIDEADataTableMetrics.dataColumnIndex(
@@ -760,34 +758,17 @@ struct MacIDEADataTableView: NSViewRepresentable {
                 dataColIdx = nil
             }
             let actions = provider(row, dataColIdx)
-            guard !actions.isEmpty else { return nil }
-
-            let menu = NSMenu()
-            menu.autoenablesItems = false
-            pendingMenuActions.removeAll()
-            for (tag, itemSpec) in actions.enumerated() {
+            guard !actions.isEmpty else { return [] }
+            return actions.map { itemSpec in
                 if itemSpec.isSeparator {
-                    menu.addItem(.separator())
-                    continue
+                    return .separator
                 }
-                let menuItem = NSMenuItem(
-                    title: itemSpec.title,
-                    action: #selector(handleContextMenuAction(_:)),
-                    keyEquivalent: ""
+                return .action(
+                    itemSpec.title,
+                    isEnabled: itemSpec.isEnabled,
+                    action: itemSpec.action ?? {}
                 )
-                menuItem.target = self
-                menuItem.tag = tag
-                menuItem.isEnabled = itemSpec.isEnabled
-                if let action = itemSpec.action {
-                    pendingMenuActions[tag] = action
-                }
-                menu.addItem(menuItem)
             }
-            return menu
-        }
-
-        @objc private func handleContextMenuAction(_ sender: NSMenuItem) {
-            pendingMenuActions[sender.tag]?()
         }
     }
 }
@@ -843,7 +824,18 @@ final class MacIDEANativeDataTableView: NSTableView {
         if !isRowSelected(row) {
             selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
-        return coordinator?.buildContextMenu(forRow: row, visualColumn: col) ?? super.menu(for: event)
+        guard let items = coordinator?.contextMenuItems(forRow: row, visualColumn: col),
+              !items.isEmpty,
+              let window else {
+            return super.menu(for: event)
+        }
+        MacIDEAContextMenuPresenter.shared.show(
+            items: items,
+            at: window.convertPoint(toScreen: event.locationInWindow),
+            appearance: effectiveAppearance,
+            locale: Locale.current
+        )
+        return nil
     }
 }
 

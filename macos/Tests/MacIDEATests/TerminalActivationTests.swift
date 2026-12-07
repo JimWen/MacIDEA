@@ -89,10 +89,16 @@ struct TerminalActivationTests {
             }
 
             fixture.module.release.open()
-            // Capability binding occurs after the gate and before the caller's
-            // synchronous identity guard. Observing the following publication
-            // therefore proves that the stale request has reached that guard.
-            try #require(await fixture.awaitTerminalBinding(), "The stale activation did not finish")
+            // Wait until the gated activation leaves its suspension point.
+            // Because `ModuleRuntime.shutdown(_:)` advanced the module generation
+            // on project switch, the kernel rejects and shuts down the stale
+            // activation before any capability can bind to `AppModel`.
+            try #require(await fixture.module.finished.waitUntilOpen(), "The stale activation did not finish")
+            let settled = await awaitChange(on: fixture.model, timeout: .seconds(2)) {
+                (try? fixture.runtime.snapshot(for: .terminal).state) == .inactive
+            }
+            #expect(settled)
+            #expect(fixture.model.terminalFeature == nil)
             #expect(fixture.module.transports.isEmpty)
             #expect(fixture.model.terminalSessions.isEmpty)
             #expect(fixture.model.workspaceURL == nextRoot.standardizedFileURL)
@@ -180,7 +186,8 @@ private final class TerminalActivationFixture {
         module.release.open()
         if module.entered.isOpen {
             #expect(await module.finished.waitUntilOpen(), "Activation did not leave its gate during cleanup")
-            if !module.didTimeOut {
+            if !module.didTimeOut,
+               (try? runtime.snapshot(for: .terminal).state) == .active {
                 #expect(await awaitTerminalBinding(), "AppModel did not consume the completed activation")
             }
         }
