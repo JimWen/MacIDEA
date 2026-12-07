@@ -3,7 +3,7 @@
 
   <h1>MacIDEA</h1>
 
-  <p><strong>面向 AI Agent 协作的 macOS 原生轻量高性能 IDE（优先 Go / Rust / Python，后续扩展 Web）</strong></p>
+  <p><strong>面向 AI Agent 协作的 macOS 原生轻量高性能 IDE（Go / Rust / Python / Web 全栈插件）</strong></p>
 
   <p>
     <a href="./README.md"><strong>English</strong></a> ·
@@ -55,12 +55,12 @@
 
 | 能力域 | MacIDEA 已落地核心能力 |
 | --- | --- |
-| **原生编辑器、Markdown 与大文件** | 原生 `NSTextView` + 内存预算 Warm Tab Pool（16 标签 / 128 MiB）、三级大文件引擎（标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB Rust `memmap2`+`ropey`+`memchr` 虚拟化视图）、UTF-16 代理对与 IME 组字安全、单趟词法 + LSP `semanticTokens`、`comrak` + `syntect`/`two-face` 可拖拽 Markdown 预览，以及 JSON/JSONC/JSONL/YAML/XML/TOML 离线折叠/校验/格式化/路径复制/格式转换 |
-| **AI Agent 协作工作台** | 按需模块 `MacIDEAAIAgentModule`（`⌘⇧L`），支持 Antigravity CLI ACP / Codex / Claude Code / Direct HTTP、原生流式 Markdown、Plan 提案、Worktree 隔离、检查点回滚、内联 Diff 审查与 AI Commit |
-| **官方插件生态（18 个官方包）** | 4 个独立签名原生包（`GoSupport` / `RustSupport` / `PythonSupport` 及 Postman 级 `HTTPSupport` + `macidea-http-sidecar`）+ 14 个零代码声明式包（13 个拆分后的独立语言语法包 + 简体中文语言包 `dev.macidea.plugin.langpack-zh-hans` 零重启热切换；宿主纯英文默认） |
-| **GoLand 级导航、重构与停靠布局** | 默认轻量模式 + 按需 Precision LSP、对齐 GoLand 空编辑器 6 项高频入口与弹窗（`⌘O` 转到类型、`⇧⌘O` 转到文件、`⌘E` 最近文件、``⌃` `` 快捷切换、`⇧ ⇧` 随处搜索、`⌘F12` 文件结构）、非阻塞补全弹窗、内联重命名（`⇧F6`）、`Refactor This`（`⌃T`）及底部/右侧可拖拽停靠工具窗口 |
-| **运行与断点调试** | `.macidea/` 自动识别项目运行配置、main/单测/基准测试行级运行 Gutter、Go/Rust/Python 多语言断点调试（`dlv` / `lldb-dap` / `debugpy`）及子进程组完整回收 |
-| **搜索、Git、终端与数据库** | Rust 多语言符号与 `roaring`/Trigram/`nucleo-matcher` 索引、安全事务替换、50,000 提交后端流式 Git 历史过滤 + 分支图 + 文件级 Git/Blame/Diff/Worktree、SwiftTerm 原生终端与同步焦点交接、多数据库工作台（`sqlparser` AST 只读强校验）+ `macidea-db-mcp` |
+| **原生编辑器、Markdown 与大文件** | 原生 `NSTextView` + 内存预算 Warm Tab Pool（16 标签 / 128 MiB）、三级大文件引擎（标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB Rust `memmap2`+`ropey`+`memchr` 虚拟化视图）、UTF-16 代理对与 IME 组字安全、单趟词法 + LSP `semanticTokens`、对齐 JetBrains 的 TOML/JSON/JSONC/SQL/INI/HTML 折叠（装订线箭头 + `Ctrl+Shift+-/+` / `⌘⇧-/+`）、`comrak` + `syntect`/`two-face` 可拖拽 Markdown 预览，以及 Web/HTML/JS/TS 智能编辑（受插件门控的 HTML 悬浮浏览器栏与本机实时热重载、Emmet-lite、标签配对重命名、装订线拾色器） |
+| **AI Agent 与内联 AI** | 按需模块 `MacIDEAAIAgentModule`（`⌘⇧L`，默认 AI 优先右侧停靠），支持 Antigravity CLI ACP / Codex / Claude Code / Direct HTTP、原生流式 Markdown、Plan 提案、Worktree 隔离、检查点回滚、内联 Diff 审查与 AI Commit；新增内联 `⌘K` 流式编辑、`@file`/`@symbol`/`@git` 上下文芯片、可选 Ghost Text（默认关闭）与本机回环 IDE MCP Server / 外部 MCP 客户端 |
+| **官方插件生态（19 个官方包）** | 5 个独立签名原生包（`GoSupport` / `RustSupport` / `PythonSupport` / Postman 级 `HTTPSupport` + `macidea-http-sidecar` / `WebSupport` 支持 TypeScript/JavaScript/Node.js/HTML/CSS）+ 14 个零代码声明式包（13 个拆分后的独立语言语法包 + 简体中文语言包 `dev.macidea.plugin.langpack-zh-hans` 零重启热切换；宿主纯英文默认） |
+| **GoLand 级主题、终端与导航布局** | GoLand 解耦 UI Theme 与 Editor Color Scheme（支持 `.icls`/`.theme.json` 导入）、本机 iTerm2 终端对齐、Compact Mode / File Colors / Scratch Files / TODO 工具窗、默认轻量模式 + 按需 Precision LSP、对齐 GoLand 空编辑器 6 项入口与弹窗（`⌘O`/`⇧⌘O`/`⌘E`/``⌃` ``/`⇧ ⇧`/`⌘F12`）、非阻塞补全弹窗、内联重命名（`⇧F6`）、`Refactor This`（`⌃T`）及可拖拽停靠工具窗口 |
+| **运行与断点调试** | `.macidea/` 自动识别项目运行配置、main/单测/基准测试行级运行 Gutter、Go/Rust/Python/Node 多语言断点调试（`dlv` / `lldb-dap` / `debugpy` / Node Inspector）及子进程组完整回收 |
+| **搜索、Git、终端与数据库** | 分层 `.gitignore` + 零拷贝异步磁盘持久化 Rust `roaring`/Trigram/`nucleo-matcher` 索引、安全事务替换、单进程 `git.status` + `imara-diff`/`similar` Diff 引擎 + 50,000 提交后端流式 Git 历史过滤与分支图、SwiftTerm 原生终端与同步焦点交接、多数据库工作台（原生 AppKit 复用式 `NSTableView` 数据表格 + `sqlparser` AST 只读强校验）+ `macidea-db-mcp` |
 
 ### 实测性能基线
 
@@ -81,8 +81,8 @@
 - [x] **v0.1.0 首个公开版**：原生 macOS 工作台、Warm Tab Pool、默认轻量智能 + 按需 Precision LSP、Go / Rust / Python 独立原生插件包、T3 Code 风格 AI Agent 侧边栏、Git / 终端 / 数据库工作台，以及 macOS GitHub CI + 双架构 Tag 自动 Release 流水线。
 - [x] **v0.2.0 — 原生性能、HTTP Client、百兆大文件与插件化多语言**：新增 Postman 级 Rust `HTTPSupport.bundle` 插件、13 个拆分独立声明式语法包、`comrak`+`syntect` 可拖拽 Markdown 预览与 JSON/JSONL/YAML/XML/TOML 离线引擎、GoLand 空编辑器 6 项快捷键/弹窗（`⌘O`/`⇧⌘O`/`⌘E`/``⌃` ``/`⇧ ⇧`/`⌘F12`）与 6 区可拖拽停靠工具窗、三级 `memmap2`+`ropey` 大文件虚拟化引擎（20 MiB–2 GiB）、纯英文宿主 + 零代码简体中文语言包（`dev.macidea.plugin.langpack-zh-hans`）、带发布时间的独立关于 MacIDEA 窗口、`sqlparser` AST 与数据库只读安全加固、Git 智能历史刷新与批量暂存以及 `macidea-db-sidecar --serve` 常驻连接池模式。
 - [x] **v0.3.0 — 大工程内存即时回收与点击打开提速**：关闭标签即时释放编辑器 TextKit 1 与 Markdown `WKWebView`、全链路驱逐 Git/Blame/诊断/符号/Undo 逐文件缓存、Rust 搜索索引 LRU 上限与 LSP 关窗立即取消、YAML 单趟词法与多语言状态属性段合并、项目树扁平化 `LazyVStack` 虚拟滚动、后台增量文件监听及单跳文件加载。
-- [ ] **规划中 · 第二梯队 Web 栈与 Rust 深水区**：模块化 TypeScript / JavaScript / HTML / CSS 原生插件包、Swift 客户端接入 `macidea-db-sidecar --serve` 常驻通道与 `imara-diff` 统一。
-- [ ] **暂缓 · 内联 AI 扩展能力**：编辑器内联 `⌘K` 流式编辑、`@symbol/@git` 上下文芯片、Ghost Text / NES 与 MCP Client。
+- [x] **v0.4.0（`main`）— GoLand 主题、iTerm2 与右侧停靠、成熟组件替换、Web 全栈插件与内联 AI**：GoLand 解耦 UI 主题与编辑器配色方案（支持 `.icls`/`.theme.json` 导入）、本机 iTerm2 终端对齐与 AI 优先右侧停靠布局、Compact Mode / File Colors / Scratch Files / TODO 工具窗、`imara-diff`+`similar` Diff 引擎与 AppKit 原生复用式 `NSTableView` 数据表格、分层 `.gitignore` + 零拷贝异步磁盘持久化搜索索引、单进程 `git.status`、SIMD `memchr2` 虚拟大文件查找、独立签名 `WebSupport.bundle`（19/19 官方插件）、受插件门控的 HTML 悬浮浏览器栏与实时热重载预览 + Web/JS/TS 智能编辑、JetBrains 风格 TOML/JSON/SQL/INI/HTML 折叠（`Ctrl+Shift+-/+`）、内联 `⌘K` 流式编辑 + `@symbol`/`@git` 上下文芯片 + 可选 Ghost Text + 回环 IDE MCP Server，以及可重复集成与 CPU/内存/磁盘对照回归基准（[integration-benchmark-baseline.md](./docs/performance/integration-benchmark-baseline.md)）。
+- [ ] **后续规划 · 深度效率打磨**：Swift `DatabaseService` 接入 `macidea-db-sidecar --serve` 常驻通道（基准实测 37× 提速）与主二进制体积裁剪。
 - [ ] **明确不做**：Windows 端构建、内置 JDK / JDTLS / Maven / Spring / MyBatis 框架集成，以及将原生 `NSTextView` 替换为 Monaco/Electron。
 
 ## 下载与安装

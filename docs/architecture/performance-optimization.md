@@ -1,8 +1,8 @@
 # MacIDEA 性能优化、老代码审查闭环与演进方案
 
-> **最后同步**：2026-12-01（分支 `main`，整合 Waves 1–7 全量性能/安全升级与 Codex CLI `codex-auto-review` 闭环）
+> **最后同步**：2026-12-07（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换、分层 `.gitignore` + 零拷贝异步持久化搜索索引、单进程 `git.status`、SIMD `vdoc` 查找与集成/资源回归基准闭环）
 > **核心目标**：保持 **轻量、高性能、原生 macOS 界面（AppKit / `NSTextView` + Rust Core）**，零热路径 O(N²)、零 `@MainActor` 阻塞 I/O、零空闲轮询唤醒、零静默数据丢失。
-> **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
+> **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)（可重复集成与 CPU/内存/磁盘基准）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
 
 ---
 
@@ -17,7 +17,7 @@
 | **Rust 核心热路径组件化** | 搜索 / 模糊匹配 / Markdown / 结构化解析 / 空闲线程 | 接入 `roaring` + `rustc-hash` + `rayon` + `nucleo-matcher` + `memchr`、`comrak` + `syntect`/`two-face`、`jsonc-parser` / `saphyr-parser` / `roxmltree` / `toml_edit`、`sqlparser` AST；LSP 维护改 `Condvar`、`macidea-git-host` 改 `libc::poll` 消除 10ms 忙轮询 | Waves 1–3（`main`） |
 | **Go / Rust / Python 语法与语义高亮** | 单趟词法 + `gopls` 语义层 | 单趟词法（Go/Rust/Python + JSON/YAML/XML/TOML）+ `gopls` `ui.semanticTokens: true` + `LanguageSyntaxProfileRegistry.revision` O(1) 增量失效 | `main` |
 | **AI Agent 流式渲染** | 长回复流式重绘开销 | 原生 SwiftUI 分块 Markdown 渲染（零 `WKWebView`、`Equatable` 块缓存、`isClosed` 缓存门控）+ 40ms 首尾合并流式 delta（结构事件/审批/完成同步冲刷） | Waves 3 & AI Agent |
-| **2026-12-01 全量验收基线（Waves 1–7 + 大工程内存回收与打开延迟闭环）** | 5-crate Rust + 全量 Swift + 18 插件 + Codex CLI 全闭环 | Rust 计时测试 **602/602**（`macidea-core` 559 / `macidea-db-sidecar` 27 / `macidea-db-mcp` 5 / `macidea-git-host` 6 / `macidea-http-sidecar` 5），macOS Swift 全量套件 **1,784/1,785**（212 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），全部静态/边界/合约/本地化/测试稳定性门禁与 **18/18** 官方插件（4 原生 + 14 声明式）全通过 | `main`（2026-12-01） |
+| **2026-12-07 v0.4.0 全量集成基准与回归闭环** | 5-crate Rust + 全量 Swift + 19 插件 + 集成/资源基准 + Codex CLI 全闭环 | Rust 计时测试 **635/635**（`macidea-core` 586 / `macidea-db-sidecar` 31 / `macidea-db-mcp` 6 / `macidea-git-host` 6 / `macidea-http-sidecar` 6），macOS Swift 全量套件 **1,859/1,860**（221 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），**19/19** 官方插件（5 原生含 `WebSupport.bundle` + 14 声明式），全部 13 项静态/边界/合约/本地化/构建安全门禁全通过；集成基准较 v0.3.0：`git.status` p50 **-55%～-80%**（小/中仓与 1000 提交深仓），`hugo` 冷索引 **-30.2%** / 热重开 **-32.2%**、`cargo` 热重开 **-25.3%**、`core` 热重开 **-36.8%**，`vdoc_find(CI)` **-43.8%**，实机 `MacIDEA.app [large-hugo-warm]` 启动+稳态 CPU **-24.1%**（`88.47 MiB` 物理内存 vs GoLand `3,215.31 MiB` 约 **1/36**，安装包 `146.66 MiB` vs `3,439.38 MiB` 约 **1/23.5**） | `main`（`8e961209`，2026-12-07） |
 
 ---
 
@@ -61,18 +61,25 @@
   - **语法高亮降内存与提速**：`YAMLSyntaxHighlightingAdapter` 将每行 8 趟 `NSRegularExpression` + `NSString`→`String` 桥接重写为单趟 UTF-16 词法扫描；YAML/TOML/Generic 语法适配器统一驻留状态 token 并按连续同态行合并 `NSTextStorage` 属性段（常规行由 N 段降至 1 段，同时保持 EOF 增量编辑 `< 10` 行扫描契约）。
   - **大工程文件树与点击打开延迟优化**：`ProjectSidebarView` 通过 O(1) `rootNodeVersion` 缓存 `ProjectTreeVisibleRow.flatten` 扁平化可见行并直接驱动 `LazyVStack`、`FileNodeRow` 按标量属性实现 `Equatable` 并跳过已知源码后缀的冗余可执行 `stat()`；`MacDocumentObservation` 将 `FSEventStream` 生命周期与符号链接/指纹检查迁离 `@MainActor` 至串行后台队列，同目录增删打开文件原地更新路由表免重启流，并在无锁区调用 `FSEventStreamStop` 消除关闭 AB-BA 死锁；`DocumentFeatureModel.loadFile` 合并元数据探测/读取/文档分级为单次后台跳切；`CodeEditorView` 将 `DocumentRunnableDiscovery` 迁离主线程、无改动文件跳过 Git 行 diff 广播、仅在调试上下文存在时解析符号链接。
 
+- **v0.4.0 成熟组件替换、Rust 核心提速与可重复集成/资源基准（2026-12-07，`f489c2dd` / `3676697f` / `5a74c7dc` / `8e961209`）**：
+  - **成熟组件替换 P0**：Rust 核心 `diff_engine.rs` 切换为成熟库 `imara-diff`（Histogram/Myers 行级 Diff）+ `similar`（词级内联差异），`git.diff` p50 在中大型仓库提速 **22%–59%**；Database 结果网格切换为原生 AppKit 复用式 `NSTableView`（`MacIDEADataTableView`）替换自绘 SwiftUI 网格，并统一走 `MacIDEAContextMenuPresenter`；移除废弃的 `highlight.min.js`，`macidea-http-sidecar` 采用 `uuid` v4。
+  - **分层 `.gitignore` + 零拷贝流式异步持久化搜索索引**：集成 `ignore::gitignore` 支持多级 `.gitignore` 与 `.git/info/exclude` 继承（含增量更新校验与空规则剪枝）；索引快照以 `0o600` 原子写入宿主机缓存目录（仓库磁盘增量恒为 `0 B`），并通过借用视图流式 `bincode` + `flate2(Compression::fast)` + 有界后台线程写入 + `d_type` 优先目录遍历 + `RoaringBitmap::try_push` + `1024` 文件分批，彻底消除冷索引内存/耗时回退（`hugo` 冷索引 `125.68 → 87.75 ms`、热重开 `85.21 ms`；`cargo` 热重开 `103.51 ms`；`MacIDEA.app [large-hugo-warm]` 启动+稳态 CPU `-24.1%`）。
+  - **单进程 `git.status` 与 SIMD `vdoc` 查找**：`git.status` 合并为单次 `git status --porcelain=v2 -z --branch --untracked-files=all` 子进程调用（小中仓与 1000 提交仓 p50 降幅 **55%–80%**）；`macidea_vdoc_find` 忽略大小写纯 ASCII 查询改用 `memchr::memchr2` SIMD 双字节扫描，24 MiB 大文件查找提速 **43.8%**（`5.80 → 3.26 ms`）。
+  - **全仓 Codex CLI 安全与生命周期加固（`3107122c`）**：`files.rs` 原子临时文件写入、`ModuleRuntime` 代次守卫防陈旧激活竞态、DB sidecar/MCP 进程组与超时加固、HTTP 响应体与并发上限保护。
+  - **可重复集成与系统资源回归基准（`scripts/bench-integration-baseline.mjs`）**：覆盖小/中/大 Go/Rust/Python/TS 真实与确定性仓库 + 1,000 提交深仓 + 24 MiB 虚拟大文件 + DB sidecar + 隔离 `MacIDEA.app` 冷/热启动与 GoLand 2026.2.3 只读对照，通过 `proc_pid_rusage` 采集延迟、CPU、`ri_phys_footprint`/RSS 与磁盘占用（详见 [integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)）。
+
 ### 3.2 后续可选深度优化队列（Todo）
 
 | 优先级 | 方向 | 目标与说明 |
 | --- | --- | --- |
-| **P2** | **Swift DB 客户端接入 `--serve` 常驻会话** | 将 macOS `DatabaseService` 接入已落地的 `macidea-db-sidecar --serve` 常驻 NDJSON 通道，压低连续查询延迟至 `< 10ms` |
-| **P2** | **Diff 引擎统一（`imara-diff`）与虚拟化视图** | 可选使用 Rust `imara-diff` 统一底层行级 Diff，并将超大 Diff 视图切换为虚拟化列表 |
-| **P3** | **字节缓冲 FFI 与大仓符号进一步降开销** | 为高频大文本桥接提供长度前缀字节缓冲 C ABI，进一步减少 JSON 序列化拷贝 |
+| **P2** | **Swift DB 客户端接入 `--serve` 常驻会话** | 将 macOS `DatabaseService` 接入已落地的 `macidea-db-sidecar --serve` 常驻 NDJSON 通道（基准已证实 37.4× 提速，`0.247 ms` p50 / `2.44 MiB` 物理内存） |
+| **P2** | **主二进制体积裁剪** | 移除不再面向 Java 生态打包的 `tree-sitter-java` 与未用语法转储，进一步压低 `Contents/MacOS/MacIDEA`（当前 `105.16 MiB`） |
+| **P3** | **字节缓冲 FFI 与超大 Diff 视图虚拟化** | 为高频大文本桥接提供长度前缀字节缓冲 C ABI，并按需为超大型双栏 Diff 引入 AppKit 虚拟化列表 |
 
 ---
 
 ## 4. 暂缓与显式不做（保持轻量边界）
 
 - **暂缓引入多 Worker Tree-sitter / 替换 `NSTextView`（Monaco）**：当前单趟词法状态机 + LSP `semanticTokens/full` + 内存预算 Warm Tab Pool + Rust `memmap2`/`ropey` 虚拟化视图足以在极低内存下兼顾日常编码与百兆/GB 级大文件浏览。
-- **暂缓 Cursor/Zed AI 扩展（`⌘K`、`@` 芯片、Ghost Text、MCP Client）**：按用户决策暂缓，保留现有原生右侧 AI Agent 工作台稳定演进。
+- **已落地并保持按需/默认关闭控制的内联 AI 能力（v0.4.0）**：编辑器内联 `⌘K` 流式编辑、`@file`/`@symbol`/`@git` 上下文芯片、可选 Ghost Text（默认关闭防打扰）及本机回环 IDE MCP Server / 外部 MCP 客户端均已按需集成（`edfc3737`），不增加空载常驻内存与子进程。
 - **保留现有 `MacRuntimeLocator` 标准路径探测**：仅探测通用 `GOROOT`/`GOPATH` 与 `.venv`/系统路径，并优先尊重用户进程/Shell 环境。

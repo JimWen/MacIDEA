@@ -49,12 +49,12 @@ lightweight high-performance open-source IDE with native AI Agent collaboration.
   dependencies, or Windows CI jobs. Keep Rust Core contracts deterministic and
   cleanly separated from platform adapters.
 - Prioritize **Go, Rust, and Python** as Tier-1 languages plus Postman-grade
-  **HTTP Client** via separate signed official native bundles (`GoSupport`,
-  `RustSupport`, `PythonSupport`, `HTTPSupport`), paired with zero-code
-  declarative JSON syntax & localization packs (`13` syntax packs +
-  `ChineseSimplifiedLanguagePack`), with Web stack (TS/JS/HTML/CSS) planned as
-  Tier 2. Exclude Java framework/JDK/JDTLS/Maven/Spring/MyBatis packaging and
-  unrelated external integrations.
+  **HTTP Client** and Tier-2 **Web stack (TypeScript / JavaScript / Node.js /
+  HTML / CSS)** via separate signed official native bundles (`GoSupport`,
+  `RustSupport`, `PythonSupport`, `HTTPSupport`, `WebSupport`), paired with
+  zero-code declarative JSON syntax & localization packs (`13` syntax packs +
+  `ChineseSimplifiedLanguagePack`). Exclude Java framework/JDK/JDTLS/Maven/Spring/MyBatis
+  packaging and unrelated external integrations.
 - Ship **English (`en.lproj`) as the sole built-in host localization**
   (`CFBundleLocalizations = ["en"]`). Deliver additional UI languages exclusively
   as declarative Language Pack plugins (`category: "language-pack"`) loaded at
@@ -314,30 +314,35 @@ gates pass:
    - `./scripts/verify-core.sh`, `./scripts/verify-git-graph.sh`,
      `./scripts/verify-official-plugins.sh`
    - `git diff --check`
-2. **Full timed test suites (verified baseline as of 2026-12-01, branch `main`)**:
+2. **Full timed test suites (verified baseline as of 2026-12-07, branch `main`)**:
    - **Rust workspace timed suites** (`run-rust-tests-with-timing.mjs` across all
-     5 workspace crates): **600/600** (`macidea-core` 557, `macidea-db-sidecar`
-     27, `macidea-db-mcp` 5, `macidea-git-host` 6, `macidea-http-sidecar` 5).
+     5 workspace crates): **635/635** (`macidea-core` 586, `macidea-db-sidecar`
+     31, `macidea-db-mcp` 6, `macidea-git-host` 6, `macidea-http-sidecar` 6).
    - **macOS full Swift timed suite** (`test-stability-macos.sh` with
      `SDKROOT=MacOSX26.5.sdk`, `MACIDEA_SWIFT_BUILD_SYSTEM=native`,
-     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,772/1,773** across **211**
+     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,859/1,860** across **221**
      suites (sole failure: pre-existing macOS 27.0 beta `hdiutil` >10s fixture
      timeout in `StableRollbackTests`).
-   - **Official plugins** (`./scripts/verify-official-plugins.sh`): **18/18**
-     (**4** signed native bundles: `GoSupport.bundle`, `RustSupport.bundle`,
-     `PythonSupport.bundle`, `HTTPSupport.bundle` + `macidea-http-sidecar`; plus
-     **14** zero-code declarative packs: 13 language syntax packs and
-     `dev.macidea.plugin.langpack-zh-hans` with 2,396 messages).
+   - **Official plugins** (`./scripts/verify-official-plugins.sh`): **19/19**
+     (**5** signed native bundles: `GoSupport.bundle`, `RustSupport.bundle`,
+     `PythonSupport.bundle`, `HTTPSupport.bundle` + `macidea-http-sidecar`,
+     `WebSupport.bundle`; plus **14** zero-code declarative packs: 13 language
+     syntax packs and `dev.macidea.plugin.langpack-zh-hans` with 2,518 messages).
    - **Rust Core & C-bridge integration** (`./scripts/verify-rust-core.sh`):
      Swift C-bridge, strong linked symbols, `ProjectMetadataOperationsTests`,
      `test-git-execution.py`, and Git/LSP/Run bridge integration suites.
+   - **Repeatable integration & system-resource benchmark** (`scripts/bench-integration-baseline.mjs`):
+     Small/Medium/Large Go/Rust/Python/TS repos + 1,000-commit Git repo + 24 MiB
+     virtualized large file + DB sidecar + isolated `MacIDEA.app` cold/warm GUI
+     launches + GoLand 2026.2.3 comparison (see
+     `docs/performance/integration-benchmark-baseline.md`).
 3. **Release packaging, real toolchain smoke & installed-app verification**:
    - Build Release from clean committed `HEAD` (`MACIDEA_ARCH=arm64 ./scripts/package-app.sh`)
      and verify `MacIDEABuildGitRevision == HEAD`, `MacIDEABuildGitDirty == false`,
      `codesign --verify --deep --strict`, `arm64` slices, strong Rust symbols
      (`macidea_core_execute_json`, `macidea_vdoc_open`), `en.lproj`-only host
-     (no `zh-Hans.lproj`), packaged `AppIcon.icns`, all 18 official plugins
-     (4 native + 14 declarative), and absence of retired JDK/JDTLS/Linux.do
+     (no `zh-Hans.lproj`), packaged `AppIcon.icns`, all 19 official plugins
+     (5 native + 14 declarative), and absence of retired JDK/JDTLS/Linux.do
      resources.
    - Run bounded real-tool smoke checks matching the change (e.g., real `gopls`
      protocol negotiation/`prepareRename`/`rename`, real `cargo + lldb-dap`
