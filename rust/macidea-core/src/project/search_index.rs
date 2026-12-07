@@ -22,10 +22,15 @@ pub(crate) struct WorkspaceSearchIndex {
     files: Vec<Option<IndexedFile>>,
     free_ids: Vec<u32>,
     path_to_id: FxHashMap<String, u32>,
+    /// Number of indexed descendant files beneath each ancestor directory prefix,
+    /// enabling O(1) directory descendant checks during watcher updates.
+    directory_descendant_counts: FxHashMap<String, usize>,
     postings: FxHashMap<u32, RoaringBitmap>,
     /// Lowercased symbol name mapped to `(file_id, symbol_index)` entries for
     /// O(log N) exact and prefix cross-file lightweight lookup.
     symbols_by_lower_name: BTreeMap<String, Vec<(u32, u32)>>,
+    /// Workspace-relative paths of unreadable or vanished entries skipped while collecting files.
+    skipped_paths: Vec<String>,
 }
 
 /// Content indexing outcome distinguishing binary assets from short or unreadable files.
@@ -93,6 +98,8 @@ type SharedIndex = Arc<RwLock<WorkspaceSearchIndex>>;
 type IndexSlot = Arc<Mutex<Option<SharedIndex>>>;
 
 const MAX_CACHED_INDEXES: usize = 4;
+const PARALLEL_EXTRACTION_THRESHOLD: usize = 16;
+const EXTRACTION_BATCH_SIZE: usize = 256;
 
 struct CachedIndexEntry {
     slot: IndexSlot,
@@ -279,17 +286,29 @@ pub(crate) fn update_cached_file(root: &Path, path: &Path) {
     let relative = relative_path(&absolute, root);
     let metadata = fs::symlink_metadata(&absolute).ok();
     for (cache_key, slot) in slots {
-        let index = slot.lock().ok().and_then(|guard| guard.clone());
-        let Some(index) = index else {
+        let Ok(mut slot_guard) = slot.lock() else {
+            continue;
+        };
+        let Some(index) = slot_guard.clone() else {
             continue;
         };
         let rules = VisibilityRules {
             hidden_directories: cache_key.hidden_directories,
             hidden_file_patterns: cache_key.hidden_file_patterns,
         };
-        if let Ok(mut guard) = index.write() {
-            guard.update_file(&absolute, &relative, metadata.as_ref(), &rules);
+        let should_invalidate = if let Ok(mut guard) = index.write() {
+            if guard.has_skipped_entry(&relative) {
+                true
+            } else {
+                guard.update_file(&absolute, &relative, metadata.as_ref(), &rules);
+                false
+            }
+        } else {
+            false
         };
+        if should_invalidate {
+            *slot_guard = None;
+        }
     }
 }
 
@@ -324,6 +343,9 @@ pub(crate) fn update_paths(
         };
         let relative = relative_path(&absolute, root);
         let metadata = fs::symlink_metadata(&absolute).ok();
+        if index.has_skipped_entry(&relative) {
+            return UpdateOutcome::RequiresRebuild;
+        }
         if metadata.as_ref().is_some_and(|value| value.is_dir()) {
             return UpdateOutcome::RequiresRebuild;
         }
@@ -338,68 +360,76 @@ pub(crate) fn update_paths(
 impl WorkspaceSearchIndex {
     fn build(root: &Path, rules: &VisibilityRules) -> Result<Self, CoreError> {
         let mut paths = Vec::new();
-        collect_files(root, root, rules, &mut paths)?;
+        let mut skipped_paths = Vec::new();
+        collect_files(root, root, rules, &mut paths, &mut skipped_paths)?;
         crate::protocol::cancellation::check()?;
 
-        // Extract trigrams and symbols in parallel for multi-file workspaces while
-        // assigning file IDs sequentially in deterministic sorted path order.
-        let extracted: Vec<(
-            String,
-            Vec<u32>,
-            ContentIndexState,
-            Vec<IndexedSymbol>,
-            bool,
-        )> = if paths.len() >= 16 {
-            paths
-                .par_iter()
-                .map(|path| {
+        let mut index = Self {
+            files: Vec::with_capacity(paths.len()),
+            free_ids: Vec::new(),
+            path_to_id: FxHashMap::with_capacity_and_hasher(paths.len(), Default::default()),
+            directory_descendant_counts: FxHashMap::default(),
+            postings: FxHashMap::default(),
+            symbols_by_lower_name: BTreeMap::new(),
+            skipped_paths,
+        };
+
+        // Process files in bounded chunks so peak intermediate memory stays flat
+        // on large repositories while keeping parallel extraction deterministic.
+        for chunk in paths.chunks(EXTRACTION_BATCH_SIZE) {
+            crate::protocol::cancellation::check()?;
+            let extracted: Vec<(
+                String,
+                Vec<u32>,
+                ContentIndexState,
+                Vec<IndexedSymbol>,
+                bool,
+            )> = if chunk.len() >= PARALLEL_EXTRACTION_THRESHOLD {
+                chunk
+                    .par_iter()
+                    .map(|path| {
+                        let relative = relative_path(path, root);
+                        let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+                            read_search_data(path, &relative);
+                        (
+                            relative,
+                            trigrams,
+                            content_state,
+                            symbols,
+                            has_ascii_casefold_non_ascii,
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut rows = Vec::with_capacity(chunk.len());
+                for path in chunk {
+                    crate::protocol::cancellation::check()?;
                     let relative = relative_path(path, root);
                     let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
                         read_search_data(path, &relative);
-                    (
+                    rows.push((
                         relative,
                         trigrams,
                         content_state,
                         symbols,
                         has_ascii_casefold_non_ascii,
-                    )
-                })
-                .collect()
-        } else {
-            let mut rows = Vec::with_capacity(paths.len());
-            for path in &paths {
+                    ));
+                }
+                rows
+            };
+
+            for (relative, trigrams, content_state, symbols, has_ascii_casefold_non_ascii) in
+                extracted
+            {
                 crate::protocol::cancellation::check()?;
-                let relative = relative_path(path, root);
-                let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
-                    read_search_data(path, &relative);
-                rows.push((
+                index.insert_extracted(
                     relative,
                     trigrams,
                     content_state,
                     symbols,
                     has_ascii_casefold_non_ascii,
-                ));
+                );
             }
-            rows
-        };
-
-        let mut index = Self {
-            files: Vec::with_capacity(extracted.len()),
-            free_ids: Vec::new(),
-            path_to_id: FxHashMap::with_capacity_and_hasher(extracted.len(), Default::default()),
-            postings: FxHashMap::default(),
-            symbols_by_lower_name: BTreeMap::new(),
-        };
-        for (relative, trigrams, content_state, symbols, has_ascii_casefold_non_ascii) in extracted
-        {
-            crate::protocol::cancellation::check()?;
-            index.insert_extracted(
-                relative,
-                trigrams,
-                content_state,
-                symbols,
-                has_ascii_casefold_non_ascii,
-            );
         }
         Ok(index)
     }
@@ -455,6 +485,7 @@ impl WorkspaceSearchIndex {
         } else {
             self.files[id_index] = file;
         }
+        self.increment_ancestor_counts(&relative);
         self.path_to_id.insert(relative, id);
     }
 
@@ -502,16 +533,48 @@ impl WorkspaceSearchIndex {
                 }
             }
         }
+        self.decrement_ancestor_counts(&file.path);
         self.free_ids.push(id);
     }
 
+    fn increment_ancestor_counts(&mut self, relative: &str) {
+        for (slash_index, _) in relative.match_indices('/') {
+            let ancestor = &relative[..slash_index];
+            if !ancestor.is_empty() {
+                *self
+                    .directory_descendant_counts
+                    .entry(ancestor.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn decrement_ancestor_counts(&mut self, relative: &str) {
+        for (slash_index, _) in relative.match_indices('/') {
+            let ancestor = &relative[..slash_index];
+            if ancestor.is_empty() {
+                continue;
+            }
+            if let Some(count) = self.directory_descendant_counts.get_mut(ancestor) {
+                if *count <= 1 {
+                    self.directory_descendant_counts.remove(ancestor);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
     fn has_descendant(&self, relative: &str) -> bool {
-        let prefix = if relative.is_empty() {
-            String::new()
-        } else {
-            format!("{relative}/")
-        };
-        self.path_to_id.keys().any(|path| path.starts_with(&prefix))
+        let trimmed = relative.trim_matches('/');
+        if trimmed.is_empty() {
+            return !self.path_to_id.is_empty();
+        }
+        self.directory_descendant_counts
+            .get(trimmed)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     pub(crate) fn all_file_ids(&self) -> Vec<u32> {
@@ -664,6 +727,25 @@ impl WorkspaceSearchIndex {
                 .sum(),
         }
     }
+
+    pub(crate) fn skipped_paths(&self) -> &[String] {
+        &self.skipped_paths
+    }
+
+    fn has_skipped_entry(&self, relative: &str) -> bool {
+        let trimmed = relative.trim_matches('/');
+        self.skipped_paths.iter().any(|skipped| {
+            skipped.is_empty()
+                || trimmed.is_empty()
+                || skipped == trimmed
+                || trimmed
+                    .strip_prefix(skipped.as_str())
+                    .is_some_and(|tail| tail.starts_with('/'))
+                || skipped
+                    .strip_prefix(trimmed)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
 }
 
 fn normalized_update_path(root: &Path, value: &str) -> Option<PathBuf> {
@@ -701,16 +783,32 @@ fn collect_files(
     path: &Path,
     rules: &VisibilityRules,
     files: &mut Vec<PathBuf>,
+    skipped_paths: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     crate::protocol::cancellation::check()?;
+    let read_dir = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if path == root => return Err(CoreError::from(error)),
+        Err(_) => {
+            // Skip unreadable or vanished subdirectories so workspace indexing
+            // succeeds, while recording the skipped path so scoped replacement
+            // previews mark the scope incomplete instead of silently applying.
+            skipped_paths.push(relative_path(path, root));
+            return Ok(());
+        }
+    };
     let mut children = Vec::new();
-    for entry in fs::read_dir(path)? {
+    for entry_result in read_dir {
         crate::protocol::cancellation::check()?;
-        let child_path = entry?.path();
-        // An unreadable directory entry is not evidence of an empty scope.
-        // Propagate it so scoped callers cannot label an incomplete index as a
-        // complete replacement preview.
-        let metadata = fs::symlink_metadata(&child_path)?;
+        let Ok(entry) = entry_result else {
+            skipped_paths.push(relative_path(path, root));
+            continue;
+        };
+        let child_path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&child_path) else {
+            skipped_paths.push(relative_path(&child_path, root));
+            continue;
+        };
         if metadata.file_type().is_symlink() {
             continue;
         }
@@ -738,7 +836,7 @@ fn collect_files(
     });
     for (child, is_directory) in children {
         if is_directory {
-            collect_files(root, &child, rules, files)?;
+            collect_files(root, &child, rules, files, skipped_paths)?;
         } else {
             files.push(child);
         }
@@ -905,5 +1003,151 @@ mod cache_eviction_tests {
             get_cached_in(&store, &latest.1).is_none(),
             "invalidate_root must evict the workspace even when given a non-canonical path"
         );
+    }
+
+    #[test]
+    fn has_descendant_tracks_directory_counts_across_insert_overwrite_and_remove() {
+        let mut index = WorkspaceSearchIndex {
+            files: Vec::new(),
+            free_ids: Vec::new(),
+            path_to_id: FxHashMap::default(),
+            directory_descendant_counts: FxHashMap::default(),
+            postings: FxHashMap::default(),
+            symbols_by_lower_name: BTreeMap::new(),
+            skipped_paths: Vec::new(),
+        };
+        assert!(!index.has_descendant(""));
+        assert!(!index.has_descendant("src"));
+
+        index.insert_extracted(
+            "src/app/main.rs".into(),
+            Vec::new(),
+            ContentIndexState::ShortText,
+            Vec::new(),
+            false,
+        );
+        index.insert_extracted(
+            "src/app/lib.rs".into(),
+            Vec::new(),
+            ContentIndexState::ShortText,
+            Vec::new(),
+            false,
+        );
+        index.insert_extracted(
+            "src/app.rs".into(),
+            Vec::new(),
+            ContentIndexState::ShortText,
+            Vec::new(),
+            false,
+        );
+        // Overwriting an existing path must keep ancestor descendant counts balanced.
+        index.insert_extracted(
+            "src/app/main.rs".into(),
+            Vec::new(),
+            ContentIndexState::ShortText,
+            Vec::new(),
+            false,
+        );
+
+        assert!(index.has_descendant(""));
+        assert!(index.has_descendant("src"));
+        assert!(index.has_descendant("src/app"));
+        assert!(!index.has_descendant("src/app.rs"));
+        assert!(!index.has_descendant("src/other"));
+
+        index.remove_file("src/app/main.rs");
+        assert!(index.has_descendant("src/app"));
+        assert!(index.has_descendant("src"));
+
+        index.remove_file("src/app/lib.rs");
+        assert!(!index.has_descendant("src/app"));
+        assert!(index.has_descendant("src"));
+
+        index.remove_file("src/app.rs");
+        assert!(!index.has_descendant("src"));
+        assert!(!index.has_descendant(""));
+        assert!(index.directory_descendant_counts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_files_skips_unreadable_subdirectory_and_indexes_siblings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Running as root ignores 0o000 permissions on Unix; skip the chmod probe cleanly.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        struct RestoreModeGuard(PathBuf);
+        impl Drop for RestoreModeGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("unreadable-subdir");
+        let readable_dir = canonical.join("readable");
+        let locked_dir = canonical.join("locked");
+        fs::create_dir_all(&readable_dir).expect("create readable dir");
+        fs::create_dir_all(&locked_dir).expect("create locked dir");
+        fs::write(readable_dir.join("ok.rs"), "pub fn reachable_symbol() {}\n")
+            .expect("write readable source");
+        fs::write(locked_dir.join("hidden.rs"), "pub fn secret_symbol() {}\n")
+            .expect("write locked source");
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))
+            .expect("lock subdirectory");
+        let _restore = RestoreModeGuard(locked_dir);
+
+        let rules = VisibilityRules {
+            hidden_directories: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        };
+        let index = WorkspaceSearchIndex::build(&canonical, &rules)
+            .expect("unreadable subdirectory should be skipped instead of aborting build");
+
+        assert_eq!(index.skipped_paths(), &["locked".to_string()]);
+        assert!(index.has_skipped_entry("locked"));
+        assert!(index.has_skipped_entry("locked/hidden.rs"));
+        assert!(!index.has_skipped_entry("readable/ok.rs"));
+        assert!(index.id_for_path("main.go").is_some());
+        assert!(index.id_for_path("readable/ok.rs").is_some());
+        assert!(index.id_for_path("locked/hidden.rs").is_none());
+    }
+
+    #[test]
+    fn batched_parallel_extraction_preserves_deterministic_order_across_chunks() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, canonical) = guard.create_workspace("batched-parallel");
+        let extra_files = EXTRACTION_BATCH_SIZE + 25;
+        for idx in 0..extra_files {
+            let path = canonical.join(format!("pkg/file_{idx:04}.rs"));
+            fs::create_dir_all(path.parent().expect("pkg dir")).expect("create pkg dir");
+            fs::write(path, format!("pub fn fn_{idx:04}() {{}}\n")).expect("write batch file");
+        }
+
+        let rules = VisibilityRules {
+            hidden_directories: Vec::new(),
+            hidden_file_patterns: Vec::new(),
+        };
+        let index = WorkspaceSearchIndex::build(&canonical, &rules).expect("build batched index");
+
+        assert_eq!(index.stats().file_count, extra_files + 1);
+        assert!(index.has_descendant("pkg"));
+        assert_eq!(
+            index.directory_descendant_counts.get("pkg").copied(),
+            Some(extra_files)
+        );
+        // Verify deterministic ordering: directory children (`pkg/*`) precede root files (`main.go`),
+        // and files within `pkg/` are assigned consecutive IDs in sorted order.
+        let first_id = index.id_for_path("pkg/file_0000.rs").expect("first file");
+        let last_id = index
+            .id_for_path(&format!("pkg/file_{:04}.rs", extra_files - 1))
+            .expect("last file");
+        assert_eq!(first_id, 0);
+        assert_eq!(last_id as usize, extra_files - 1);
+        assert_eq!(index.exact_symbols("fn_0260").len(), 1);
     }
 }

@@ -5,12 +5,13 @@ import MacIDEAModuleAPI
 public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishing, ModuleContributionPublishing {
     private struct Entry {
         let factory: ModuleFactory
-        let resources: ModuleResourceScope
+        var resources: ModuleResourceScope
         var isEnabled: Bool
         var isQuarantined: Bool
         let isSuppressedBySafeMode: Bool
         var state: ModuleState
         var instance: (any MacIDEAModule)?
+        var generation: UInt64 = 0
     }
 
     @MainActor
@@ -20,6 +21,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
 
     private struct InFlightActivation {
         let id: UUID
+        let generation: UInt64
         let task: Task<Void, Error>
         let result: ActivationResultBox
     }
@@ -153,13 +155,21 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
         }
         if let inFlight = activatingTasks[id] {
             try await inFlight.task.value
-            if let instance = inFlight.result.instance ?? entries[id]?.instance {
+            if let instance = inFlight.result.instance,
+               entries[id]?.generation == inFlight.generation,
+               entries[id]?.instance === instance {
                 return instance
             }
-            throw ModuleRuntimeError.unknownModule(id)
+            throw CancellationError()
         }
 
         let activationID = UUID()
+        var startingEntry = initialEntry
+        // Advance generation on activation start too so an in-flight shutdown
+        // suspended on an older instance cannot clear this fresh activation.
+        startingEntry.generation &+= 1
+        let activationGeneration = startingEntry.generation
+        entries[id] = startingEntry
         let resultBox = ActivationResultBox()
         let nextAncestors = ancestors.union([id])
         let task = Task<Void, Error> { @MainActor in
@@ -183,6 +193,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             }
 
             guard var entry = self.entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
+            guard entry.generation == activationGeneration else { throw CancellationError() }
             guard !entry.isQuarantined else { throw ModuleRuntimeError.moduleQuarantined(id) }
             guard !entry.isSuppressedBySafeMode else {
                 throw ModuleRuntimeError.optionalModuleUnavailableInSafeMode(id)
@@ -199,7 +210,9 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             entry.state = .activating
             self.entries[id] = entry
             self.publishStateChanged(id)
+            let activationResources = entry.resources
             var activatingInstance: (any MacIDEAModule)?
+            var cleanedUpStale = false
             do {
                 let instance = try entry.instance ?? entry.factory.makeModule()
                 activatingInstance = instance
@@ -208,16 +221,32 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
                     workspaceURL: self.workspaceURL,
                     capabilities: self,
                     events: self,
-                    resources: entry.resources,
-                    leases: entry.resources,
+                    resources: activationResources,
+                    leases: activationResources,
                     contributions: self
                 )
                 try await instance.activate(context: context)
-                guard var latest = self.entries[id] else {
+                // Re-validate the module generation after resuming so a non-blocking
+                // shutdown that ran during activation prevents stale re-installation.
+                guard var latest = self.entries[id],
+                      latest.generation == activationGeneration,
+                      latest.isEnabled,
+                      !latest.isQuarantined,
+                      !latest.isSuppressedBySafeMode else {
+                    cleanedUpStale = true
+                    activatingInstance = nil
+                    resultBox.instance = nil
+                    if self.activatingTasks[id] == nil || self.activatingTasks[id]?.id == activationID {
+                        self.removePendingActivation(id)
+                    }
                     await instance.shutdown()
-                    await entry.resources.stopAllResources()
-                    entry.resources.releaseStoppedResources()
-                    throw ModuleRuntimeError.unknownModule(id)
+                    await activationResources.stopAllResources()
+                    activationResources.releaseStoppedResources()
+                    if activationResources.resourceSnapshots().contains(where: \.isActive),
+                       let currentEntry = self.entries[id] {
+                        currentEntry.resources.adoptActiveResources(from: activationResources)
+                    }
+                    throw CancellationError()
                 }
                 latest.resources.recordActivity()
                 latest.instance = instance
@@ -236,14 +265,31 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
                 self.publishStateChanged(id)
                 self.removePendingActivation(id)
             } catch {
-                self.removePendingActivation(id)
+                if cleanedUpStale {
+                    throw error
+                }
+                if self.activatingTasks[id] == nil || self.activatingTasks[id]?.id == activationID {
+                    self.removePendingActivation(id)
+                }
                 if let activatingInstance {
                     await activatingInstance.shutdown()
                 }
+                await activationResources.stopAllResources()
+                if self.entries[id]?.generation != activationGeneration {
+                    // Shutdown invalidated this activation while it was in flight;
+                    // tear down stale resources and transfer any still-active ones
+                    // back to the live entry so ownership is never leaked.
+                    activationResources.releaseStoppedResources()
+                    if activationResources.resourceSnapshots().contains(where: \.isActive),
+                       let currentEntry = self.entries[id] {
+                        currentEntry.resources.adoptActiveResources(from: activationResources)
+                    }
+                    resultBox.instance = nil
+                    throw error
+                }
                 let currentEntry = self.entries[id] ?? entry
-                await currentEntry.resources.stopAllResources()
-                let activeKinds = currentEntry.resources.resourceSnapshots().filter(\.isActive).map(\.kind)
-                currentEntry.resources.releaseStoppedResources()
+                let activeKinds = activationResources.resourceSnapshots().filter(\.isActive).map(\.kind)
+                activationResources.releaseStoppedResources()
                 self.removeCapabilities(providedBy: id)
                 self.removeContributions(for: id)
                 var failedEntry = currentEntry
@@ -261,12 +307,19 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
                 throw error
             }
         }
-        activatingTasks[id] = InFlightActivation(id: activationID, task: task, result: resultBox)
+        activatingTasks[id] = InFlightActivation(
+            id: activationID,
+            generation: activationGeneration,
+            task: task,
+            result: resultBox
+        )
         try await task.value
-        if let instance = resultBox.instance ?? entries[id]?.instance {
+        if let instance = resultBox.instance,
+           entries[id]?.generation == activationGeneration,
+           entries[id]?.instance === instance {
             return instance
         }
-        throw ModuleRuntimeError.unknownModule(id)
+        throw CancellationError()
     }
 
     public func setEnabled(_ enabled: Bool, for id: ModuleID) async throws {
@@ -402,23 +455,48 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
 
     public func shutdown(_ id: ModuleID) async throws {
         guard var entry = entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
-        if let instance = entry.instance {
-            await instance.shutdown()
-        }
-        await entry.resources.stopAllResources()
-        let activeKinds = entry.resources.resourceSnapshots().filter(\.isActive).map(\.kind)
-        guard activeKinds.isEmpty else {
-            entry.state = .failed(message: "Resources remain active after shutdown")
-            entries[id] = entry
-            publishStateChanged(id)
-            throw ModuleRuntimeError.activeResourcesRemain(module: id, kinds: activeKinds)
-        }
-        entry.resources.releaseStoppedResources()
+        // Advance the generation immediately and detach old instance, resources,
+        // capabilities, and contributions before suspending so neither a stale
+        // activation nor a concurrent fresh activation can interfere with each other.
+        entry.generation &+= 1
+        let shutdownGeneration = entry.generation
+        let instanceToStop = entry.instance
+        let resourcesToStop = entry.resources
+        entry.instance = nil
+        entry.resources = ModuleResourceScope(moduleID: id)
+        entries[id] = entry
         removeCapabilities(providedBy: id)
         removeContributions(for: id)
-        entry.instance = nil
-        entry.state = entry.isEnabled ? .inactive : .disabled
-        entries[id] = entry
+        if let inFlight = activatingTasks.removeValue(forKey: id) {
+            inFlight.task.cancel()
+            removePendingActivation(id)
+        }
+        if let instanceToStop {
+            await instanceToStop.shutdown()
+        }
+        await resourcesToStop.stopAllResources()
+        let activeKinds = resourcesToStop.resourceSnapshots().filter(\.isActive).map(\.kind)
+        guard activeKinds.isEmpty else {
+            if var current = entries[id] {
+                if current.generation == shutdownGeneration {
+                    current.resources = resourcesToStop
+                    current.state = .failed(message: "Resources remain active after shutdown")
+                    entries[id] = current
+                    publishStateChanged(id)
+                } else {
+                    // A newer generation started while shutdown was suspended; transfer any
+                    // still-active resources into the current scope so ownership is preserved.
+                    current.resources.adoptActiveResources(from: resourcesToStop)
+                    entries[id] = current
+                }
+            }
+            throw ModuleRuntimeError.activeResourcesRemain(module: id, kinds: activeKinds)
+        }
+        resourcesToStop.releaseStoppedResources()
+        guard var current = entries[id], current.generation == shutdownGeneration else { return }
+        current.instance = nil
+        current.state = current.isEnabled ? .inactive : .disabled
+        entries[id] = current
         publish(ModuleEvent(source: id, name: "module.shutdown"))
         publishStateChanged(id)
     }

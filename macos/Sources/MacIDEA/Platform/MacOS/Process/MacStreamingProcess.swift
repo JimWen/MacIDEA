@@ -3,10 +3,29 @@ import Foundation
 import MacIDEACoreContracts
 import MacIDEAModuleAPI
 
+enum MacStreamingProcessError: LocalizedError, Equatable, Sendable {
+    case notRunning
+    case standardInputUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .notRunning:
+            return "Cannot write to standard input because the process is not running."
+        case .standardInputUnavailable:
+            return "Standard input is unavailable or has already been closed for this process."
+        }
+    }
+}
+
 final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
     private static let forcedTerminationDelay: Duration = .milliseconds(200)
 
-    var isRunning: Bool { process?.isRunning == true }
+    private enum ProcessRegistration: Sendable {
+        case ownedToken(UUID)
+        case rawPID(Int32, ManagedProcessCategory, ModuleID?)
+    }
+
+    var isRunning: Bool { withOutputQueue { process?.isRunning == true } }
     var onOutput: (@Sendable (String) -> Void)?
     var onTermination: (@Sendable (Int32) -> Void)?
     var onStateChange: (@Sendable (ProcessLifecycleEvent) -> Void)?
@@ -26,7 +45,7 @@ final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
     private let processRegistry: ManagedProcessRegistry?
     private let category: ManagedProcessCategory
     private let moduleID: ModuleID?
-    private var registeredPID: Int32?
+    private var processRegistration: ProcessRegistration?
 
     init(
         processRegistry: ManagedProcessRegistry? = nil,
@@ -130,43 +149,88 @@ final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
             }
         }
 
-        self.process = process
-        self.inputPipe = inputPipe
-        self.outputPipe = outputPipe
-        self.outputBatcher = outputBatcher
+        withOutputQueue {
+            self.process = process
+            self.inputPipe = inputPipe
+            self.outputPipe = outputPipe
+            self.outputBatcher = outputBatcher
+        }
         do {
             try process.run { [self] processIdentifier in
-                registeredPID = processIdentifier
-                processRegistry?.register(
-                    pid: processIdentifier,
-                    category: category,
-                    moduleID: moduleID
-                )
+                self.withOutputQueue {
+                    guard self.process === process else {
+                        let registration = Self.registerProcess(
+                            pid: processIdentifier,
+                            in: self.processRegistry,
+                            category: self.category,
+                            moduleID: self.moduleID
+                        )
+                        if let cleanupTask = process.terminate() {
+                            let registry = self.processRegistry
+                            Task {
+                                _ = await cleanupTask.value
+                                Self.unregisterProcess(registration, from: registry)
+                            }
+                        } else {
+                            Self.unregisterProcess(registration, from: self.processRegistry)
+                        }
+                        return
+                    }
+                    self.processRegistration = Self.registerProcess(
+                        pid: processIdentifier,
+                        in: self.processRegistry,
+                        category: self.category,
+                        moduleID: self.moduleID
+                    )
+                }
             }
             try? inputPipe?.fileHandleForReading.close()
             try? outputPipe.fileHandleForWriting.close()
         } catch {
             withOutputQueue {
                 outputDecoder.reset()
+                outputBatcher.finish()
+                closePipes()
+                self.process = nil
+                self.outputBatcher = nil
+                self.activeOperationID = nil
+                self.unregisterProcess()
             }
-            outputBatcher.finish()
-            closePipes()
-            self.process = nil
-            self.outputBatcher = nil
             onStateChange?(ProcessLifecycleEvent(
                 operationID: request.operationID,
                 state: .failed,
                 exitCode: nil,
                 message: error.localizedDescription
             ))
-            activeOperationID = nil
             throw error
         }
         scheduleTimeout(request.timeoutMilliseconds, for: process, operationID: request.operationID)
         if let input = request.standardInput, let inputPipe {
-            try inputPipe.fileHandleForWriting.write(contentsOf: input)
-            if !request.keepsStandardInputOpen {
-                try inputPipe.fileHandleForWriting.close()
+            do {
+                try inputPipe.fileHandleForWriting.write(contentsOf: input)
+                if !request.keepsStandardInputOpen {
+                    try inputPipe.fileHandleForWriting.close()
+                    withOutputQueue {
+                        if self.inputPipe === inputPipe {
+                            self.inputPipe = nil
+                        }
+                    }
+                }
+            } catch {
+                // Close stdin and terminate the child if still running, keeping
+                // `self.process` attached so `terminationHandler` drains output,
+                // closes remaining pipes, unregisters the registry token, and
+                // delivers `onTermination` cleanly once the child exits.
+                try? inputPipe.fileHandleForWriting.close()
+                withOutputQueue {
+                    if self.inputPipe === inputPipe {
+                        self.inputPipe = nil
+                    }
+                }
+                if process.isRunning {
+                    _ = process.terminate(gracePeriod: Self.forcedTerminationDelay)
+                }
+                throw error
             }
         }
         onStateChange?(ProcessLifecycleEvent(
@@ -205,7 +269,16 @@ final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
     }
 
     func send(_ input: Data) throws {
-        try inputPipe?.fileHandleForWriting.write(contentsOf: input)
+        let pipe: Pipe = try withOutputQueue {
+            guard process?.isRunning == true else {
+                throw MacStreamingProcessError.notRunning
+            }
+            guard let inputPipe else {
+                throw MacStreamingProcessError.standardInputUnavailable
+            }
+            return inputPipe
+        }
+        try pipe.fileHandleForWriting.write(contentsOf: input)
     }
 
     func stop() {
@@ -226,14 +299,32 @@ final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
             let batcher = outputBatcher
             let stoppedProcess = process
             let operationID = activeOperationID
+            let registration = processRegistration
             // Detach old resources before delivery can reenter start/stop.
             process = nil
             outputBatcher = nil
             activeOperationID = nil
+            processRegistration = nil
             closePipes()
-            unregisterProcess()
-            let terminationTask = stoppedProcess?.isRunning == true ? stoppedProcess?.terminate() : nil
-            if terminationTask != nil {
+            let wasRunning = stoppedProcess?.isRunning == true
+            let terminationTask = (wasRunning || stoppedProcess?.hasOwnedProcesses == true)
+                ? stoppedProcess?.terminate()
+                : nil
+            let registry = processRegistry
+            let trackedTermination: Task<Bool, Never>?
+            if let terminationTask {
+                // Retain the registry token until asynchronous SIGTERM/SIGKILL
+                // cleanup finishes so teardown can still discover and reap the process.
+                trackedTermination = Task<Bool, Never> {
+                    let terminated = await terminationTask.value
+                    Self.unregisterProcess(registration, from: registry)
+                    return terminated
+                }
+            } else {
+                Self.unregisterProcess(registration, from: registry)
+                trackedTermination = nil
+            }
+            if wasRunning, terminationTask != nil {
                 onStateChange?(ProcessLifecycleEvent(
                     operationID: operationID, state: .stopping,
                     exitCode: nil, message: "Process stopped"
@@ -241,7 +332,7 @@ final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
             }
             batcher?.append(finalOutput)
             batcher?.finish()
-            return terminationTask
+            return trackedTermination
         }
     }
 
@@ -255,9 +346,41 @@ final class MacStreamingProcess: StreamingProcess, @unchecked Sendable {
     }
 
     private func unregisterProcess() {
-        guard let registeredPID else { return }
-        processRegistry?.unregister(pid: registeredPID, category: category, moduleID: moduleID)
-        self.registeredPID = nil
+        let registration = processRegistration
+        processRegistration = nil
+        Self.unregisterProcess(registration, from: processRegistry)
+    }
+
+    private static func registerProcess(
+        pid: Int32,
+        in registry: ManagedProcessRegistry?,
+        category: ManagedProcessCategory,
+        moduleID: ModuleID?
+    ) -> ProcessRegistration? {
+        guard let registry, pid > 0 else { return nil }
+        if let moduleID {
+            let token = registry.registerOwnedProcess(
+                pid: pid,
+                category: category,
+                moduleID: moduleID
+            )
+            return .ownedToken(token)
+        }
+        registry.register(pid: pid, category: category, moduleID: nil)
+        return .rawPID(pid, category, nil)
+    }
+
+    private static func unregisterProcess(
+        _ registration: ProcessRegistration?,
+        from registry: ManagedProcessRegistry?
+    ) {
+        guard let registration, let registry else { return }
+        switch registration {
+        case .ownedToken(let token):
+            registry.unregisterOwnedProcess(token)
+        case .rawPID(let pid, let category, let moduleID):
+            registry.unregister(pid: pid, category: category, moduleID: moduleID)
+        }
     }
 
     private func scheduleTimeout(

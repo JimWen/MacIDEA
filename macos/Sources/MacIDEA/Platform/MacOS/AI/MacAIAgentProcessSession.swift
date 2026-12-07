@@ -3,6 +3,20 @@ import Foundation
 import MacIDEACoreContracts
 import MacIDEAModuleAPI
 
+enum MacAIAgentProcessSessionError: LocalizedError, Equatable, Sendable {
+    case notRunning
+    case standardInputClosed
+
+    var errorDescription: String? {
+        switch self {
+        case .notRunning:
+            return "Cannot write to standard input because the AI agent process is not running."
+        case .standardInputClosed:
+            return "Cannot write to standard input because the stream has already been closed."
+        }
+    }
+}
+
 /// Streams stdout/stderr from a CLI agent process inside an owned process group.
 ///
 /// Uses `MacManagedProcess` + `ManagedProcessRegistry` so cancellation, thread
@@ -19,6 +33,7 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
     private var isStopped = false
+    private var isStandardInputClosed = false
 
     init(
         processRegistry: ManagedProcessRegistry,
@@ -55,9 +70,8 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
         drainGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { drainGroup.leave() }
-            while true {
-                let data = outRead.availableData
-                if data.isEmpty { break }
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            while let data = Self.readAvailableChunk(from: outRead, into: &buffer) {
                 onEvent(.stdout(data))
             }
         }
@@ -65,9 +79,8 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
         drainGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { drainGroup.leave() }
-            while true {
-                let data = errRead.availableData
-                if data.isEmpty { break }
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            while let data = Self.readAvailableChunk(from: errRead, into: &buffer) {
                 onEvent(.stderr(data))
             }
         }
@@ -76,6 +89,7 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
             drainGroup.notify(queue: DispatchQueue.global(qos: .utility)) {
                 guard let self else { return }
                 let shouldEmit = self.lock.withLock { () -> Bool in
+                    self.isStandardInputClosed = true
                     self.unregisterLocked()
                     self.closePipesLocked()
                     self.process = nil
@@ -93,6 +107,7 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
             self.outputPipe = outputPipe
             self.errorPipe = errorPipe
             self.isStopped = false
+            self.isStandardInputClosed = request.standardInput != nil
         }
 
         do {
@@ -132,8 +147,15 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
     }
 
     func writeStandardInput(_ data: Data) throws {
-        let handle = lock.withLock { isStopped ? nil : inputPipe?.fileHandleForWriting }
-        guard let handle else { return }
+        let handle: FileHandle = try lock.withLock {
+            guard !isStopped, process?.isRunning == true else {
+                throw MacAIAgentProcessSessionError.notRunning
+            }
+            guard !isStandardInputClosed, let handle = inputPipe?.fileHandleForWriting else {
+                throw MacAIAgentProcessSessionError.standardInputClosed
+            }
+            return handle
+        }
         stdinWriteQueue.async { [weak self] in
             guard let self else { return }
             self.writeChunked(data, to: handle)
@@ -141,10 +163,39 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
     }
 
     func closeStandardInput() {
-        let handle = lock.withLock { inputPipe?.fileHandleForWriting }
+        let handle: FileHandle? = lock.withLock {
+            isStandardInputClosed = true
+            return inputPipe?.fileHandleForWriting
+        }
         guard let handle else { return }
         stdinWriteQueue.async {
             try? handle.close()
+        }
+    }
+
+    private static func readAvailableChunk(
+        from handle: FileHandle,
+        into buffer: inout [UInt8]
+    ) -> Data? {
+        // Use POSIX read(2) directly instead of NSFileHandle.availableData (which
+        // throws an uncatchable Obj-C NSException if closed concurrently) or
+        // FileHandle.read(upToCount:) (which blocks until the full buffer fills).
+        withExtendedLifetime(handle) {
+            let descriptor = handle.fileDescriptor
+            guard descriptor >= 0 else { return nil }
+            while true {
+                let count = Darwin.read(descriptor, &buffer, buffer.count)
+                if count > 0 {
+                    return Data(buffer[0..<count])
+                }
+                if count == 0 {
+                    return nil
+                }
+                if errno == EINTR {
+                    continue
+                }
+                return nil
+            }
         }
     }
 
@@ -167,14 +218,20 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
     func stopAndWait() async -> Bool {
         let activeProcess: MacManagedProcess? = lock.withLock {
             isStopped = true
+            isStandardInputClosed = true
             let current = process
             process = nil
-            closePipesLocked()
+            try? inputPipe?.fileHandleForReading.close()
+            try? inputPipe?.fileHandleForWriting.close()
+            inputPipe = nil
             return current
         }
 
         guard let activeProcess else {
-            lock.withLock { unregisterLocked() }
+            lock.withLock {
+                closePipesLocked()
+                unregisterLocked()
+            }
             return true
         }
 
@@ -187,7 +244,10 @@ final class MacAIAgentProcessSession: AIAgentProcessSession, @unchecked Sendable
                 continuation.resume(returning: result)
             }
         }
-        lock.withLock { unregisterLocked() }
+        lock.withLock {
+            closePipesLocked()
+            unregisterLocked()
+        }
         return stopped
     }
 

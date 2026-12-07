@@ -815,3 +815,69 @@ fn search_ranks_exact_file_and_symbol_matches_before_truncating() {
     assert_eq!(first_type["symbolName"], "SQLCompiler");
     assert_eq!(first_type["path"], "z/compiler.py");
 }
+
+#[cfg(unix)]
+#[test]
+fn scoped_replacement_marks_preview_incomplete_when_unreadable_subdir_was_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    struct RestorePermissionsGuard(PathBuf);
+    impl Drop for RestorePermissionsGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let files = SearchFixture::new("skipped-subdir-preview");
+    let readable = files.root.join("readable");
+    let locked = files.root.join("locked");
+    fs::create_dir_all(&readable).unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(readable.join("app.txt"), "needle\n").unwrap();
+    fs::write(locked.join("secret.txt"), "needle\n").unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestorePermissionsGuard(locked);
+
+    // Normal search still succeeds and finds matches in readable siblings.
+    assert_eq!(
+        files.search_paths(json!({"query": "needle"})),
+        ["readable/app.txt"]
+    );
+
+    // Project replacement preview must NOT report complete while `locked` was skipped.
+    let project_preview = files.command(
+        "workspace.replacePreview",
+        json!({
+            "query": "needle",
+            "replacement": "fixed",
+            "scope": {"kind": "project"}
+        }),
+    );
+    assert_eq!(project_preview["status"], "incomplete", "{project_preview}");
+    let issues = project_preview["issues"]
+        .as_array()
+        .expect("incomplete issues");
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue["path"] == "locked" && issue["code"] == "permission_denied"),
+        "expected permission_denied issue for skipped subdir: {project_preview}"
+    );
+
+    // A directory scope strictly outside the skipped subtree remains complete.
+    let dir_preview = files.command(
+        "workspace.replacePreview",
+        json!({
+            "query": "needle",
+            "replacement": "fixed",
+            "scope": {"kind": "directory", "path": "readable"}
+        }),
+    );
+    assert_eq!(dir_preview["status"], "complete", "{dir_preview}");
+    assert_eq!(dir_preview["files"].as_array().unwrap().len(), 1);
+}

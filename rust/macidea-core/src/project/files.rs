@@ -11,9 +11,10 @@ use nucleo_matcher::{Config as FuzzyConfig, Matcher as FuzzyMatcher, Utf32Str};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Default workspace exclusions, also used by Git discovery for generated directories.
 pub(crate) const BUILT_IN_HIDDEN_DIRECTORIES: &[&str] = &[
@@ -646,14 +647,14 @@ pub fn read_file(request: FileReadRequest) -> Result<FileReadResponse, CoreError
     })
 }
 
-/// Replaces one workspace-contained file and refreshes its cached search entry.
+/// Replaces one workspace-contained file atomically and refreshes its cached search entry.
 pub fn write_file(request: FileWriteRequest) -> Result<FileWriteResponse, CoreError> {
     let root = existing_root(&request.root)?;
     let path = writable_relative_path(&root, &request.path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, request.text.as_bytes()).map_err(|error| {
+    write_file_atomically(&path, request.text.as_bytes()).map_err(|error| {
         CoreError::new(ErrorCode::PermissionDenied, "Could not write file")
             .with_details(error.to_string())
     })?;
@@ -662,6 +663,123 @@ pub fn write_file(request: FileWriteRequest) -> Result<FileWriteResponse, CoreEr
         path: relative_path(&path, &root),
         bytes_written: request.text.len(),
     })
+}
+
+static NEXT_ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Removes a staged temporary file if an atomic write exits before rename succeeds.
+struct AtomicTempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl AtomicTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for AtomicTempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomically_with_writer(path, |file| file.write_all(bytes))
+}
+
+fn write_file_atomically_with_writer<F>(path: &Path, write_contents: F) -> io::Result<()>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<()>,
+{
+    let existing_permissions = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing to overwrite symlink",
+                ));
+            }
+            if metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Target path is a directory",
+                ));
+            }
+            if metadata.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Target file is read-only",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // Refuse hard-linked targets so atomic rename cannot silently
+                // diverge aliases or break containment shared outside the workspace.
+                if metadata.nlink() > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Refusing to overwrite hard-linked file",
+                    ));
+                }
+            }
+            Some(metadata.permissions())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (mut temp_file, temp_path) = create_unique_temp_file(parent)?;
+    let mut cleanup_guard = AtomicTempFileGuard::new(temp_path.clone());
+
+    // Preserve the existing file's mode bits before renaming into place.
+    if let Some(permissions) = existing_permissions {
+        temp_file.set_permissions(permissions)?;
+    }
+    write_contents(&mut temp_file)?;
+    temp_file.flush()?;
+    temp_file.sync_all()?;
+    drop(temp_file);
+
+    fs::rename(&temp_path, path)?;
+    cleanup_guard.disarm();
+    Ok(())
+}
+
+fn create_unique_temp_file(parent: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".macidea-write-{pid}-{seq}.tmp"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not allocate unique temporary file for atomic write",
+    ))
 }
 
 /// Effective built-in plus caller-supplied rules for excluding workspace paths.
@@ -1238,4 +1356,163 @@ pub(crate) fn is_plain_text(text: &str) -> bool {
 
 fn is_word_character(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_' || character == '$'
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "macidea-atomic-write-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp workspace");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("list temp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".macidea-write-"))
+            .collect()
+    }
+
+    #[test]
+    fn write_file_atomically_overwrites_preserves_permissions_and_cleans_temp_files() {
+        let dir = TempDirGuard::new("overwrite-perms");
+        let target = dir.0.join("script.sh");
+        fs::write(&target, "#!/bin/sh\necho old\n").expect("seed file");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o750))
+                .expect("set custom executable permissions");
+        }
+
+        let response = write_file(FileWriteRequest {
+            root: dir.0.to_string_lossy().into_owned(),
+            path: "script.sh".to_string(),
+            text: "#!/bin/sh\necho updated\n".to_string(),
+        })
+        .expect("atomic overwrite should succeed");
+
+        assert_eq!(response.path, "script.sh");
+        assert_eq!(response.bytes_written, "#!/bin/sh\necho updated\n".len());
+        assert_eq!(
+            fs::read_to_string(&target).expect("read overwritten file"),
+            "#!/bin/sh\necho updated\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)
+                .expect("read metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o750,
+                "atomic overwrite must preserve existing file permissions"
+            );
+        }
+        assert!(
+            temp_entries(&dir.0).is_empty(),
+            "no temporary files should remain after atomic rename"
+        );
+    }
+
+    #[test]
+    fn write_file_error_cleans_up_temp_file_and_preserves_original_content() {
+        let dir = TempDirGuard::new("error-cleanup");
+        let target = dir.0.join("important.txt");
+        fs::write(&target, "original-content").expect("seed original file");
+
+        // Simulate an I/O failure mid-write: the original file must stay intact
+        // and the temporary file created in the same directory must be removed.
+        let error = write_file_atomically_with_writer(&target, |file| {
+            file.write_all(b"partial-bytes")?;
+            Err(io::Error::other("simulated disk full"))
+        })
+        .expect_err("simulated write error must fail");
+        assert!(error.to_string().contains("simulated disk full"));
+        assert_eq!(
+            fs::read_to_string(&target).expect("original file must remain untouched"),
+            "original-content"
+        );
+        assert!(
+            temp_entries(&dir.0).is_empty(),
+            "failed atomic write must remove temporary staging file"
+        );
+
+        // Overwriting a directory target must also fail cleanly without leaking temps.
+        let subdir = dir.0.join("existing-dir");
+        fs::create_dir(&subdir).expect("create subdir");
+        let dir_error = write_file(FileWriteRequest {
+            root: dir.0.to_string_lossy().into_owned(),
+            path: "existing-dir".to_string(),
+            text: "nope".to_string(),
+        })
+        .expect_err("directory target must fail");
+        assert!(matches!(dir_error.code, ErrorCode::PermissionDenied));
+        assert!(temp_entries(&dir.0).is_empty());
+
+        // Writing over a read-only file must reject and preserve original bytes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let readonly = dir.0.join("readonly.txt");
+            fs::write(&readonly, "locked").expect("seed readonly");
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o444))
+                .expect("mark readonly");
+            let ro_error = write_file(FileWriteRequest {
+                root: dir.0.to_string_lossy().into_owned(),
+                path: "readonly.txt".to_string(),
+                text: "clobber".to_string(),
+            })
+            .expect_err("readonly target must be rejected");
+            assert!(matches!(ro_error.code, ErrorCode::PermissionDenied));
+            assert_eq!(
+                fs::read_to_string(&readonly).expect("read readonly"),
+                "locked"
+            );
+            assert!(temp_entries(&dir.0).is_empty());
+            // Restore write bit so TempDirGuard cleanup always succeeds.
+            let _ = fs::set_permissions(&readonly, fs::Permissions::from_mode(0o644));
+
+            // Hard-linked targets must be rejected so atomic rename never diverges aliases.
+            let linked_a = dir.0.join("linked_a.txt");
+            let linked_b = dir.0.join("linked_b.txt");
+            fs::write(&linked_a, "shared").expect("seed hard-link source");
+            fs::hard_link(&linked_a, &linked_b).expect("create hard link");
+            let hl_error = write_file(FileWriteRequest {
+                root: dir.0.to_string_lossy().into_owned(),
+                path: "linked_b.txt".to_string(),
+                text: "diverged".to_string(),
+            })
+            .expect_err("hard-linked target must be rejected");
+            assert!(matches!(hl_error.code, ErrorCode::PermissionDenied));
+            assert_eq!(fs::read_to_string(&linked_a).unwrap(), "shared");
+            assert_eq!(fs::read_to_string(&linked_b).unwrap(), "shared");
+            assert!(temp_entries(&dir.0).is_empty());
+        }
+    }
 }

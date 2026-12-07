@@ -53,6 +53,24 @@ impl ReplacementScope {
             }
         }
     }
+
+    fn overlaps_skipped_entry(&self, skipped: &str) -> bool {
+        match self {
+            Self::Project {} => true,
+            Self::Files { .. } => false,
+            Self::Directory { path: directory } => {
+                directory.is_empty()
+                    || skipped.is_empty()
+                    || skipped == directory
+                    || skipped
+                        .strip_prefix(directory)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                    || directory
+                        .strip_prefix(skipped)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            }
+        }
+    }
 }
 
 /// Produces a complete or explicitly incomplete preview without writing files.
@@ -118,6 +136,16 @@ pub(super) fn preview(
             let index = shared.read().map_err(|_| {
                 CoreError::new(ErrorCode::Unknown, "Search index lock was poisoned")
             })?;
+            for skipped in index.skipped_paths() {
+                if scope.overlaps_skipped_entry(skipped) {
+                    mark_incomplete(
+                        &mut response,
+                        (!skipped.is_empty()).then(|| skipped.clone()),
+                        "permission_denied",
+                        "Skipped an unreadable or inaccessible workspace entry during indexing.",
+                    );
+                }
+            }
             for id in index
                 .candidate_ids(
                     &request.query,

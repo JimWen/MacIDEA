@@ -899,11 +899,18 @@ public enum AIAgentPromptBuilder {
 
         if !attachments.isEmpty {
             var contextParts: [String] = []
+            // Bound disk reads to at most 4 UTF-8 bytes per allowed character so
+            // attaching a huge file never loads the full file into memory.
+            let maxAttachedFileBytes = maxAttachedFileCharacters * 4
             for attachment in attachments {
                 switch attachment.kind {
                 case .file(let relativePath):
-                    if let content = try? await host.readFile(relativePath: relativePath, rootPath: rootPath) {
-                        let clipped = content.count > maxAttachedFileCharacters
+                    if let (content, wasTruncated) = try? await host.readFilePrefix(
+                        relativePath: relativePath,
+                        rootPath: rootPath,
+                        maxBytes: maxAttachedFileBytes
+                    ) {
+                        let clipped = (wasTruncated || content.count > maxAttachedFileCharacters)
                             ? String(content.prefix(maxAttachedFileCharacters)) + "\n... [truncated]"
                             : content
                         contextParts.append("File: \(relativePath)\n```\n\(clipped)\n```")

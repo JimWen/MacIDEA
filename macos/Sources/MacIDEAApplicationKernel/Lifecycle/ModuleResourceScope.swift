@@ -86,6 +86,19 @@ public final class ModuleResourceScope: ModuleResourceManaging, ModuleLeaseManag
         touch()
     }
 
+    public func adoptActiveResources(from other: ModuleResourceScope) {
+        var adopted = false
+        for (id, entry) in other.resources where entry.value.isModuleResourceActive {
+            if resources[id] == nil {
+                resources[id] = entry
+                adopted = true
+            }
+        }
+        if adopted {
+            touch()
+        }
+    }
+
     private func releaseLease(id: UUID) {
         leases.removeValue(forKey: id)
         touch()

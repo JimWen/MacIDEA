@@ -1,4 +1,4 @@
-//! Deterministic application services shared by the macOS and Windows hosts.
+//! Deterministic application services for the macOS host.
 
 use std::path::Path;
 

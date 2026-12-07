@@ -79,6 +79,8 @@ final class MacAIAgentWorkspaceBridge: AIAgentWorkspaceHost {
         return results.sorted()
     }
 
+    private static let maxFullFileReadBytes = 32 * 1024 * 1024
+
     func readFile(relativePath: String, rootPath: String) async throws -> String {
         let targetURL = try resolveContainedURL(relativePath: relativePath, rootPath: rootPath)
         if let openText = callbacks.readOpenDocumentText(targetURL) {
@@ -87,8 +89,132 @@ final class MacAIAgentWorkspaceBridge: AIAgentWorkspaceHost {
         guard fileStorage.fileExists(at: targetURL) else {
             throw AIAgentWorkspaceHostError.fileNotFound(relativePath)
         }
-        let data = try fileStorage.readData(from: targetURL, options: [])
+        let (data, wasTruncated) = try Self.readBoundedRegularFileData(
+            at: targetURL,
+            maxBytes: Self.maxFullFileReadBytes,
+            relativePath: relativePath
+        )
+        if wasTruncated {
+            throw AIAgentWorkspaceHostError.commandFailed(
+                "File '\(relativePath)' exceeds the \(Self.maxFullFileReadBytes / (1024 * 1024)) MB read limit."
+            )
+        }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    func readFilePrefix(
+        relativePath: String,
+        rootPath: String,
+        maxBytes: Int
+    ) async throws -> (text: String, wasTruncated: Bool) {
+        let boundedLimit = max(0, maxBytes)
+        let targetURL = try resolveContainedURL(relativePath: relativePath, rootPath: rootPath)
+        if let openText = callbacks.readOpenDocumentText(targetURL) {
+            return Self.trimTextToUTF8Prefix(openText, maxBytes: boundedLimit)
+        }
+        guard fileStorage.fileExists(at: targetURL) else {
+            throw AIAgentWorkspaceHostError.fileNotFound(relativePath)
+        }
+        let (data, wasTruncated) = try Self.readBoundedRegularFileData(
+            at: targetURL,
+            maxBytes: boundedLimit,
+            relativePath: relativePath
+        )
+        let validPrefix = wasTruncated ? Self.trimIncompleteTrailingUTF8(data) : data
+        return (String(decoding: validPrefix, as: UTF8.self), wasTruncated)
+    }
+
+    private nonisolated static func readBoundedRegularFileData(
+        at url: URL,
+        maxBytes: Int,
+        relativePath: String
+    ) throws -> (data: Data, wasTruncated: Bool) {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            if errno == ENOENT {
+                throw AIAgentWorkspaceHostError.fileNotFound(relativePath)
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var info = stat()
+        guard Darwin.fstat(descriptor, &info) == 0 else {
+            let err = errno
+            Darwin.close(descriptor)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(descriptor)
+            throw AIAgentWorkspaceHostError.commandFailed("Target '\(relativePath)' is not a regular file.")
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let readBudget = maxBytes.addingReportingOverflow(1).overflow ? maxBytes : maxBytes + 1
+        var collected = Data()
+        collected.reserveCapacity(min(readBudget, 64 * 1024))
+        while collected.count < readBudget {
+            let remaining = readBudget - collected.count
+            guard let chunk = try handle.read(upToCount: min(remaining, 64 * 1024)),
+                  !chunk.isEmpty else {
+                break
+            }
+            collected.append(chunk)
+        }
+        if collected.count > maxBytes {
+            return (Data(collected.prefix(maxBytes)), true)
+        }
+        return (collected, false)
+    }
+
+    private nonisolated static func trimTextToUTF8Prefix(
+        _ text: String,
+        maxBytes: Int
+    ) -> (text: String, wasTruncated: Bool) {
+        guard text.utf8.count > maxBytes else {
+            return (text, false)
+        }
+        var endIndex = text.utf8.index(text.utf8.startIndex, offsetBy: maxBytes)
+        while endIndex > text.utf8.startIndex && endIndex.samePosition(in: text) == nil {
+            endIndex = text.utf8.index(before: endIndex)
+        }
+        let scalarIndex = endIndex.samePosition(in: text) ?? text.startIndex
+        return (String(text[..<scalarIndex]), true)
+    }
+
+    private nonisolated static func trimIncompleteTrailingUTF8(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let base = data.startIndex
+        let count = data.count
+        var trailingContinuations = 0
+        while trailingContinuations < min(3, count) {
+            let byte = data[base + count - 1 - trailingContinuations]
+            if (byte & 0xC0) == 0x80 {
+                trailingContinuations += 1
+            } else {
+                break
+            }
+        }
+        let leadOffset = count - 1 - trailingContinuations
+        guard leadOffset >= 0 else {
+            return data
+        }
+        let leadByte = data[base + leadOffset]
+        let expectedLength: Int
+        if leadByte < 0x80 {
+            expectedLength = 1
+        } else if (leadByte & 0xE0) == 0xC0 {
+            expectedLength = 2
+        } else if (leadByte & 0xF0) == 0xE0 {
+            expectedLength = 3
+        } else if (leadByte & 0xF8) == 0xF0 {
+            expectedLength = 4
+        } else {
+            return data
+        }
+        let actualLength = trailingContinuations + 1
+        if actualLength < expectedLength {
+            return Data(data[base..<(base + leadOffset)])
+        }
+        return data
     }
 
     func writeFile(

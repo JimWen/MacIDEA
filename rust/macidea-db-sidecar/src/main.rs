@@ -25,9 +25,11 @@ use sqlx::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufWriter, Read, Write},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -265,6 +267,15 @@ struct ServerPoolCache {
     any: HashMap<String, AnyPool>,
     any_order: VecDeque<String>,
     sqlite_identities: HashMap<String, Option<(u64, u64)>>,
+    eviction_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ServerPoolCache {
+    fn drop(&mut self) {
+        for handle in self.eviction_tasks.drain(..) {
+            handle.abort();
+        }
+    }
 }
 
 impl ServerPoolCache {
@@ -406,19 +417,24 @@ impl ServerPoolCache {
         order.push_back(key.to_string());
     }
 
+    fn prune_finished_evictions(&mut self) {
+        self.eviction_tasks.retain(|handle| !handle.is_finished());
+    }
+
     fn evict_key(&mut self, key: &str) {
+        self.prune_finished_evictions();
         self.direct_order.retain(|existing| existing != key);
         self.any_order.retain(|existing| existing != key);
         self.sqlite_identities.remove(key);
         if let Some(pool) = self.direct.remove(key) {
-            tokio::spawn(async move {
+            self.eviction_tasks.push(tokio::spawn(async move {
                 let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
-            });
+            }));
         }
         if let Some(pool) = self.any.remove(key) {
-            tokio::spawn(async move {
+            self.eviction_tasks.push(tokio::spawn(async move {
                 let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
-            });
+            }));
         }
     }
 
@@ -438,6 +454,15 @@ impl ServerPoolCache {
         }
         for (_, pool) in self.any.drain() {
             let _ = tokio::time::timeout(POOL_CLOSE_TIMEOUT, pool.close()).await;
+        }
+        for handle in self.eviction_tasks.drain(..) {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(POOL_CLOSE_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         }
     }
 }
@@ -2859,11 +2884,19 @@ async fn query_direct(pool: &DirectPool, sql: &str, values: &[Value], limit: u32
                 .execute(&mut *conn)
                 .await
                 .map_err(db_error)?;
-            let outcome = {
-                let mut stream = bind_mysql(sqlx::query(sql), values)?.fetch(&mut *conn);
-                collect_query_rows(&mut stream, maximum, &mut rows, mysql_row_json).await
+            let outcome = match bind_mysql(sqlx::query(sql), values) {
+                Ok(query) => {
+                    let mut stream = query.fetch(&mut *conn);
+                    collect_query_rows(&mut stream, maximum, &mut rows, mysql_row_json).await
+                }
+                Err(error) => Err(error),
             };
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            if let Err(cleanup_err) = sqlx::query("ROLLBACK").execute(&mut *conn).await {
+                // Evict the poisoned connection instead of returning an open read-only transaction.
+                let _ = conn.close().await;
+                outcome?;
+                return Err(db_error(cleanup_err));
+            }
             outcome?
         }
         DirectPool::Postgres(pool) => {
@@ -2872,11 +2905,19 @@ async fn query_direct(pool: &DirectPool, sql: &str, values: &[Value], limit: u32
                 .execute(&mut *conn)
                 .await
                 .map_err(db_error)?;
-            let outcome = {
-                let mut stream = bind_postgres(sqlx::query(sql), values)?.fetch(&mut *conn);
-                collect_query_rows(&mut stream, maximum, &mut rows, postgres_row_json).await
+            let outcome = match bind_postgres(sqlx::query(sql), values) {
+                Ok(query) => {
+                    let mut stream = query.fetch(&mut *conn);
+                    collect_query_rows(&mut stream, maximum, &mut rows, postgres_row_json).await
+                }
+                Err(error) => Err(error),
             };
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            if let Err(cleanup_err) = sqlx::query("ROLLBACK").execute(&mut *conn).await {
+                // Evict the poisoned connection instead of returning an open read-only transaction.
+                let _ = conn.close().await;
+                outcome?;
+                return Err(db_error(cleanup_err));
+            }
             outcome?
         }
         DirectPool::Sqlite(pool) => {
@@ -2885,13 +2926,22 @@ async fn query_direct(pool: &DirectPool, sql: &str, values: &[Value], limit: u32
                 .execute(&mut *conn)
                 .await
                 .map_err(db_error)?;
-            let outcome = {
-                let mut stream = bind_sqlite(sqlx::query(sql), values)?.fetch(&mut *conn);
-                collect_query_rows(&mut stream, maximum, &mut rows, sqlite_row_json).await
+            let outcome = match bind_sqlite(sqlx::query(sql), values) {
+                Ok(query) => {
+                    let mut stream = query.fetch(&mut *conn);
+                    collect_query_rows(&mut stream, maximum, &mut rows, sqlite_row_json).await
+                }
+                Err(error) => Err(error),
             };
-            let _ = sqlx::query("PRAGMA query_only = OFF")
+            if let Err(cleanup_err) = sqlx::query("PRAGMA query_only = OFF")
                 .execute(&mut *conn)
-                .await;
+                .await
+            {
+                // Evict the poisoned connection instead of returning one stuck in query_only=ON.
+                let _ = conn.close().await;
+                outcome?;
+                return Err(db_error(cleanup_err));
+            }
             outcome?
         }
     };
@@ -4293,20 +4343,29 @@ async fn restore_sql_bytes(pool: &AnyPool, kind: &str, schema: &str, bytes: &[u8
             Ok(json!({"rowsAffected": result.rows_affected()}))
         }
         .await;
+        let mut poisoned_conn = false;
         let final_result: DbResult = match restore_outcome {
             Ok(value) => {
                 if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
-                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                        poisoned_conn = true;
+                    }
                     Err(db_error(err))
                 } else {
                     Ok(value)
                 }
             }
             Err(err) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                if sqlx::query("ROLLBACK").execute(&mut *conn).await.is_err() {
+                    poisoned_conn = true;
+                }
                 Err(err)
             }
         };
+        if poisoned_conn {
+            let _ = conn.close().await;
+            return final_result;
+        }
         if kind == "sqlite" {
             if let Err(fk_err) = sqlx::query("PRAGMA foreign_keys=ON")
                 .execute(&mut *conn)
@@ -4521,6 +4580,297 @@ async fn write_sql_backup<W: Write>(
     Ok(())
 }
 
+static NEXT_EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ExportTempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl ExportTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ExportTempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    digest: Sha256,
+    byte_count: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            digest: Sha256::new(),
+            byte_count: 0,
+        }
+    }
+
+    fn into_inner(self) -> (W, u64, String) {
+        (
+            self.inner,
+            self.byte_count,
+            hex::encode(self.digest.finalize()),
+        )
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.digest.update(&buf[..written]);
+        self.byte_count += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn is_macos_system_root_symlink(path: &Path, metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == 0 && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, metadata);
+        false
+    }
+}
+
+fn reject_symlinked_ancestors(dir: &Path) -> io::Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component);
+        if prefix.as_os_str().is_empty() || prefix == Path::new("/") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    if !is_macos_system_root_symlink(&prefix, &metadata) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Refusing to traverse symlinked backup directory: {}",
+                                prefix.display()
+                            ),
+                        ));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Backup ancestor path is not a directory",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    reject_symlinked_ancestors(dir)?;
+    if let Ok(metadata) = fs::symlink_metadata(dir) {
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing to write backup through a symlinked directory",
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Backup parent path exists and is not a directory",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = metadata.permissions().mode();
+            let current_uid = unsafe { libc::geteuid() };
+            if metadata.uid() == current_uid {
+                if (mode & 0o077) != 0 {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                }
+            } else if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing to write backup into a writable non-sticky directory owned by another user",
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    while !cursor.as_os_str().is_empty() {
+        match fs::symlink_metadata(cursor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    if !is_macos_system_root_symlink(cursor, &metadata) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Refusing to create backup directory beneath a symlink",
+                        ));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Backup ancestor path is not a directory",
+                    ));
+                }
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(cursor.to_path_buf());
+                match cursor.parent() {
+                    Some(parent) if parent != cursor => cursor = parent,
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for component in missing.into_iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&component) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn create_private_temp_file(parent: &Path) -> io::Result<(File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".macidea-backup-{pid}-{seq}.tmp"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not allocate unique temporary backup file",
+    ))
+}
+
+fn validate_export_target(target_path: &Path) -> Result<&Path, (String, String)> {
+    if target_path.file_name().is_none() {
+        return Err((
+            "invalid_export".into(),
+            "Output file path must include a file name".into(),
+        ));
+    }
+    match fs::symlink_metadata(target_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err((
+                    "export_failed".into(),
+                    "Refusing to overwrite symlink target".into(),
+                ));
+            }
+            if metadata.is_dir() {
+                return Err(("export_failed".into(), "Output path is a directory".into()));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(export_io_error(error)),
+    }
+    Ok(target_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(".")))
+}
+
+struct AtomicPrivateExport {
+    output: HashingWriter<BufWriter<File>>,
+    temp_path: PathBuf,
+    target_path: PathBuf,
+    guard: ExportTempFileGuard,
+}
+
+impl AtomicPrivateExport {
+    fn open(path: &str) -> Result<Self, (String, String)> {
+        if path.trim().is_empty() {
+            return Err((
+                "invalid_export".into(),
+                "Output file path is required".into(),
+            ));
+        }
+        let target_path = PathBuf::from(path);
+        let parent = validate_export_target(&target_path)?.to_path_buf();
+        create_private_dir_all(&parent).map_err(export_io_error)?;
+        let (file, temp_path) = create_private_temp_file(&parent).map_err(export_io_error)?;
+        let guard = ExportTempFileGuard::new(temp_path.clone());
+        Ok(Self {
+            output: HashingWriter::new(BufWriter::new(file)),
+            temp_path,
+            target_path,
+            guard,
+        })
+    }
+
+    fn writer(&mut self) -> &mut HashingWriter<BufWriter<File>> {
+        &mut self.output
+    }
+
+    fn commit(mut self) -> Result<(u64, String), (String, String)> {
+        self.output.flush().map_err(export_io_error)?;
+        let (buf_writer, byte_count, sha256) = self.output.into_inner();
+        let file = buf_writer
+            .into_inner()
+            .map_err(|error| export_io_error(error.into_error()))?;
+        file.sync_all().map_err(export_io_error)?;
+        drop(file);
+
+        // Re-check target immediately before rename so a symlink cannot be replaced silently.
+        let _ = validate_export_target(&self.target_path)?;
+        fs::rename(&self.temp_path, &self.target_path).map_err(export_io_error)?;
+        self.guard.disarm();
+        Ok((byte_count, sha256))
+    }
+}
+
 async fn export_sql_to_file(
     pool: &AnyPool,
     direct: &DirectPool,
@@ -4532,16 +4882,9 @@ async fn export_sql_to_file(
     limit: u32,
     path: &str,
 ) -> DbResult {
-    if path.trim().is_empty() {
-        return Err((
-            "invalid_export".into(),
-            "Output file path is required".into(),
-        ));
-    }
-    let file = File::create(path).map_err(export_io_error)?;
-    let mut output = BufWriter::new(file);
+    let mut export = AtomicPrivateExport::open(path)?;
     write_sql_backup(
-        &mut output,
+        export.writer(),
         pool,
         direct,
         kind,
@@ -4552,9 +4895,7 @@ async fn export_sql_to_file(
         limit,
     )
     .await?;
-    output.flush().map_err(export_io_error)?;
-    drop(output);
-    let (byte_count, sha256) = sha256_file(path)?;
+    let (byte_count, sha256) = export.commit()?;
     Ok(json!({
         "path": path,
         "byteCount": byte_count,
@@ -4568,23 +4909,6 @@ fn write_export<W: Write>(output: &mut W, text: &str) -> Result<(), (String, Str
 
 fn export_io_error(error: io::Error) -> (String, String) {
     ("export_failed".into(), error.to_string())
-}
-
-fn sha256_file(path: &str) -> Result<(u64, String), (String, String)> {
-    let file = File::open(path).map_err(export_io_error)?;
-    let mut reader = BufReader::new(file);
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut byte_count = 0u64;
-    loop {
-        let bytes_read = reader.read(&mut buffer).map_err(export_io_error)?;
-        if bytes_read == 0 {
-            break;
-        }
-        digest.update(&buffer[..bytes_read]);
-        byte_count += bytes_read as u64;
-    }
-    Ok((byte_count, hex::encode(digest.finalize())))
 }
 
 async fn database_objects(
@@ -5040,50 +5364,89 @@ fn metadata_rows_value(rows: Vec<sqlx::any::AnyRow>) -> DbResult {
 fn row_json(row: &sqlx::any::AnyRow) -> Result<Value, (String, String)> {
     let mut object = Map::new();
     for (index, column) in row.columns().iter().enumerate() {
-        let raw = row.try_get_raw(index).map_err(db_error)?;
-        let value = if raw.is_null() {
-            Value::Null
-        } else if column.type_info().is_null() {
-            typed_value(row, index, raw.type_info().name())
-        } else {
-            typed_value(row, index, column.type_info().name())
-        };
+        let value = decode_any_cell(row, index)?;
         object.insert(column.name().to_string(), value);
     }
     Ok(Value::Object(object))
 }
 
-fn typed_value(row: &sqlx::any::AnyRow, index: usize, kind: &str) -> Value {
-    match kind.to_ascii_uppercase().as_str() {
-        "BOOL" | "BOOLEAN" => row
-            .try_get::<bool, _>(index)
-            .map(Value::Bool)
-            .unwrap_or_else(|_| text_value(row, index)),
-        "INT" | "INT2" | "INT4" | "INT8" | "INT16" | "INT32" | "INT64" | "INTEGER" | "BIGINT"
-        | "SMALLINT" | "TINYINT" => row
-            .try_get::<i64, _>(index)
-            .map(|v| json!(v))
-            .unwrap_or_else(|_| text_value(row, index)),
-        "FLOAT" | "FLOAT4" | "FLOAT8" | "REAL" | "DOUBLE" | "DOUBLE PRECISION" => row
-            .try_get::<f64, _>(index)
-            .map(|v| json!(v))
-            .unwrap_or_else(|_| text_value(row, index)),
-        "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => row
-            .try_get::<Vec<u8>, _>(index)
-            .map(tagged_binary)
-            .unwrap_or_else(|_| text_value(row, index)),
-        _ => text_value(row, index),
-    }
+fn float_json_value(value: f64) -> Value {
+    serde_json::Number::from_f64(value)
+        .map(Value::Number)
+        .unwrap_or_else(|| Value::String(value.to_string()))
 }
 
-fn text_value(row: &sqlx::any::AnyRow, index: usize) -> Value {
+fn decode_any_cell(row: &sqlx::any::AnyRow, index: usize) -> Result<Value, (String, String)> {
+    use sqlx::any::AnyTypeInfoKind;
+
+    let raw = row.try_get_raw(index).map_err(db_error)?;
+    if raw.is_null() {
+        return Ok(Value::Null);
+    }
+    let effective_kind = match raw.type_info().kind() {
+        AnyTypeInfoKind::Null => row.columns()[index].type_info().kind(),
+        runtime_kind => runtime_kind,
+    };
+    let primary = match effective_kind {
+        AnyTypeInfoKind::Null => Ok(Value::Null),
+        AnyTypeInfoKind::Bool => row.try_get::<bool, _>(index).map(Value::Bool),
+        AnyTypeInfoKind::SmallInt => row
+            .try_get::<i16, _>(index)
+            .map(|v| json!(v))
+            .or_else(|_| row.try_get::<i64, _>(index).map(|v| json!(v))),
+        AnyTypeInfoKind::Integer => row
+            .try_get::<i32, _>(index)
+            .map(|v| json!(v))
+            .or_else(|_| row.try_get::<i64, _>(index).map(|v| json!(v))),
+        AnyTypeInfoKind::BigInt => row.try_get::<i64, _>(index).map(|v| json!(v)),
+        AnyTypeInfoKind::Real => row
+            .try_get::<f32, _>(index)
+            .map(|v| float_json_value(f64::from(v)))
+            .or_else(|_| row.try_get::<f64, _>(index).map(float_json_value)),
+        AnyTypeInfoKind::Double => {
+            row.try_get::<f64, _>(index)
+                .map(float_json_value)
+                .or_else(|_| {
+                    row.try_get::<f32, _>(index)
+                        .map(|v| float_json_value(f64::from(v)))
+                })
+        }
+        AnyTypeInfoKind::Text => row.try_get::<String, _>(index).map(Value::String),
+        AnyTypeInfoKind::Blob => row.try_get::<Vec<u8>, _>(index).map(tagged_binary),
+    };
+    if let Ok(value) = primary {
+        return Ok(value);
+    }
+
+    // Probe every supported sqlx::Any decoder (checked then unchecked) before
+    // surfacing an explicit decode error instead of silently emitting "<unsupported>".
     row.try_get::<String, _>(index)
         .map(Value::String)
         .or_else(|_| row.try_get::<i64, _>(index).map(|v| json!(v)))
-        .or_else(|_| row.try_get::<f64, _>(index).map(|v| json!(v)))
+        .or_else(|_| row.try_get::<i32, _>(index).map(|v| json!(v)))
+        .or_else(|_| row.try_get::<i16, _>(index).map(|v| json!(v)))
+        .or_else(|_| row.try_get::<f64, _>(index).map(float_json_value))
+        .or_else(|_| {
+            row.try_get::<f32, _>(index)
+                .map(|v| float_json_value(f64::from(v)))
+        })
         .or_else(|_| row.try_get::<bool, _>(index).map(Value::Bool))
         .or_else(|_| row.try_get::<Vec<u8>, _>(index).map(tagged_binary))
-        .unwrap_or_else(|_| Value::String("<unsupported>".into()))
+        .or_else(|_| row.try_get_unchecked::<String, _>(index).map(Value::String))
+        .or_else(|_| row.try_get_unchecked::<i64, _>(index).map(|v| json!(v)))
+        .or_else(|_| row.try_get_unchecked::<i32, _>(index).map(|v| json!(v)))
+        .or_else(|_| row.try_get_unchecked::<i16, _>(index).map(|v| json!(v)))
+        .or_else(|_| row.try_get_unchecked::<f64, _>(index).map(float_json_value))
+        .or_else(|_| {
+            row.try_get_unchecked::<f32, _>(index)
+                .map(|v| float_json_value(f64::from(v)))
+        })
+        .or_else(|_| row.try_get_unchecked::<bool, _>(index).map(Value::Bool))
+        .or_else(|_| {
+            row.try_get_unchecked::<Vec<u8>, _>(index)
+                .map(tagged_binary)
+        })
+        .map_err(db_error)
 }
 
 fn validate_identifier(value: &str) -> Result<(), (String, String)> {
@@ -6103,5 +6466,235 @@ mod tests {
         })
         .await;
         result.expect("ndjson backlog limit test timed out");
+    }
+
+    #[tokio::test]
+    async fn atomic_private_export_sets_permissions_rejects_symlinks_and_cleans_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "macidea-db-export-hardening-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let nested_dir = dir.join("backups").join("nested");
+        let output_path = nested_dir.join("dump.sql");
+        let output_str = output_path.to_string_lossy().into_owned();
+
+        let mut export = AtomicPrivateExport::open(&output_str).expect("open private export");
+        write_export(export.writer(), "SELECT 1;\n").expect("write sql");
+        let (bytes, sha256) = export.commit().expect("commit private atomic export");
+        assert_eq!(bytes, "SELECT 1;\n".len() as u64);
+        assert_eq!(sha256, hex::encode(Sha256::digest(b"SELECT 1;\n")));
+        assert_eq!(fs::read_to_string(&output_path).unwrap(), "SELECT 1;\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&output_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "newly created backup dir must be 0o700");
+            assert_eq!(file_mode, 0o600, "backup file must be 0o600");
+
+            // Symlink target must be rejected without modifying the linked file.
+            let outside_target = dir.join("outside.txt");
+            fs::write(&outside_target, "untouched").unwrap();
+            let symlink_path = nested_dir.join("evil.sql");
+            std::os::unix::fs::symlink(&outside_target, &symlink_path).unwrap();
+            let err = AtomicPrivateExport::open(&symlink_path.to_string_lossy())
+                .err()
+                .expect("symlink backup target must be rejected");
+            assert_eq!(err.0, "export_failed");
+            assert_eq!(fs::read_to_string(&outside_target).unwrap(), "untouched");
+
+            // Existing permissive export directory owned by current user must be tightened to 0o700.
+            let loose_dir = dir.join("loose-existing");
+            fs::create_dir(&loose_dir).unwrap();
+            fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let loose_target = loose_dir.join("dump.sql");
+            let mut loose_export = AtomicPrivateExport::open(&loose_target.to_string_lossy())
+                .expect("open in loose dir");
+            write_export(loose_export.writer(), "SELECT 2;\n").unwrap();
+            loose_export.commit().expect("commit in tightened dir");
+            assert_eq!(
+                fs::metadata(&loose_dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "existing permissive backup dir owned by current user must be tightened to 0o700"
+            );
+
+            // Symlinked ancestor directory (missing or existing child) must also be rejected.
+            let outside_dir = dir.join("outside-dir");
+            fs::create_dir(&outside_dir).unwrap();
+            let link_dir = dir.join("link-dir");
+            std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+            let escaped_missing = link_dir.join("new-sub").join("dump.sql");
+            let ancestor_err = AtomicPrivateExport::open(&escaped_missing.to_string_lossy())
+                .err()
+                .expect("symlinked ancestor with missing child must be rejected");
+            assert_eq!(ancestor_err.0, "export_failed");
+            assert!(!outside_dir.join("new-sub").exists());
+        }
+
+        // Dropping an uncommitted export after partial write must preserve existing output and remove temp file.
+        {
+            let mut failed_export =
+                AtomicPrivateExport::open(&output_str).expect("open overwrite export");
+            write_export(failed_export.writer(), "PARTIAL").expect("write partial bytes");
+        }
+        assert_eq!(fs::read_to_string(&output_path).unwrap(), "SELECT 1;\n");
+        let leftovers: Vec<_> = fs::read_dir(&nested_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".macidea-backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pool_cache_tracks_eviction_tasks_and_close_all_drains_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "macidea-db-eviction-track-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("evict.sqlite");
+        let conn: Connection = serde_json::from_value(json!({
+            "kind": "sqlite",
+            "path": db_path.to_string_lossy().into_owned()
+        }))
+        .expect("decode sqlite connection");
+
+        let mut cache = ServerPoolCache::default();
+        let (pool, cached) = cache
+            .get_or_connect_direct(&conn)
+            .await
+            .expect("connect sqlite pool");
+        assert!(cached);
+        cache.evict_connection(&conn);
+        assert_eq!(
+            cache.eviction_tasks.len(),
+            1,
+            "eviction task handle must be tracked"
+        );
+        cache.close_all().await;
+        assert!(
+            cache.eviction_tasks.is_empty(),
+            "close_all must drain and await tracked eviction tasks"
+        );
+        assert!(pool.is_closed(), "evicted pool must be closed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn any_row_decodes_all_supported_runtime_types_without_unsupported_fallback() {
+        sqlx::any::install_default_drivers();
+        let any_pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open in-memory sqlite any pool");
+        sqlx::query(
+            "CREATE TABLE typed_cells (
+                id INTEGER PRIMARY KEY,
+                declared_text TEXT,
+                declared_real REAL,
+                declared_int INTEGER,
+                declared_blob BLOB
+            );
+            INSERT INTO typed_cells VALUES
+                (1, 'hello', 1.25, 42, X'DEAD'),
+                (2, 99, 3.5, -7, X'00FF'),
+                (3, 2.5, NULL, NULL, NULL),
+                (4, X'CAFE', 0.5, 9000000000, NULL);",
+        )
+        .execute(&any_pool)
+        .await
+        .expect("seed typed_cells");
+
+        let rows = sqlx::query(
+            "SELECT id, declared_text, declared_real, declared_int, declared_blob,
+                    CAST(1.25 AS REAL) AS expr_real,
+                    (id = 1) AS expr_bool
+             FROM typed_cells
+             ORDER BY id",
+        )
+        .fetch_all(&any_pool)
+        .await
+        .expect("fetch AnyRow rows");
+
+        let decoded: Vec<Value> = rows
+            .iter()
+            .map(|row| row_json(row).expect("decode AnyRow"))
+            .collect();
+        for item in &decoded {
+            assert!(
+                !item.to_string().contains("<unsupported>"),
+                "AnyRow must never fall back to <unsupported>: {item}"
+            );
+        }
+        assert_eq!(decoded[0]["declared_text"], json!("hello"));
+        assert_eq!(decoded[0]["declared_real"], json!(1.25));
+        assert_eq!(decoded[0]["declared_int"], json!(42));
+        assert_eq!(decoded[0]["declared_blob"], json!({"binary": "3q0="}));
+        assert_eq!(decoded[0]["expr_real"], json!(1.25));
+        assert_eq!(decoded[1]["declared_text"], json!("99"));
+        assert_eq!(decoded[2]["declared_real"], Value::Null);
+        assert_eq!(decoded[3]["declared_text"], json!({"binary": "yv4="}));
+        assert_eq!(decoded[3]["declared_int"], json!(9_000_000_000_i64));
+        any_pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_read_only_query_restores_query_only_pragma_on_success_and_error() {
+        let dir =
+            std::env::temp_dir().join(format!("macidea-db-ro-cleanup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ro.sqlite");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO items VALUES (1, 'ok')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let direct = DirectPool::Sqlite(pool.clone());
+        let ok = query_direct(&direct, "SELECT id, name FROM items", &[], 10)
+            .await
+            .expect("read-only query should succeed");
+        assert_eq!(ok["rows"][0]["name"], json!("ok"));
+
+        // Failing read-only query must still restore PRAGMA query_only = OFF so subsequent writes work.
+        let err = query_direct(&direct, "SELECT * FROM nonexistent_table", &[], 10)
+            .await
+            .expect_err("missing table query should fail");
+        assert_eq!(err.0, "database_error");
+
+        let query_only: (i64,) = sqlx::query_as("PRAGMA query_only")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            query_only.0, 0,
+            "pooled connection must not stay stuck in query_only=ON"
+        );
+
+        sqlx::query("INSERT INTO items VALUES (2, 'writable-again')")
+            .execute(&pool)
+            .await
+            .expect("writes on pooled connection must still succeed after read-only query");
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

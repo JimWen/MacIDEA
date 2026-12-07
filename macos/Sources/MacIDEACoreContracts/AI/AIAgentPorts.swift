@@ -105,6 +105,7 @@ public protocol AIAgentWorkspaceHost: AnyObject {
 
     func projectRelativeFiles(in rootPath: String) -> [String]
     func readFile(relativePath: String, rootPath: String) async throws -> String
+    func readFilePrefix(relativePath: String, rootPath: String, maxBytes: Int) async throws -> (text: String, wasTruncated: Bool)
     func writeFile(relativePath: String, content: String, expectedSourceText: String?, rootPath: String) async throws
     func deleteFile(relativePath: String, rootPath: String) async throws
     func fileExists(relativePath: String, rootPath: String) -> Bool
@@ -129,6 +130,23 @@ public protocol AIAgentWorkspaceHost: AnyObject {
 }
 
 public extension AIAgentWorkspaceHost {
+    func readFilePrefix(
+        relativePath: String,
+        rootPath: String,
+        maxBytes: Int
+    ) async throws -> (text: String, wasTruncated: Bool) {
+        let text = try await readFile(relativePath: relativePath, rootPath: rootPath)
+        guard maxBytes >= 0, text.utf8.count > maxBytes else {
+            return (text, false)
+        }
+        var endIndex = text.utf8.index(text.utf8.startIndex, offsetBy: maxBytes)
+        while endIndex > text.utf8.startIndex && endIndex.samePosition(in: text) == nil {
+            endIndex = text.utf8.index(before: endIndex)
+        }
+        let scalarIndex = endIndex.samePosition(in: text) ?? text.startIndex
+        return (String(text[..<scalarIndex]), true)
+    }
+
     func writeFile(relativePath: String, content: String, rootPath: String) async throws {
         try await writeFile(relativePath: relativePath, content: content, expectedSourceText: nil, rootPath: rootPath)
     }

@@ -25,3 +25,6 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tiberius = { version = "0.12.3", default-features = false, features = ["tds73", "chrono", "rust_decimal", "rustls", "sql-browser-tokio"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -7,9 +7,22 @@ final class MacAIAgentThreadStore: AIAgentThreadStoring, @unchecked Sendable {
     private let fileStorage: any FileStorage
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private let errorHandler: @Sendable (String) -> Void
+    private let lock = NSLock()
+    private var _lastErrorMessage: String?
 
-    init(fileStorage: any FileStorage) {
+    var lastErrorMessage: String? {
+        lock.withLock { _lastErrorMessage }
+    }
+
+    init(
+        fileStorage: any FileStorage,
+        errorHandler: @escaping @Sendable (String) -> Void = { message in
+            NSLog("MacIDEA AI Agent thread store error: %@", message)
+        }
+    ) {
         self.fileStorage = fileStorage
+        self.errorHandler = errorHandler
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         self.encoder = encoder
@@ -20,23 +33,53 @@ final class MacAIAgentThreadStore: AIAgentThreadStoring, @unchecked Sendable {
 
     func loadThreads(for workspacePath: String) -> [AIAgentThread] {
         let fileURL = storageURL(for: workspacePath)
-        guard fileStorage.fileExists(at: fileURL),
-              let data = try? fileStorage.readData(from: fileURL, options: []),
-              let decoded = try? decoder.decode([AIAgentThread].self, from: data) else {
+        guard fileStorage.fileExists(at: fileURL) else {
             return []
         }
-        return decoded
+        let data: Data
+        do {
+            data = try fileStorage.readData(from: fileURL, options: [])
+        } catch {
+            recordError(
+                "Failed to read AI Agent threads from '\(fileURL.lastPathComponent)': \(error.localizedDescription)"
+            )
+            return []
+        }
+        do {
+            let decoded = try decoder.decode([AIAgentThread].self, from: data)
+            clearLastError()
+            return decoded
+        } catch {
+            recordError(
+                "Failed to decode AI Agent threads from '\(fileURL.lastPathComponent)': \(error.localizedDescription)"
+            )
+            return []
+        }
     }
 
     func saveThreads(_ threads: [AIAgentThread], for workspacePath: String) {
         let directory = baseDirectoryURL()
+        let fileURL = storageURL(for: workspacePath)
         do {
             try fileStorage.createDirectory(at: directory, withIntermediateDirectories: true)
             let data = try encoder.encode(threads)
-            try fileStorage.writeData(data, to: storageURL(for: workspacePath), options: .atomic)
+            try fileStorage.writeData(data, to: fileURL, options: .atomic)
+            clearLastError()
         } catch {
-            // Persistence failure should never crash or break an active agent turn.
+            // Preserve non-crashing fallback during an active turn while surfacing diagnostics.
+            recordError(
+                "Failed to save AI Agent threads to '\(fileURL.lastPathComponent)': \(error.localizedDescription)"
+            )
         }
+    }
+
+    private func recordError(_ message: String) {
+        lock.withLock { _lastErrorMessage = message }
+        errorHandler(message)
+    }
+
+    private func clearLastError() {
+        lock.withLock { _lastErrorMessage = nil }
     }
 
     private func baseDirectoryURL() -> URL {

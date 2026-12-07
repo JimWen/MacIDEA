@@ -10,8 +10,9 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::{self, BufRead, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -215,7 +216,7 @@ fn backup_call(
     check_policy(policy, alias, None, "backup", true)?;
     let connection = connection_for(connections, alias)?;
     let tables = args.get("tables").cloned().unwrap_or_else(|| json!([]));
-    fs::create_dir_all(recovery_dir).map_err(|error| error.to_string())?;
+    ensure_private_directory(recovery_dir)?;
     let reference = recovery_dir.join(format!("{}.sql", uuid::Uuid::new_v4()));
     let response = sidecar_call(
         "exportSqlToFile",
@@ -226,18 +227,22 @@ fn backup_call(
         .get("path")
         .and_then(Value::as_str)
         .ok_or("Sidecar backup did not return an output path")?;
-    if PathBuf::from(output_path) != reference || !reference.is_file() {
+    let ref_metadata = fs::symlink_metadata(&reference).map_err(|error| error.to_string())?;
+    if PathBuf::from(output_path) != reference
+        || ref_metadata.file_type().is_symlink()
+        || !ref_metadata.is_file()
+    {
+        if !ref_metadata.file_type().is_symlink() && ref_metadata.is_file() {
+            let _ = fs::remove_file(&reference);
+        }
         return Err("Sidecar backup did not create the requested recovery file".into());
     }
     let bytes = result
         .get("byteCount")
         .and_then(Value::as_u64)
         .ok_or("Sidecar backup did not return a byte count")?;
-    if fs::metadata(&reference)
-        .map_err(|error| error.to_string())?
-        .len()
-        != bytes
-    {
+    if ref_metadata.len() != bytes {
+        let _ = fs::remove_file(&reference);
         return Err("Sidecar backup size did not match the created recovery file".into());
     }
     let sha256 = result
@@ -883,19 +888,323 @@ fn tool_result(value: Value) -> Value {
     json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())}]})
 }
 
+static NEXT_AUDIT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_AUDIT_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+struct TempFileCleanupGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn is_macos_system_root_symlink(path: &Path, metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == 0 && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, metadata);
+        false
+    }
+}
+
+fn reject_symlinked_ancestors(dir: &Path) -> Result<(), String> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component);
+        if prefix.as_os_str().is_empty() || prefix == Path::new("/") {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    if !is_macos_system_root_symlink(&prefix, &metadata) {
+                        return Err(format!(
+                            "Refusing to traverse symlinked directory: {}",
+                            prefix.display()
+                        ));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(format!(
+                        "Ancestor path is not a directory: {}",
+                        prefix.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_directory(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    reject_symlinked_ancestors(dir)?;
+    if let Ok(metadata) = fs::symlink_metadata(dir) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to use symlinked directory: {}",
+                dir.display()
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(format!(
+                "Path exists and is not a directory: {}",
+                dir.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let current_uid = unsafe { libc::geteuid() };
+            if metadata.uid() == current_uid && (metadata.permissions().mode() & 0o077) != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    while !cursor.as_os_str().is_empty() {
+        match fs::symlink_metadata(cursor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    if !is_macos_system_root_symlink(cursor, &metadata) {
+                        return Err(format!(
+                            "Refusing to create private directory beneath symlink: {}",
+                            cursor.display()
+                        ));
+                    }
+                } else if !metadata.is_dir() {
+                    return Err(format!(
+                        "Ancestor path is not a directory: {}",
+                        cursor.display()
+                    ));
+                }
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(cursor.to_path_buf());
+                match cursor.parent() {
+                    Some(parent) if parent != cursor => cursor = parent,
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    for component in missing.into_iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&component) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn create_private_temp_file(parent: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_AUDIT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".macidea-audit-{pid}-{seq}.tmp"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not allocate unique temporary audit file",
+    ))
+}
+
+fn rotated_audit_path(path: &Path) -> Result<PathBuf, String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Audit log path must include a file name".to_string())?;
+    let mut rotated_name = file_name.to_os_string();
+    rotated_name.push(".1");
+    Ok(path.with_file_name(rotated_name))
+}
+
+fn create_private_audit_file_atomically<F>(path: &Path, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut fs::File) -> io::Result<()>,
+{
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (mut temp_file, temp_path) =
+        create_private_temp_file(parent).map_err(|error| error.to_string())?;
+    let mut guard = TempFileCleanupGuard::new(temp_path.clone());
+
+    write_fn(&mut temp_file).map_err(|error| error.to_string())?;
+    temp_file.flush().map_err(|error| error.to_string())?;
+    temp_file.sync_all().map_err(|error| error.to_string())?;
+    drop(temp_file);
+
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to replace symlink audit log: {}",
+                path.display()
+            ));
+        }
+    }
+    fs::rename(&temp_path, path).map_err(|error| error.to_string())?;
+    guard.disarm();
+    Ok(())
+}
+
 fn append_audit(path: Option<&PathBuf>, value: Value) -> Result<(), String> {
     let Some(path) = path else {
         return Ok(());
     };
+    append_audit_bounded(path, &value, MAX_AUDIT_LOG_BYTES)
+}
+
+fn append_audit_bounded(path: &Path, value: &Value, max_bytes: u64) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        if !parent.as_os_str().is_empty() {
+            ensure_private_directory(parent)?;
+        }
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| error.to_string())?;
-    writeln!(file, "{}", value).map_err(|error| error.to_string())
+    let line = format!("{value}\n");
+    let line_len = line.len() as u64;
+    if line_len > max_bytes {
+        return Err(format!(
+            "Audit record size ({line_len} bytes) exceeds maximum audit log size ({max_bytes} bytes)"
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write audit log through symlink: {}",
+                    path.display()
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(format!(
+                    "Audit log target is not a regular file: {}",
+                    path.display()
+                ));
+            }
+            // Rotate boundedly before appending a record that would push the active
+            // log past `max_bytes` so appends stay O(1) and strictly bounded.
+            if metadata.len() > 0 && metadata.len().saturating_add(line_len) > max_bytes {
+                // Tighten permissions on the existing log before exposing it as `.1`
+                // so a pre-existing permissive audit file never remains world-readable.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                    let mut harden_opts = OpenOptions::new();
+                    harden_opts.read(true).custom_flags(libc::O_NOFOLLOW);
+                    let existing_file =
+                        harden_opts.open(path).map_err(|error| error.to_string())?;
+                    let fd_meta = existing_file
+                        .metadata()
+                        .map_err(|error| error.to_string())?;
+                    if !fd_meta.is_file() {
+                        return Err(format!(
+                            "Audit log target is not a regular file: {}",
+                            path.display()
+                        ));
+                    }
+                    let current_uid = unsafe { libc::geteuid() };
+                    if fd_meta.uid() == current_uid && (fd_meta.permissions().mode() & 0o077) != 0 {
+                        existing_file
+                            .set_permissions(fs::Permissions::from_mode(0o600))
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                let rotated = rotated_audit_path(path)?;
+                if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
+                    if rot_meta.file_type().is_symlink() || !rot_meta.is_file() {
+                        return Err(format!(
+                            "Refusing to rotate audit log over non-regular path: {}",
+                            rotated.display()
+                        ));
+                    }
+                }
+                fs::rename(path, &rotated).map_err(|error| error.to_string())?;
+                return create_private_audit_file_atomically(path, |file| {
+                    file.write_all(line.as_bytes())
+                });
+            }
+
+            let mut append_opts = OpenOptions::new();
+            append_opts.append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                append_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = append_opts.open(path).map_err(|error| error.to_string())?;
+            let fd_meta = file.metadata().map_err(|error| error.to_string())?;
+            if !fd_meta.is_file() {
+                return Err(format!(
+                    "Audit log descriptor is not a regular file: {}",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let current_uid = unsafe { libc::geteuid() };
+                if fd_meta.uid() == current_uid && (fd_meta.permissions().mode() & 0o077) != 0 {
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            file.write_all(line.as_bytes())
+                .map_err(|error| error.to_string())?;
+            file.flush().map_err(|error| error.to_string())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_private_audit_file_atomically(path, |file| file.write_all(line.as_bytes()))
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn load_json_env(key: &str) -> Option<Value> {
@@ -1035,5 +1344,138 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(outside);
+    }
+
+    #[test]
+    fn recovery_and_audit_storage_enforce_private_permissions_no_symlinks_and_atomic_cleanup() {
+        let root =
+            std::env::temp_dir().join(format!("macidea-mcp-hardening-{}", uuid::Uuid::new_v4()));
+        let recovery_dir = root.join("recovery").join("sub");
+        let audit_dir = root.join("audit");
+        let audit_file = audit_dir.join("events.jsonl");
+
+        ensure_private_directory(&recovery_dir).expect("create private recovery dir");
+        append_audit(Some(&audit_file), json!({"action": "backup", "seq": 1}))
+            .expect("first atomic audit append");
+        append_audit(Some(&audit_file), json!({"action": "write", "seq": 2}))
+            .expect("second atomic audit append");
+
+        let lines: Vec<_> = fs::read_to_string(&audit_file)
+            .expect("read audit log")
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"seq\":1"));
+        assert!(lines[1].contains("\"seq\":2"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let recovery_mode = fs::metadata(&recovery_dir).unwrap().permissions().mode() & 0o777;
+            let audit_dir_mode = fs::metadata(&audit_dir).unwrap().permissions().mode() & 0o777;
+            let audit_file_mode = fs::metadata(&audit_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(recovery_mode, 0o700, "recovery dir must be 0o700");
+            assert_eq!(audit_dir_mode, 0o700, "audit dir must be 0o700");
+            assert_eq!(audit_file_mode, 0o600, "audit file must be 0o600");
+
+            // Pre-existing permissive recovery directory owned by current user must be tightened to 0o700.
+            let loose_dir = root.join("loose-recovery");
+            fs::create_dir(&loose_dir).unwrap();
+            fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_private_directory(&loose_dir).expect("tighten existing directory");
+            assert_eq!(
+                fs::metadata(&loose_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+
+            // Symlinked directory, symlinked ancestor with missing child, and symlinked audit file must all be rejected.
+            let outside_dir = root.join("outside-dir");
+            fs::create_dir(&outside_dir).unwrap();
+            let linked_dir = root.join("linked-recovery");
+            std::os::unix::fs::symlink(&outside_dir, &linked_dir).unwrap();
+            assert!(
+                ensure_private_directory(&linked_dir).is_err(),
+                "symlinked recovery directory must be rejected"
+            );
+            let escaped_child = linked_dir.join("new-sub");
+            assert!(
+                ensure_private_directory(&escaped_child).is_err(),
+                "missing directory under symlinked ancestor must be rejected"
+            );
+            assert!(!outside_dir.join("new-sub").exists());
+
+            let outside_file = root.join("outside.txt");
+            fs::write(&outside_file, "preserve-me").unwrap();
+            let linked_audit = audit_dir.join("linked.jsonl");
+            std::os::unix::fs::symlink(&outside_file, &linked_audit).unwrap();
+            assert!(
+                append_audit(Some(&linked_audit), json!({"action": "escape"})).is_err(),
+                "symlinked audit file must be rejected"
+            );
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "preserve-me");
+        }
+
+        // Write failure during atomic creation must leave existing audit log untouched and remove the temp file.
+        let before = fs::read_to_string(&audit_file).unwrap();
+        let err = create_private_audit_file_atomically(&audit_file, |file| {
+            file.write_all(b"partial-corrupt")?;
+            Err(io::Error::other("simulated disk full"))
+        })
+        .expect_err("simulated audit write failure must error");
+        assert!(err.contains("simulated disk full"));
+        assert_eq!(fs::read_to_string(&audit_file).unwrap(), before);
+
+        // Bounded rotation must rotate before the appended line would exceed max_bytes,
+        // tightening a permissive pre-existing log to 0o600 before rotating to `.1`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&audit_file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let rotate_cap = (before.len() as u64) + 8;
+        append_audit_bounded(
+            &audit_file,
+            &json!({"action": "rotate", "seq": 3}),
+            rotate_cap,
+        )
+        .expect("bounded rotation should trigger before exceeding cap");
+        // Single record exceeding max_bytes must be rejected rather than overflowing the cap.
+        assert!(
+            append_audit_bounded(&audit_file, &json!({"action": "too-large", "seq": 4}), 8)
+                .is_err(),
+            "oversized single audit record must be rejected"
+        );
+        let rotated = rotated_audit_path(&audit_file).unwrap();
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), before);
+        assert!(fs::read_to_string(&audit_file)
+            .unwrap()
+            .contains("\"seq\":3"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&rotated).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "rotated audit log must be tightened to 0o600"
+            );
+            assert_eq!(
+                fs::metadata(&audit_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(&audit_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".macidea-audit-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover audit temp files: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
