@@ -67,8 +67,8 @@ jobs:
   verify:
     name: Pre-release verification
     needs: prepare
-    runs-on: macos-15
-    timeout-minutes: 25
+    runs-on: macos-15-intel
+    timeout-minutes: 45
 
     steps:
       - name: Check out source
@@ -105,8 +105,8 @@ jobs:
   build:
     name: Build ${{ matrix.architecture }} release
     needs: prepare
-    runs-on: macos-15
-    timeout-minutes: 35
+    runs-on: macos-15-intel
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -133,6 +133,8 @@ jobs:
         with:
           swiftpm: "true"
           cargo: "true"
+          cargo-build: "true"
+          cargo-build-architecture: ${{ matrix.architecture }}
           restore-only: "true"
 
       - name: Import Developer ID signing identity
