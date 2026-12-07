@@ -118,7 +118,7 @@ type IndexSlot = Arc<Mutex<Option<SharedIndex>>>;
 const MAX_CACHED_INDEXES: usize = 4;
 const MAX_CONCURRENT_PERSISTS: usize = 2;
 const PARALLEL_EXTRACTION_THRESHOLD: usize = 16;
-const EXTRACTION_BATCH_SIZE: usize = 256;
+const EXTRACTION_BATCH_SIZE: usize = 1024;
 
 /// Metadata needed to stream an already-built index to the disk cache off the
 /// caller's critical path.
@@ -471,8 +471,14 @@ impl WorkspaceSearchIndex {
         rules: &VisibilityRules,
     ) -> Result<(Self, Option<PendingSnapshotPersist>), CoreError> {
         let cache_dir = index_persistence::cache_directory();
-        Self::build_with_cache_dir_internal(root, rules, cache_dir.as_deref(), false)
-            .map(|(index, _, pending)| (index, pending))
+        Self::build_with_cache_dir_internal(
+            root,
+            rules,
+            cache_dir.as_deref(),
+            false,
+            EXTRACTION_BATCH_SIZE,
+        )
+        .map(|(index, _, pending)| (index, pending))
     }
 
     #[cfg(test)]
@@ -481,7 +487,7 @@ impl WorkspaceSearchIndex {
         rules: &VisibilityRules,
         cache_dir: Option<&Path>,
     ) -> Result<(Self, usize), CoreError> {
-        Self::build_with_cache_dir_internal(root, rules, cache_dir, true)
+        Self::build_with_cache_dir_internal(root, rules, cache_dir, true, EXTRACTION_BATCH_SIZE)
             .map(|(index, reused, _)| (index, reused))
     }
 
@@ -490,6 +496,7 @@ impl WorkspaceSearchIndex {
         rules: &VisibilityRules,
         cache_dir: Option<&Path>,
         persist_sync: bool,
+        batch_size: usize,
     ) -> Result<(Self, usize, Option<PendingSnapshotPersist>), CoreError> {
         let need_stamps = cache_dir.is_some();
         let mut collected: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
@@ -521,12 +528,13 @@ impl WorkspaceSearchIndex {
             )
         });
 
+        let postings_capacity = if collected.len() >= 128 { 16_384 } else { 0 };
         let mut index = Self {
             files: Vec::with_capacity(collected.len()),
             free_ids: Vec::new(),
             path_to_id: FxHashMap::with_capacity_and_hasher(collected.len(), Default::default()),
             directory_descendant_counts: FxHashMap::default(),
-            postings: FxHashMap::default(),
+            postings: FxHashMap::with_capacity_and_hasher(postings_capacity, Default::default()),
             symbols_by_lower_name: BTreeMap::new(),
             skipped_paths,
         };
@@ -534,99 +542,184 @@ impl WorkspaceSearchIndex {
         let persisted_entries = persisted.as_ref().map(|loaded| loaded.entry_count);
         let mut reusable_map = persisted.map(|loaded| loaded.entries).unwrap_or_default();
 
-        let mut misses: Vec<(PathBuf, String, Option<FileStamp>)> = Vec::new();
         let mut reused_count = 0usize;
         let persist_enabled = index.skipped_paths.is_empty() && cache_dir.is_some();
+        let total_collected = collected.len();
+        let batch_size = batch_size.max(1);
 
-        for (path, stamp) in collected {
-            crate::protocol::cancellation::check()?;
-            let relative = relative_path(&path, root);
-            if let Some(live_stamp) = stamp {
-                if let Some(cached) = reusable_map.remove(&relative) {
-                    if cached.stamp == live_stamp {
-                        if let Some((rel, trigrams, state, symbols, has_ascii_casefold_non_ascii)) =
-                            cached.into_extracted()
-                        {
-                            index.insert_extracted(
-                                rel,
-                                Some(live_stamp),
+        let misses_count = if reusable_map.is_empty() {
+            // Cold-build fast path: skip sequential relative_path allocation and
+            // compute relative paths + trigrams + symbols together in parallel chunks.
+            for chunk in collected.chunks(batch_size) {
+                crate::protocol::cancellation::check()?;
+                let extracted: Vec<(
+                    String,
+                    Option<FileStamp>,
+                    Vec<u32>,
+                    ContentIndexState,
+                    Vec<IndexedSymbol>,
+                    bool,
+                )> = if chunk.len() >= PARALLEL_EXTRACTION_THRESHOLD {
+                    chunk
+                        .par_iter()
+                        .map(|(path, stamp)| {
+                            let relative = relative_path(path, root);
+                            let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+                                read_search_data(path, &relative);
+                            (
+                                relative,
+                                *stamp,
                                 trigrams,
-                                state,
+                                content_state,
                                 symbols,
                                 has_ascii_casefold_non_ascii,
-                            );
-                            reused_count += 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            misses.push((path, relative, stamp));
-        }
-
-        let had_mutations =
-            !misses.is_empty() || persisted_entries != Some(index.path_to_id.len() + misses.len());
-        drop(reusable_map);
-
-        // Process only cache-miss files in bounded chunks so peak intermediate memory
-        // stays flat on large repositories while keeping parallel extraction deterministic.
-        for chunk in misses.chunks(EXTRACTION_BATCH_SIZE) {
-            crate::protocol::cancellation::check()?;
-            let extracted: Vec<(
-                String,
-                Option<FileStamp>,
-                Vec<u32>,
-                ContentIndexState,
-                Vec<IndexedSymbol>,
-                bool,
-            )> = if chunk.len() >= PARALLEL_EXTRACTION_THRESHOLD {
-                chunk
-                    .par_iter()
-                    .map(|(path, relative, stamp)| {
+                            )
+                        })
+                        .collect()
+                } else {
+                    let mut rows = Vec::with_capacity(chunk.len());
+                    for (path, stamp) in chunk {
+                        crate::protocol::cancellation::check()?;
+                        let relative = relative_path(path, root);
                         let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
-                            read_search_data(path, relative);
-                        (
-                            relative.clone(),
+                            read_search_data(path, &relative);
+                        rows.push((
+                            relative,
                             *stamp,
                             trigrams,
                             content_state,
                             symbols,
                             has_ascii_casefold_non_ascii,
-                        )
-                    })
-                    .collect()
-            } else {
-                let mut rows = Vec::with_capacity(chunk.len());
-                for (path, relative, stamp) in chunk {
-                    crate::protocol::cancellation::check()?;
-                    let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
-                        read_search_data(path, relative);
-                    rows.push((
-                        relative.clone(),
-                        *stamp,
-                        trigrams,
-                        content_state,
-                        symbols,
-                        has_ascii_casefold_non_ascii,
-                    ));
-                }
-                rows
-            };
+                        ));
+                    }
+                    rows
+                };
 
-            for (relative, stamp, trigrams, content_state, symbols, has_ascii_casefold_non_ascii) in
-                extracted
-            {
-                crate::protocol::cancellation::check()?;
-                index.insert_extracted(
+                for (
                     relative,
                     stamp,
                     trigrams,
                     content_state,
                     symbols,
                     has_ascii_casefold_non_ascii,
-                );
+                ) in extracted
+                {
+                    crate::protocol::cancellation::check()?;
+                    index.insert_extracted(
+                        relative,
+                        stamp,
+                        trigrams,
+                        content_state,
+                        symbols,
+                        has_ascii_casefold_non_ascii,
+                    );
+                }
             }
-        }
+            total_collected
+        } else {
+            let mut misses: Vec<(PathBuf, String, Option<FileStamp>)> = Vec::new();
+            for (path, stamp) in collected {
+                crate::protocol::cancellation::check()?;
+                let relative = relative_path(&path, root);
+                if let Some(live_stamp) = stamp {
+                    if let Some(cached) = reusable_map.remove(&relative) {
+                        if cached.stamp == live_stamp {
+                            if let Some((
+                                rel,
+                                trigrams,
+                                state,
+                                symbols,
+                                has_ascii_casefold_non_ascii,
+                            )) = cached.into_extracted()
+                            {
+                                index.insert_extracted(
+                                    rel,
+                                    Some(live_stamp),
+                                    trigrams,
+                                    state,
+                                    symbols,
+                                    has_ascii_casefold_non_ascii,
+                                );
+                                reused_count += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                misses.push((path, relative, stamp));
+            }
+            drop(reusable_map);
+
+            let miss_count = misses.len();
+            // Process only cache-miss files in bounded chunks so peak intermediate memory
+            // stays flat on large repositories while keeping parallel extraction deterministic.
+            for chunk in misses.chunks(batch_size) {
+                crate::protocol::cancellation::check()?;
+                let extracted: Vec<(
+                    String,
+                    Option<FileStamp>,
+                    Vec<u32>,
+                    ContentIndexState,
+                    Vec<IndexedSymbol>,
+                    bool,
+                )> = if chunk.len() >= PARALLEL_EXTRACTION_THRESHOLD {
+                    chunk
+                        .par_iter()
+                        .map(|(path, relative, stamp)| {
+                            let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+                                read_search_data(path, relative);
+                            (
+                                relative.clone(),
+                                *stamp,
+                                trigrams,
+                                content_state,
+                                symbols,
+                                has_ascii_casefold_non_ascii,
+                            )
+                        })
+                        .collect()
+                } else {
+                    let mut rows = Vec::with_capacity(chunk.len());
+                    for (path, relative, stamp) in chunk {
+                        crate::protocol::cancellation::check()?;
+                        let (trigrams, content_state, symbols, has_ascii_casefold_non_ascii) =
+                            read_search_data(path, relative);
+                        rows.push((
+                            relative.clone(),
+                            *stamp,
+                            trigrams,
+                            content_state,
+                            symbols,
+                            has_ascii_casefold_non_ascii,
+                        ));
+                    }
+                    rows
+                };
+
+                for (
+                    relative,
+                    stamp,
+                    trigrams,
+                    content_state,
+                    symbols,
+                    has_ascii_casefold_non_ascii,
+                ) in extracted
+                {
+                    crate::protocol::cancellation::check()?;
+                    index.insert_extracted(
+                        relative,
+                        stamp,
+                        trigrams,
+                        content_state,
+                        symbols,
+                        has_ascii_casefold_non_ascii,
+                    );
+                }
+            }
+            miss_count
+        };
+
+        let had_mutations = misses_count > 0 || persisted_entries != Some(total_collected);
 
         let pending_persist = if persist_enabled && had_mutations {
             cache_dir.map(|dir| PendingSnapshotPersist {
@@ -679,7 +772,10 @@ impl WorkspaceSearchIndex {
             .pop()
             .unwrap_or_else(|| u32::try_from(self.files.len()).expect("search index is too large"));
         for &trigram in &trigrams {
-            self.postings.entry(trigram).or_default().insert(id);
+            let posting = self.postings.entry(trigram).or_default();
+            if posting.try_push(id).is_err() {
+                posting.insert(id);
+            }
         }
         for (sym_index, symbol) in symbols.iter().enumerate() {
             if let Ok(sym_idx) = u32::try_from(sym_index) {
@@ -765,10 +861,12 @@ impl WorkspaceSearchIndex {
         for (slash_index, _) in relative.match_indices('/') {
             let ancestor = &relative[..slash_index];
             if !ancestor.is_empty() {
-                *self
-                    .directory_descendant_counts
-                    .entry(ancestor.to_string())
-                    .or_insert(0) += 1;
+                if let Some(count) = self.directory_descendant_counts.get_mut(ancestor) {
+                    *count += 1;
+                } else {
+                    self.directory_descendant_counts
+                        .insert(ancestor.to_string(), 1);
+                }
             }
         }
     }
@@ -1064,6 +1162,13 @@ fn resolve_enclosing_git_repo(root: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+fn build_nonempty_gitignore(base_dir: &Path, ignore_file: &Path) -> Option<Gitignore> {
+    let mut builder = GitignoreBuilder::new(base_dir);
+    let _ = builder.add(ignore_file);
+    let matcher = builder.build().ok()?;
+    (!matcher.is_empty()).then_some(matcher)
+}
+
 fn init_git_repo_excludes(
     root: &Path,
     ignore_stack: &mut Vec<Gitignore>,
@@ -1082,9 +1187,7 @@ fn init_git_repo_excludes(
                 ".git/info/exclude",
                 FileStamp::from_metadata(&meta),
             );
-            let mut builder = GitignoreBuilder::new(&repo_root);
-            let _ = builder.add(&exclude_path);
-            if let Ok(matcher) = builder.build() {
+            if let Some(matcher) = build_nonempty_gitignore(&repo_root, &exclude_path) {
                 ignore_stack.push(matcher);
             }
         }
@@ -1113,9 +1216,9 @@ fn init_git_repo_excludes(
                             &label,
                             FileStamp::from_metadata(&meta),
                         );
-                        let mut builder = GitignoreBuilder::new(&ancestor_dir);
-                        let _ = builder.add(&gitignore_path);
-                        if let Ok(matcher) = builder.build() {
+                        if let Some(matcher) =
+                            build_nonempty_gitignore(&ancestor_dir, &gitignore_path)
+                        {
                             ignore_stack.push(matcher);
                         }
                     }
@@ -1164,9 +1267,7 @@ fn is_path_gitignored(root: &Path, absolute: &Path, is_dir: bool) -> bool {
         let gitignore_path = current_dir.join(".gitignore");
         if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
             if meta.file_type().is_file() {
-                let mut builder = GitignoreBuilder::new(&current_dir);
-                let _ = builder.add(&gitignore_path);
-                if let Ok(matcher) = builder.build() {
+                if let Some(matcher) = build_nonempty_gitignore(&current_dir, &gitignore_path) {
                     ignore_stack.push(matcher);
                 }
             }
@@ -1248,9 +1349,7 @@ fn collect_files(
             if meta.file_type().is_file() {
                 let rel = relative_path(&gitignore_path, root);
                 hash_ignore_file_stamp(gitignore_hasher, &rel, FileStamp::from_metadata(&meta));
-                let mut builder = GitignoreBuilder::new(path);
-                let _ = builder.add(&gitignore_path);
-                if let Ok(matcher) = builder.build() {
+                if let Some(matcher) = build_nonempty_gitignore(path, &gitignore_path) {
                     ignore_stack.push(matcher);
                     pushed_gitignore = true;
                 }
@@ -1584,7 +1683,8 @@ mod cache_eviction_tests {
     fn batched_parallel_extraction_preserves_deterministic_order_across_chunks() {
         let mut guard = TempWorkspaceGuard::new();
         let (_, canonical) = guard.create_workspace("batched-parallel");
-        let extra_files = EXTRACTION_BATCH_SIZE + 25;
+        let test_batch_size = 256usize;
+        let extra_files = test_batch_size + 25;
         for idx in 0..extra_files {
             let path = canonical.join(format!("pkg/file_{idx:04}.rs"));
             fs::create_dir_all(path.parent().expect("pkg dir")).expect("create pkg dir");
@@ -1595,7 +1695,14 @@ mod cache_eviction_tests {
             hidden_directories: Vec::new(),
             hidden_file_patterns: Vec::new(),
         };
-        let index = WorkspaceSearchIndex::build(&canonical, &rules).expect("build batched index");
+        let (index, _, _) = WorkspaceSearchIndex::build_with_cache_dir_internal(
+            &canonical,
+            &rules,
+            None,
+            true,
+            test_batch_size,
+        )
+        .expect("build batched index");
 
         assert_eq!(index.stats().file_count, extra_files + 1);
         assert!(index.has_descendant("pkg"));
