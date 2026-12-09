@@ -137,7 +137,8 @@ final class MacServiceContainer {
         pluginHostServices.register(pluginPackageResources, for: .packageResourcesV1)
         let pluginSidecarService = MacPluginSidecarService(
             processRunner: processRunner,
-            resources: pluginPackageResources
+            resources: pluginPackageResources,
+            processRegistry: processRegistry
         )
         pluginHostServices.register(pluginSidecarService, for: .sidecarV1)
         let pluginStorageService = MacPluginStorageService(fileStorage: fileStorage)

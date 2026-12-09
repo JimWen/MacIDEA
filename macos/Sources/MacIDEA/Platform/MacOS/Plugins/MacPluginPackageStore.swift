@@ -736,6 +736,52 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
         try verifyCodeObject(at: executableURL.resolvingSymlinksInPath().standardizedFileURL)
     }
 
+    /// Post-spawn zero-TOCTOU verification of a live sidecar child PID using
+    /// `SecCodeCopyGuestWithAttributes(kSecGuestAttributePid)`. Verifies that the
+    /// running kernel process's code signature, executable path, and Team ID match
+    /// the host before any request or secret is written to its stdin.
+    static func verifyLiveSidecarProcess(pid: pid_t, expectedExecutableURL: URL) throws {
+        let canonicalExpected = expectedExecutableURL.resolvingSymlinksInPath().standardizedFileURL
+        let attributes = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
+        var guestCode: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &guestCode) == errSecSuccess,
+              let guestCode else {
+            throw PluginPackageStoreError.unsignedCode(canonicalExpected)
+        }
+        let dynamicFlags = SecCSFlags(rawValue: UInt32(kSecCSStrictValidate))
+        guard SecCodeCheckValidity(guestCode, dynamicFlags, nil) == errSecSuccess else {
+            throw PluginPackageStoreError.invalidCodeSignature(canonicalExpected)
+        }
+        var staticCodeObj: SecStaticCode?
+        guard SecCodeCopyStaticCode(guestCode, [], &staticCodeObj) == errSecSuccess,
+              let staticCodeObj else {
+            throw PluginPackageStoreError.unsignedCode(canonicalExpected)
+        }
+        var cfPath: CFURL?
+        guard SecCodeCopyPath(staticCodeObj, [], &cfPath) == errSecSuccess,
+              let runningURL = cfPath as URL? else {
+            throw PluginPackageStoreError.invalidCodeSignature(canonicalExpected)
+        }
+        let canonicalRunning = runningURL.resolvingSymlinksInPath().standardizedFileURL
+        guard canonicalRunning == canonicalExpected else {
+            throw PluginPackageStoreError.invalidCodeSignature(canonicalExpected)
+        }
+        let hostIdentity = try cachedHostSigningIdentity.get()
+        let guestTeam = try teamIdentifier(for: staticCodeObj)
+        let hostTeam = hostIdentity.teamID
+        if let guestTeam, let hostTeam {
+            guard guestTeam == hostTeam else {
+                throw PluginPackageStoreError.signingTeamMismatch
+            }
+            return
+        }
+        guard guestTeam == nil,
+              hostTeam == nil,
+              canonicalRunning.path.hasPrefix(hostIdentity.bundlePathPrefix) else {
+            throw PluginPackageStoreError.signingTeamMismatch
+        }
+    }
+
     static func verifyDeclaredSidecars(
         in canonicalPackageRoot: URL,
         manifest: PluginManifest,

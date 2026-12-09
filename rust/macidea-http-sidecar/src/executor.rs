@@ -8,16 +8,111 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT
 use reqwest::redirect::Policy;
 use reqwest::{Method, Proxy};
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_TIMEOUT_MS: u64 = 180_000;
+const MAX_CACHED_CLIENTS: usize = 16;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientPoolKey {
+    verify_tls: bool,
+    follow_redirects: bool,
+    proxy_url: Option<String>,
+}
+
+/// Bounded connection-pooling cache of `reqwest::Client` instances shared across
+/// requests in persistent `--serve` mode.
+///
+/// Clients intentionally disable a persistent shared cookie jar so cookies from
+/// one workspace or request never leak into unrelated subsequent requests.
+#[derive(Default)]
+pub struct HttpClientPool {
+    inner: Mutex<ClientPoolState>,
+}
+
+#[derive(Default)]
+struct ClientPoolState {
+    clients: HashMap<ClientPoolKey, reqwest::Client>,
+    order: VecDeque<ClientPoolKey>,
+}
+
+impl HttpClientPool {
+    pub fn get_or_build(
+        &self,
+        verify_tls: bool,
+        follow_redirects: bool,
+        proxy_url: Option<String>,
+    ) -> Result<reqwest::Client, String> {
+        let key = ClientPoolKey {
+            verify_tls,
+            follow_redirects,
+            proxy_url: proxy_url.clone(),
+        };
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(client) = guard.clients.get(&key) {
+                return Ok(client.clone());
+            }
+        }
+        let client = build_http_client(verify_tls, follow_redirects, proxy_url.as_deref(), false)?;
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(existing) = guard.clients.get(&key) {
+                return Ok(existing.clone());
+            }
+            if guard.clients.len() >= MAX_CACHED_CLIENTS {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.clients.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key.clone());
+            guard.clients.insert(key, client.clone());
+        }
+        Ok(client)
+    }
+}
+
+fn build_http_client(
+    verify_tls: bool,
+    follow_redirects: bool,
+    proxy_url: Option<&str>,
+    cookie_store: bool,
+) -> Result<reqwest::Client, String> {
+    let mut client_builder = reqwest::Client::builder()
+        .cookie_store(cookie_store)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
+        .danger_accept_invalid_certs(!verify_tls)
+        .redirect(if follow_redirects {
+            Policy::limited(10)
+        } else {
+            Policy::none()
+        });
+
+    if let Some(proxy_url) = proxy_url {
+        let proxy = Proxy::all(proxy_url).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        client_builder = client_builder.proxy(proxy);
+    }
+
+    client_builder
+        .build()
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+}
+
+#[cfg(test)]
 pub async fn execute_http_request(
     input: ExecuteRequestInput,
+) -> Result<ExecuteResponseOutput, String> {
+    execute_http_request_with_pool(input, None).await
+}
+
+pub async fn execute_http_request_with_pool(
+    input: ExecuteRequestInput,
+    client_pool: Option<&HttpClientPool>,
 ) -> Result<ExecuteResponseOutput, String> {
     let req = &input.request;
     let vars = &input.variables;
@@ -63,29 +158,22 @@ pub async fn execute_http_request(
         .map_err(|e| format!("Invalid HTTP method '{}': {e}", req.method))?;
 
     let timeout_ms = req.timeout_ms.clamp(500, MAX_TIMEOUT_MS);
-    let mut client_builder = reqwest::Client::builder()
-        .cookie_store(true)
-        .timeout(Duration::from_millis(timeout_ms))
-        .danger_accept_invalid_certs(!req.verify_tls)
-        .redirect(if req.follow_redirects {
-            Policy::limited(10)
-        } else {
-            Policy::none()
-        });
-
-    if let Some(proxy_url) = input
+    let resolved_proxy = input
         .proxy_url
         .as_deref()
         .map(|s| interpolate(s.trim(), vars))
-        .filter(|s| !s.is_empty())
-    {
-        let proxy = Proxy::all(&proxy_url).map_err(|e| format!("Invalid proxy URL: {e}"))?;
-        client_builder = client_builder.proxy(proxy);
-    }
+        .filter(|s| !s.is_empty());
 
-    let client = client_builder
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+    let client = if let Some(pool) = client_pool {
+        pool.get_or_build(req.verify_tls, req.follow_redirects, resolved_proxy)?
+    } else {
+        build_http_client(
+            req.verify_tls,
+            req.follow_redirects,
+            resolved_proxy.as_deref(),
+            true,
+        )?
+    };
 
     let mut header_map = HeaderMap::new();
     for header in req
@@ -140,7 +228,10 @@ pub async fn execute_http_request(
         AuthSpec::ApiKey { in_query: true, .. } => {}
     }
 
-    let mut builder = client.request(method, url).headers(header_map.clone());
+    let mut builder = client
+        .request(method, url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .headers(header_map.clone());
 
     match &req.body {
         BodySpec::None => {}

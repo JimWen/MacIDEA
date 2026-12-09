@@ -63,7 +63,8 @@ final class MacPersistentNDJSONSession: @unchecked Sendable {
     private let moduleID: ModuleID
 
     private let stateLock = NSLock()
-    private let ioLock = NSLock()
+    private let writeLock = NSLock()
+    private let readLock = NSLock()
     private var terminated = false
     private var handlesClosed = false
     private var readBuffer = Data()
@@ -178,7 +179,7 @@ final class MacPersistentNDJSONSession: @unchecked Sendable {
         framed.append(payload)
         framed.append(0x0A) // '\n'
 
-        try ioLock.withLock {
+        try writeLock.withLock {
             guard !isTerminatedOrClosed() else {
                 throw MacPersistentNDJSONSessionError.closed
             }
@@ -238,7 +239,7 @@ final class MacPersistentNDJSONSession: @unchecked Sendable {
     }
 
     func readLine(timeoutMilliseconds: Int, maxBytes: Int = 32 * 1024 * 1024) throws -> Data {
-        try ioLock.withLock {
+        try readLock.withLock {
             if let existing = try popLineFromBuffer(maxBytes: maxBytes) {
                 return existing
             }
@@ -333,8 +334,10 @@ final class MacPersistentNDJSONSession: @unchecked Sendable {
                 process.terminateAndWait(gracePeriod: 0.2, forcedTerminationTimeout: 1.0)
             }
             stderrPipe.fileHandleForReading.readabilityHandler = nil
-            ioLock.withLock {
-                closeParentPipeEndsLocked()
+            writeLock.withLock {
+                readLock.withLock {
+                    closeParentPipeEndsLocked()
+                }
             }
             // If the process already finished cleanup synchronously, unregister now;
             // otherwise `terminationHandler` strongly retains `tokenBox` and will

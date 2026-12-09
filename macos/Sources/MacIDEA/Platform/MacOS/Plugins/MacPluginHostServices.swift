@@ -140,22 +140,79 @@ final class MacPluginPackageResourceService: PluginPackageResourceProviding {
     }
 }
 
-/// Runs signed plugin sidecars through `MacProcessRunner` (managed process group,
-/// bounded timeout, bounded output cap, clean cancellation, and code-signature verification).
+/// Runs signed plugin sidecars via persistent `--serve` v2 NDJSON workers (for
+/// `macidea-http-sidecar`) or one-shot `MacProcessRunner`, with live pre-spawn
+/// `SecStaticCodeCheckValidity` and post-spawn `SecCodeCopyGuestWithAttributes`
+/// (PID) zero-TOCTOU verification.
 final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable {
+    private static let persistentCapableSidecars: Set<String> = ["macidea-http-sidecar"]
+
     private let processRunner: any ProcessRunner
     private let resources: MacPluginPackageResourceService
+    private let processRegistry: ManagedProcessRegistry?
+    private let persistentServeEnabled: Bool
+    private let idleTimeoutMilliseconds: Int
+    private let stateLock = NSLock()
+    private var workersByKey: [String: MacPersistentSidecarWorker] = [:]
+    private var operationToWorkerKey: [String: (workerKey: String, wireRequestID: String)] = [:]
+    private var isShutDown = false
 
     init(
         processRunner: any ProcessRunner,
-        resources: MacPluginPackageResourceService
+        resources: MacPluginPackageResourceService,
+        processRegistry: ManagedProcessRegistry? = nil,
+        persistentServeEnabled: Bool? = nil,
+        idleTimeoutMilliseconds: Int = 60_000
     ) {
         self.processRunner = processRunner
         self.resources = resources
+        self.processRegistry = processRegistry
+        if let persistentServeEnabled {
+            self.persistentServeEnabled = persistentServeEnabled
+        } else {
+            let envMode = ProcessInfo.processInfo.environment["MACIDEA_HTTP_SIDECAR_MODE"]?.lowercased()
+            self.persistentServeEnabled = !(envMode == "oneshot" || envMode == "one_shot")
+        }
+        self.idleTimeoutMilliseconds = max(200, idleTimeoutMilliseconds)
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    func shutdown() {
+        let workers: [MacPersistentSidecarWorker] = stateLock.withLock {
+            isShutDown = true
+            let all = Array(workersByKey.values)
+            workersByKey.removeAll()
+            operationToWorkerKey.removeAll()
+            return all
+        }
+        for worker in workers {
+            worker.shutdown()
+        }
+    }
+
+    func shutdownAsync() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async { [self] in
+                self.shutdown()
+                continuation.resume()
+            }
+        }
+    }
+
+    func activeWorkerCount() -> Int {
+        stateLock.withLock {
+            workersByKey.values.filter(\.isSessionAlive).count
+        }
     }
 
     func execute(_ request: PluginSidecarRequest) async throws -> PluginSidecarResponse {
         guard !Task.isCancelled else { throw PluginSidecarError.cancelled }
+        guard !stateLock.withLock({ isShutDown }) else {
+            throw PluginSidecarError.cancelled
+        }
         guard let resolved = resources.resolveSidecarURL(
             named: request.executableName,
             for: request.pluginID
@@ -165,6 +222,62 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
                 executableName: request.executableName
             )
         }
+
+        let eligibleForPersistent = persistentServeEnabled
+            && Self.persistentCapableSidecars.contains(request.executableName)
+            && request.arguments.isEmpty
+            && request.workingDirectory == nil
+            && request.environment == nil
+
+        if eligibleForPersistent,
+           let inputData = request.standardInput,
+           let commandObj = try? JSONSerialization.jsonObject(with: inputData) {
+            let workerKey = "\(request.pluginID.rawValue)::\(resolved.url.path)"
+            guard let worker = workerFor(
+                key: workerKey,
+                pluginID: request.pluginID,
+                executableURL: resolved.url,
+                requiresCodeSignatureVerification: !resolved.isDevelopmentFallback
+            ) else {
+                throw PluginSidecarError.cancelled
+            }
+            if !worker.isInRestartBackoff {
+                let wireRequestID = UUID().uuidString
+                let operationID = request.operationID
+                if let operationID {
+                    stateLock.withLock {
+                        operationToWorkerKey[operationID] = (workerKey: workerKey, wireRequestID: wireRequestID)
+                    }
+                }
+                defer {
+                    if let operationID {
+                        stateLock.withLock {
+                            if operationToWorkerKey[operationID]?.wireRequestID == wireRequestID {
+                                operationToWorkerKey.removeValue(forKey: operationID)
+                            }
+                        }
+                    }
+                }
+                do {
+                    return try await withTaskCancellationHandler {
+                        try await worker.execute(
+                            requestID: wireRequestID,
+                            commandObject: commandObj,
+                            timeoutSeconds: request.timeoutSeconds
+                        )
+                    } onCancel: {
+                        worker.cancel(requestID: wireRequestID)
+                    }
+                } catch let error as PluginSidecarError {
+                    throw error
+                } catch MacPersistentSidecarWorkerError.fallbackToOneShot {
+                    // Worker entered bounded restart backoff; fall through to one-shot below.
+                } catch {
+                    throw error
+                }
+            }
+        }
+
         if !resolved.isDevelopmentFallback {
             do {
                 try MacOfficialPluginSignatureVerifier.verifySidecarExecutable(at: resolved.url)
@@ -175,9 +288,51 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
                 )
             }
         }
+        return try await executeOneShot(request: request, executableURL: resolved.url)
+    }
+
+    func cancel(operationID: String) {
+        let target: (worker: MacPersistentSidecarWorker, wireRequestID: String)? = stateLock.withLock {
+            guard let mapping = operationToWorkerKey[operationID],
+                  let worker = workersByKey[mapping.workerKey] else { return nil }
+            return (worker: worker, wireRequestID: mapping.wireRequestID)
+        }
+        if let target {
+            target.worker.cancel(requestID: target.wireRequestID)
+        }
+        processRunner.cancel(operationID: operationID)
+    }
+
+    private func workerFor(
+        key: String,
+        pluginID: PluginID,
+        executableURL: URL,
+        requiresCodeSignatureVerification: Bool
+    ) -> MacPersistentSidecarWorker? {
+        stateLock.withLock {
+            guard !isShutDown else { return nil }
+            if let existing = workersByKey[key] {
+                return existing
+            }
+            let worker = MacPersistentSidecarWorker(
+                pluginID: pluginID,
+                executableURL: executableURL,
+                requiresCodeSignatureVerification: requiresCodeSignatureVerification,
+                processRegistry: processRegistry,
+                idleTimeoutMilliseconds: idleTimeoutMilliseconds
+            )
+            workersByKey[key] = worker
+            return worker
+        }
+    }
+
+    private func executeOneShot(
+        request: PluginSidecarRequest,
+        executableURL: URL
+    ) async throws -> PluginSidecarResponse {
         let processRequest = ProcessRequest(
             operationID: request.operationID,
-            executablePath: resolved.url.path,
+            executablePath: executableURL.path,
             arguments: request.arguments,
             workingDirectory: request.workingDirectory?.standardizedFileURL.path,
             environment: request.environment,
@@ -186,23 +341,526 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
         )
         let runner = processRunner
         return await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) {
-                let result = runner.run(processRequest)
-                return PluginSidecarResponse(
-                    exitCode: result.exitCode,
-                    standardOutput: Data(result.output.utf8),
-                    standardError: Data()
-                )
-            }.value
+            await withCheckedContinuation { (continuation: CheckedContinuation<PluginSidecarResponse, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = runner.run(processRequest)
+                    continuation.resume(returning: PluginSidecarResponse(
+                        exitCode: result.exitCode,
+                        standardOutput: Data(result.output.utf8),
+                        standardError: Data()
+                    ))
+                }
+            }
         } onCancel: {
             if let operationID = request.operationID {
                 runner.cancel(operationID: operationID)
             }
         }
     }
+}
 
-    func cancel(operationID: String) {
-        processRunner.cancel(operationID: operationID)
+private enum MacPersistentSidecarWorkerError: Error {
+    case fallbackToOneShot
+}
+
+/// Manages one persistent `--serve` v2 NDJSON worker process for a plugin sidecar.
+/// Blocking pipe I/O and process cleanup run exclusively on dedicated native
+/// dispatch queues so Swift's cooperative executor is never blocked.
+private final class MacPersistentSidecarWorker: @unchecked Sendable {
+    private static let protocolVersion = 2
+    private static let maxRequestLineBytes = 16 * 1024 * 1024
+    private static let maxResponseLineBytes = MacProcessRunner.maxOutputBytes
+    private static let crashWindowSeconds: Double = 5.0
+    private static let maxCrashesInWindow = 3
+    private static let restartBackoffSeconds: Double = 2.0
+
+    private final class PendingRequest {
+        let sessionGeneration: UInt64
+        let continuation: CheckedContinuation<PluginSidecarResponse, Error>
+        var timeoutTimer: DispatchSourceTimer?
+
+        init(
+            sessionGeneration: UInt64,
+            continuation: CheckedContinuation<PluginSidecarResponse, Error>
+        ) {
+            self.sessionGeneration = sessionGeneration
+            self.continuation = continuation
+        }
+    }
+
+    private let pluginID: PluginID
+    private let executableURL: URL
+    private let requiresCodeSignatureVerification: Bool
+    private let processRegistry: ManagedProcessRegistry?
+    private let idleTimeoutMilliseconds: Int
+
+    private let controlQueue = DispatchQueue(
+        label: "dev.macidea.plugin-sidecar.control",
+        qos: .userInitiated
+    )
+    private let readerQueue = DispatchQueue(
+        label: "dev.macidea.plugin-sidecar.reader",
+        qos: .userInitiated
+    )
+    private let stateLock = NSLock()
+    private var session: MacPersistentNDJSONSession?
+    private var sessionGeneration: UInt64 = 0
+    private var pending: [String: PendingRequest] = [:]
+    private var inFlightSubmissionIDs: Set<String> = []
+    private var preCancelledRequestIDs: Set<String> = []
+    private var recentCrashInstants: [ContinuousClock.Instant] = []
+    private var backoffUntil: ContinuousClock.Instant?
+    private var isShutDown = false
+
+    init(
+        pluginID: PluginID,
+        executableURL: URL,
+        requiresCodeSignatureVerification: Bool,
+        processRegistry: ManagedProcessRegistry?,
+        idleTimeoutMilliseconds: Int
+    ) {
+        self.pluginID = pluginID
+        self.executableURL = executableURL
+        self.requiresCodeSignatureVerification = requiresCodeSignatureVerification
+        self.processRegistry = processRegistry
+        self.idleTimeoutMilliseconds = idleTimeoutMilliseconds
+    }
+
+    var isSessionAlive: Bool {
+        stateLock.withLock { session?.isAlive == true }
+    }
+
+    var isInRestartBackoff: Bool {
+        stateLock.withLock {
+            guard let backoffUntil else { return false }
+            if ContinuousClock.now < backoffUntil {
+                return true
+            }
+            self.backoffUntil = nil
+            recentCrashInstants.removeAll()
+            return false
+        }
+    }
+
+    func execute(
+        requestID: String,
+        commandObject: Any,
+        timeoutSeconds: TimeInterval
+    ) async throws -> PluginSidecarResponse {
+        let frameObj: [String: Any] = [
+            "protocolVersion": Self.protocolVersion,
+            "requestId": requestID,
+            "kind": "request",
+            "command": commandObject,
+        ]
+        let frameData = try JSONSerialization.data(withJSONObject: frameObj)
+        if frameData.count > Self.maxRequestLineBytes {
+            stateLock.withLock { _ = preCancelledRequestIDs.remove(requestID) }
+            let errorPayload = #"{"protocolVersion":2,"requestId":"\#(requestID)","ok":false,"error":"Sidecar request exceeded maximum size of \#(Self.maxRequestLineBytes) bytes"}"#
+            return PluginSidecarResponse(
+                exitCode: 1,
+                standardOutput: Data(errorPayload.utf8),
+                standardError: Data()
+            )
+        }
+        let timeoutMs = max(500, Int(timeoutSeconds * 1000))
+        stateLock.withLock {
+            _ = inFlightSubmissionIDs.insert(requestID)
+        }
+        defer {
+            stateLock.withLock {
+                inFlightSubmissionIDs.remove(requestID)
+                preCancelledRequestIDs.remove(requestID)
+            }
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            controlQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: PluginSidecarError.cancelled)
+                    return
+                }
+                let gateResult: Result<Bool, Error> = self.stateLock.withLock {
+                    if self.isShutDown || self.preCancelledRequestIDs.remove(requestID) != nil {
+                        return .failure(PluginSidecarError.cancelled)
+                    }
+                    if let backoffUntil = self.backoffUntil {
+                        if ContinuousClock.now < backoffUntil {
+                            return .failure(MacPersistentSidecarWorkerError.fallbackToOneShot)
+                        }
+                        self.backoffUntil = nil
+                        self.recentCrashInstants.removeAll()
+                    }
+                    return .success(true)
+                }
+                if case let .failure(error) = gateResult {
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                let liveSession: MacPersistentNDJSONSession
+                let activeGeneration: UInt64
+                do {
+                    let ensured = try self.ensureSessionOnControlQueue()
+                    liveSession = ensured.session
+                    activeGeneration = ensured.generation
+                } catch {
+                    self.stateLock.withLock { _ = self.preCancelledRequestIDs.remove(requestID) }
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                let entry = PendingRequest(
+                    sessionGeneration: activeGeneration,
+                    continuation: continuation
+                )
+                let timer = DispatchSource.makeTimerSource(queue: self.controlQueue)
+                timer.schedule(deadline: .now() + .milliseconds(timeoutMs))
+                timer.setEventHandler { [weak self] in
+                    self?.handleTimeoutOnControlQueue(requestID: requestID, timeoutMs: timeoutMs)
+                }
+                entry.timeoutTimer = timer
+
+                let inserted: Bool = self.stateLock.withLock {
+                    guard !self.isShutDown,
+                          self.preCancelledRequestIDs.remove(requestID) == nil else {
+                        return false
+                    }
+                    self.pending[requestID] = entry
+                    return true
+                }
+                guard inserted else {
+                    timer.cancel()
+                    continuation.resume(throwing: PluginSidecarError.cancelled)
+                    return
+                }
+                timer.resume()
+
+                do {
+                    try liveSession.writeLine(frameData, timeoutMilliseconds: min(timeoutMs, 5_000))
+                } catch {
+                    if let removed = self.takePending(requestID: requestID) {
+                        removed.timeoutTimer?.cancel()
+                        self.handleSessionDropOnControlQueue(
+                            liveSession,
+                            generation: activeGeneration,
+                            recordCrash: true
+                        )
+                        removed.continuation.resume(returning: PluginSidecarResponse(
+                            exitCode: 1,
+                            standardOutput: Data(),
+                            standardError: Data("Persistent HTTP sidecar write failed".utf8)
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    func cancel(requestID: String) {
+        // Record pre-submission cancellation ONLY for requests currently in flight
+        // so late cancel/completion races can never grow `preCancelledRequestIDs` unboundedly.
+        let removed: PendingRequest? = stateLock.withLock {
+            if let existing = pending.removeValue(forKey: requestID) {
+                return existing
+            }
+            if !isShutDown && inFlightSubmissionIDs.contains(requestID) {
+                preCancelledRequestIDs.insert(requestID)
+            }
+            return nil
+        }
+        if let removed {
+            removed.timeoutTimer?.cancel()
+            removed.continuation.resume(throwing: PluginSidecarError.cancelled)
+        }
+        let targetGeneration = removed?.sessionGeneration
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            let liveSession: MacPersistentNDJSONSession? = self.stateLock.withLock {
+                guard let current = self.session, current.isAlive else { return nil }
+                if let targetGeneration, self.sessionGeneration != targetGeneration {
+                    return nil
+                }
+                return current
+            }
+            guard let liveSession else { return }
+            let cancelFrame: [String: Any] = [
+                "protocolVersion": Self.protocolVersion,
+                "requestId": "cancel-\(UUID().uuidString)",
+                "kind": "cancel",
+                "targetRequestId": requestID,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: cancelFrame) {
+                try? liveSession.writeLine(data, timeoutMilliseconds: 200)
+            }
+        }
+    }
+
+    func shutdown() {
+        // Wake any blocked reader immediately and then serialize full teardown on controlQueue.
+        let initialSession: MacPersistentNDJSONSession? = stateLock.withLock {
+            isShutDown = true
+            inFlightSubmissionIDs.removeAll()
+            preCancelledRequestIDs.removeAll()
+            return session
+        }
+        initialSession?.terminate()
+
+        controlQueue.sync {
+            let active = self.stateLock.withLock { () -> MacPersistentNDJSONSession? in
+                let existing = self.session
+                self.session = nil
+                return existing
+            }
+            if let active {
+                if active.isAlive {
+                    let bye = Data("{\"protocolVersion\":2,\"requestId\":\"shutdown-\(UUID().uuidString)\",\"kind\":\"shutdown\"}".utf8)
+                    try? active.writeLine(bye, timeoutMilliseconds: 150)
+                }
+                active.terminate()
+            }
+            let waiters = self.drainAllPending()
+            for waiter in waiters {
+                waiter.timeoutTimer?.cancel()
+                waiter.continuation.resume(throwing: PluginSidecarError.cancelled)
+            }
+        }
+    }
+
+    private func ensureSessionOnControlQueue() throws -> (session: MacPersistentNDJSONSession, generation: UInt64) {
+        let current: (session: MacPersistentNDJSONSession?, generation: UInt64) = stateLock.withLock {
+            (session, sessionGeneration)
+        }
+        if let existing = current.session, existing.isAlive {
+            return (existing, current.generation)
+        }
+        if let stale = current.session {
+            // Drain every pending waiter bound to the dead generation BEFORE spawning a replacement.
+            handleSessionDropOnControlQueue(stale, generation: current.generation, recordCrash: true)
+        }
+        if stateLock.withLock({ isShutDown }) {
+            throw PluginSidecarError.cancelled
+        }
+
+        if requiresCodeSignatureVerification {
+            do {
+                try MacOfficialPluginSignatureVerifier.verifySidecarExecutable(at: executableURL)
+            } catch {
+                throw PluginSidecarError.invalidExecutablePath(
+                    pluginID: pluginID,
+                    executableName: executableURL.lastPathComponent
+                )
+            }
+        }
+
+        let expectedURL = executableURL
+        let verifier: (@Sendable (pid_t) throws -> Void)?
+        if requiresCodeSignatureVerification {
+            verifier = { pid in
+                try MacOfficialPluginSignatureVerifier.verifyLiveSidecarProcess(
+                    pid: pid,
+                    expectedExecutableURL: expectedURL
+                )
+            }
+        } else {
+            verifier = nil
+        }
+        let launched: MacPersistentNDJSONSession
+        do {
+            launched = try MacPersistentNDJSONSession(
+                executableURL: executableURL,
+                arguments: ["--serve"],
+                processRegistry: processRegistry,
+                moduleID: ModuleID(pluginID.rawValue),
+                postSpawnVerifier: verifier
+            )
+        } catch MacPersistentNDJSONSessionError.postSpawnVerificationFailed {
+            throw PluginSidecarError.invalidExecutablePath(
+                pluginID: pluginID,
+                executableName: executableURL.lastPathComponent
+            )
+        } catch {
+            recordCrash()
+            throw error
+        }
+
+        let installedGeneration: UInt64? = stateLock.withLock {
+            guard !isShutDown else { return nil }
+            sessionGeneration &+= 1
+            session = launched
+            return sessionGeneration
+        }
+        guard let installedGeneration else {
+            launched.terminate()
+            throw PluginSidecarError.cancelled
+        }
+
+        startReaderLoop(for: launched, generation: installedGeneration)
+        return (launched, installedGeneration)
+    }
+
+    private func startReaderLoop(for targetSession: MacPersistentNDJSONSession, generation: UInt64) {
+        readerQueue.async { [weak self] in
+            guard let self else {
+                targetSession.terminate()
+                return
+            }
+            var evictedIdle = false
+            while true {
+                do {
+                    let lineData = try targetSession.readLine(
+                        timeoutMilliseconds: self.idleTimeoutMilliseconds,
+                        maxBytes: Self.maxResponseLineBytes
+                    )
+                    guard !lineData.isEmpty else { continue }
+                    self.dispatchResponseLine(lineData)
+                } catch MacPersistentNDJSONSessionError.timedOut {
+                    let evicted = self.controlQueue.sync { () -> Bool in
+                        let stillIdle = self.stateLock.withLock {
+                            self.pending.isEmpty && self.session === targetSession
+                        }
+                        guard stillIdle else { return false }
+                        let bye = Data("{\"protocolVersion\":2,\"requestId\":\"idle-shutdown\",\"kind\":\"shutdown\"}".utf8)
+                        try? targetSession.writeLine(bye, timeoutMilliseconds: 150)
+                        self.handleSessionDropOnControlQueue(
+                            targetSession,
+                            generation: generation,
+                            recordCrash: false
+                        )
+                        return true
+                    }
+                    if evicted {
+                        evictedIdle = true
+                        break
+                    }
+                } catch {
+                    break
+                }
+            }
+            if !evictedIdle {
+                self.controlQueue.async { [weak self] in
+                    self?.handleSessionDropOnControlQueue(
+                        targetSession,
+                        generation: generation,
+                        recordCrash: true
+                    )
+                }
+            }
+        }
+    }
+
+    private func dispatchResponseLine(_ lineData: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              (obj["protocolVersion"] as? Int) == Self.protocolVersion,
+              let requestID = obj["requestId"] as? String else {
+            return
+        }
+        guard let entry = takePending(requestID: requestID) else {
+            return
+        }
+        entry.timeoutTimer?.cancel()
+        let ok = (obj["ok"] as? Bool) ?? false
+        entry.continuation.resume(returning: PluginSidecarResponse(
+            exitCode: ok ? 0 : 1,
+            standardOutput: lineData,
+            standardError: Data()
+        ))
+    }
+
+    private func handleTimeoutOnControlQueue(requestID: String, timeoutMs: Int) {
+        guard let entry = takePending(requestID: requestID) else { return }
+        entry.timeoutTimer?.cancel()
+        let liveSession: MacPersistentNDJSONSession? = stateLock.withLock {
+            guard let current = session, current.isAlive, sessionGeneration == entry.sessionGeneration else {
+                return nil
+            }
+            return current
+        }
+        if let liveSession {
+            let cancelFrame: [String: Any] = [
+                "protocolVersion": Self.protocolVersion,
+                "requestId": "timeout-cancel-\(UUID().uuidString)",
+                "kind": "cancel",
+                "targetRequestId": requestID,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: cancelFrame) {
+                try? liveSession.writeLine(data, timeoutMilliseconds: 200)
+            }
+        }
+        let errorPayload = #"{"ok":false,"error":"HTTP sidecar request timed out after \#(timeoutMs)ms"}"#
+        entry.continuation.resume(returning: PluginSidecarResponse(
+            exitCode: 124,
+            standardOutput: Data(errorPayload.utf8),
+            standardError: Data()
+        ))
+    }
+
+    private func handleSessionDropOnControlQueue(
+        _ droppedSession: MacPersistentNDJSONSession,
+        generation: UInt64,
+        recordCrash: Bool
+    ) {
+        let wasCurrent: Bool = stateLock.withLock {
+            guard session === droppedSession else { return false }
+            session = nil
+            return true
+        }
+        droppedSession.terminate()
+        if wasCurrent && recordCrash {
+            self.recordCrash()
+        }
+        // Always drain waiters tied to `generation` even if a replacement session already launched.
+        let waiters = drainPending(forGeneration: generation)
+        for waiter in waiters {
+            waiter.timeoutTimer?.cancel()
+            waiter.continuation.resume(returning: PluginSidecarResponse(
+                exitCode: 1,
+                standardOutput: Data(),
+                standardError: Data("Persistent HTTP sidecar terminated unexpectedly".utf8)
+            ))
+        }
+    }
+
+    private func drainPending(forGeneration generation: UInt64) -> [PendingRequest] {
+        stateLock.withLock {
+            let matchingKeys = pending.compactMap { key, value in
+                value.sessionGeneration == generation ? key : nil
+            }
+            var drained: [PendingRequest] = []
+            drained.reserveCapacity(matchingKeys.count)
+            for key in matchingKeys {
+                if let entry = pending.removeValue(forKey: key) {
+                    drained.append(entry)
+                }
+            }
+            return drained
+        }
+    }
+
+    private func recordCrash() {
+        let now = ContinuousClock.now
+        stateLock.withLock {
+            guard !isShutDown else { return }
+            recentCrashInstants = recentCrashInstants.filter {
+                $0.duration(to: now) < .seconds(Self.crashWindowSeconds)
+            }
+            recentCrashInstants.append(now)
+            if recentCrashInstants.count >= Self.maxCrashesInWindow {
+                backoffUntil = now.advanced(by: .seconds(Self.restartBackoffSeconds))
+            }
+        }
+    }
+
+    private func takePending(requestID: String) -> PendingRequest? {
+        stateLock.withLock { pending.removeValue(forKey: requestID) }
+    }
+
+    private func drainAllPending() -> [PendingRequest] {
+        stateLock.withLock {
+            let all = Array(pending.values)
+            pending.removeAll()
+            return all
+        }
     }
 }
 
