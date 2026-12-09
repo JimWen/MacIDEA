@@ -30,26 +30,30 @@ fi
 RUST_SHA256="$(/usr/bin/shasum -a 256 "$RUST_ARCHIVE" | awk '{print $1}')"
 
 # Ensure Release sidecars exist if cargo is available
-DB_SIDECAR=""
-HTTP_SIDECAR=""
-for cand in \
-    "$APP_PATH/Contents/Helpers/macidea-db-sidecar" \
-    "$ROOT_DIR/rust/target/aarch64-apple-darwin/release/macidea-db-sidecar" \
-    "$ROOT_DIR/rust/target/release/macidea-db-sidecar"; do
-    if [[ -x "$cand" ]]; then
-        DB_SIDECAR="$cand"
-        break
-    fi
-done
-for cand in \
-    "$APP_PATH/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar" \
-    "$ROOT_DIR/rust/target/aarch64-apple-darwin/release/macidea-http-sidecar" \
-    "$ROOT_DIR/rust/target/release/macidea-http-sidecar"; do
-    if [[ -x "$cand" ]]; then
-        HTTP_SIDECAR="$cand"
-        break
-    fi
-done
+DB_SIDECAR="${MACIDEA_DB_SIDECAR:-}"
+HTTP_SIDECAR="${MACIDEA_HTTP_SIDECAR:-}"
+if [[ -z "$DB_SIDECAR" ]]; then
+    for cand in \
+        "$APP_PATH/Contents/Helpers/macidea-db-sidecar" \
+        "$ROOT_DIR/rust/target/aarch64-apple-darwin/release/macidea-db-sidecar" \
+        "$ROOT_DIR/rust/target/release/macidea-db-sidecar"; do
+        if [[ -x "$cand" ]]; then
+            DB_SIDECAR="$cand"
+            break
+        fi
+    done
+fi
+if [[ -z "$HTTP_SIDECAR" ]]; then
+    for cand in \
+        "$APP_PATH/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar" \
+        "$ROOT_DIR/rust/target/aarch64-apple-darwin/release/macidea-http-sidecar" \
+        "$ROOT_DIR/rust/target/release/macidea-http-sidecar"; do
+        if [[ -x "$cand" ]]; then
+            HTTP_SIDECAR="$cand"
+            break
+        fi
+    done
+fi
 
 HEAD_SHA="$(git rev-parse HEAD)"
 DIRTY_FLAG="false"
@@ -59,11 +63,16 @@ fi
 
 SDK_PATH="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
 BENCH_BIN="$(mktemp -t macidea-bench-ffi-swift)"
-trap 'rm -f "$BENCH_BIN"' EXIT
+UMBRELLA_HDR="$(mktemp -t macidea-bench-ffi-hdr).h"
+trap 'rm -f "$BENCH_BIN" "$UMBRELLA_HDR"' EXIT
+cat >"$UMBRELLA_HDR" <<EOF
+#include "$ROOT_DIR/rust/macidea-core/include/macidea_core.h"
+#include "$ROOT_DIR/rust/macidea-core/include/macidea_core_v2.h"
+EOF
 
 swiftc -O \
     -sdk "$SDK_PATH" \
-    -import-objc-header "$ROOT_DIR/rust/macidea-core/include/macidea_core.h" \
+    -import-objc-header "$UMBRELLA_HDR" \
     "$ROOT_DIR/scripts/bench-ffi-swift-driver.swift" \
     "$RUST_ARCHIVE" \
     -framework Security \

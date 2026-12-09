@@ -107,3 +107,227 @@ char *macidea_bridge_vdoc_edit(uint64_t handle, uint64_t start_byte, uint64_t en
 int32_t macidea_bridge_vdoc_close(uint64_t handle) {
     return macidea_vdoc_close(handle);
 }
+
+__attribute__((weak)) MacIdeaV2AbiInfo macidea_core_v2_abi_info(void) {
+    MacIdeaV2AbiInfo info = {0, 0, 0, 0, 0};
+    return info;
+}
+
+__attribute__((weak)) void macidea_core_v2_free_bytes(MacIdeaV2OwnedBytes buf) {
+    (void)buf;
+}
+
+__attribute__((weak)) void macidea_core_v2_free_error(MacIdeaV2Error *err) {
+    (void)err;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_stateless_line_edit(
+    MacIdeaV2ByteSlice source_utf8,
+    uint32_t operation_kind,
+    uint64_t selection_start_utf16,
+    uint64_t selection_len_utf16,
+    MacIdeaV2ByteSlice comment_token_utf8,
+    MacIdeaV2LineEditResult *out_result,
+    MacIdeaV2Error *out_error
+) {
+    (void)source_utf8; (void)operation_kind; (void)selection_start_utf16;
+    (void)selection_len_utf16; (void)comment_token_utf8; (void)out_result; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_stateless_diff(
+    MacIdeaV2ByteSlice old_utf8,
+    MacIdeaV2ByteSlice new_utf8,
+    uint32_t max_hunks,
+    MacIdeaV2OwnedBytes *out_packed_hunks,
+    MacIdeaV2OwnedBytes *out_hunk_text_blob,
+    uint32_t *out_flags,
+    MacIdeaV2Error *out_error
+) {
+    (void)old_utf8; (void)new_utf8; (void)max_hunks;
+    (void)out_packed_hunks; (void)out_hunk_text_blob; (void)out_flags; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_doc_open(
+    MacIdeaV2ByteSlice initial_utf8,
+    MacIdeaV2ByteSlice path_utf8,
+    uint64_t *out_handle,
+    uint64_t *out_revision,
+    MacIdeaV2Error *out_error
+) {
+    (void)initial_utf8; (void)path_utf8; (void)out_handle; (void)out_revision; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_doc_apply_edits(
+    uint64_t handle,
+    uint64_t expected_revision,
+    const MacIdeaV2TextEdit *edits,
+    size_t edit_count,
+    uint64_t *out_new_revision,
+    MacIdeaV2Error *out_error
+) {
+    (void)handle; (void)expected_revision; (void)edits;
+    (void)edit_count; (void)out_new_revision; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_doc_close(uint64_t handle) {
+    (void)handle;
+    return MACIDEA_V2_ERR_UNKNOWN_HANDLE;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_doc_line_edit(
+    uint64_t handle,
+    uint64_t expected_revision,
+    uint32_t operation_kind,
+    uint64_t selection_start_utf16,
+    uint64_t selection_len_utf16,
+    MacIdeaV2ByteSlice comment_token_utf8,
+    MacIdeaV2LineEditResult *out_result,
+    MacIdeaV2Error *out_error
+) {
+    (void)handle; (void)expected_revision; (void)operation_kind; (void)selection_start_utf16;
+    (void)selection_len_utf16; (void)comment_token_utf8; (void)out_result; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_doc_fold_regions(
+    uint64_t handle,
+    uint64_t expected_revision,
+    uint32_t max_regions,
+    MacIdeaV2OwnedBytes *out_packed_regions,
+    uint32_t *out_flags,
+    MacIdeaV2Error *out_error
+) {
+    (void)handle; (void)expected_revision; (void)max_regions;
+    (void)out_packed_regions; (void)out_flags; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+__attribute__((weak)) int32_t macidea_core_v2_doc_diff_against_base(
+    uint64_t handle,
+    uint64_t base_handle,
+    uint32_t max_hunks,
+    MacIdeaV2OwnedBytes *out_packed_hunks,
+    MacIdeaV2OwnedBytes *out_hunk_text_blob,
+    uint32_t *out_flags,
+    MacIdeaV2Error *out_error
+) {
+    (void)handle; (void)base_handle; (void)max_hunks;
+    (void)out_packed_hunks; (void)out_hunk_text_blob; (void)out_flags; (void)out_error;
+    return MACIDEA_V2_ERR_INVALID_ARG;
+}
+
+MacIdeaV2AbiInfo macidea_bridge_v2_abi_info(void) {
+    return macidea_core_v2_abi_info();
+}
+
+void macidea_bridge_v2_free_bytes(MacIdeaV2OwnedBytes buf) {
+    macidea_core_v2_free_bytes(buf);
+}
+
+void macidea_bridge_v2_free_error(MacIdeaV2Error *err) {
+    macidea_core_v2_free_error(err);
+}
+
+int32_t macidea_bridge_v2_stateless_line_edit(
+    MacIdeaV2ByteSlice source_utf8,
+    uint32_t operation_kind,
+    uint64_t selection_start_utf16,
+    uint64_t selection_len_utf16,
+    MacIdeaV2ByteSlice comment_token_utf8,
+    MacIdeaV2LineEditResult *out_result,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_stateless_line_edit(
+        source_utf8, operation_kind, selection_start_utf16,
+        selection_len_utf16, comment_token_utf8, out_result, out_error
+    );
+}
+
+int32_t macidea_bridge_v2_stateless_diff(
+    MacIdeaV2ByteSlice old_utf8,
+    MacIdeaV2ByteSlice new_utf8,
+    uint32_t max_hunks,
+    MacIdeaV2OwnedBytes *out_packed_hunks,
+    MacIdeaV2OwnedBytes *out_hunk_text_blob,
+    uint32_t *out_flags,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_stateless_diff(
+        old_utf8, new_utf8, max_hunks,
+        out_packed_hunks, out_hunk_text_blob, out_flags, out_error
+    );
+}
+
+int32_t macidea_bridge_v2_doc_open(
+    MacIdeaV2ByteSlice initial_utf8,
+    MacIdeaV2ByteSlice path_utf8,
+    uint64_t *out_handle,
+    uint64_t *out_revision,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_doc_open(initial_utf8, path_utf8, out_handle, out_revision, out_error);
+}
+
+int32_t macidea_bridge_v2_doc_apply_edits(
+    uint64_t handle,
+    uint64_t expected_revision,
+    const MacIdeaV2TextEdit *edits,
+    size_t edit_count,
+    uint64_t *out_new_revision,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_doc_apply_edits(
+        handle, expected_revision, edits, edit_count, out_new_revision, out_error
+    );
+}
+
+int32_t macidea_bridge_v2_doc_close(uint64_t handle) {
+    return macidea_core_v2_doc_close(handle);
+}
+
+int32_t macidea_bridge_v2_doc_line_edit(
+    uint64_t handle,
+    uint64_t expected_revision,
+    uint32_t operation_kind,
+    uint64_t selection_start_utf16,
+    uint64_t selection_len_utf16,
+    MacIdeaV2ByteSlice comment_token_utf8,
+    MacIdeaV2LineEditResult *out_result,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_doc_line_edit(
+        handle, expected_revision, operation_kind, selection_start_utf16,
+        selection_len_utf16, comment_token_utf8, out_result, out_error
+    );
+}
+
+int32_t macidea_bridge_v2_doc_fold_regions(
+    uint64_t handle,
+    uint64_t expected_revision,
+    uint32_t max_regions,
+    MacIdeaV2OwnedBytes *out_packed_regions,
+    uint32_t *out_flags,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_doc_fold_regions(
+        handle, expected_revision, max_regions, out_packed_regions, out_flags, out_error
+    );
+}
+
+int32_t macidea_bridge_v2_doc_diff_against_base(
+    uint64_t handle,
+    uint64_t base_handle,
+    uint32_t max_hunks,
+    MacIdeaV2OwnedBytes *out_packed_hunks,
+    MacIdeaV2OwnedBytes *out_hunk_text_blob,
+    uint32_t *out_flags,
+    MacIdeaV2Error *out_error
+) {
+    return macidea_core_v2_doc_diff_against_base(
+        handle, base_handle, max_hunks, out_packed_hunks, out_hunk_text_blob, out_flags, out_error
+    );
+}

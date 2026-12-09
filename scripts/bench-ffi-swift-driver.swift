@@ -242,6 +242,191 @@ func runFFIBench() -> FFISuiteResult {
         total_swift_ms: summarize(vTot)
     )
 
+    // ABI v2 binary stateless + stateful document handle benchmarks (ADR-10)
+    let abiInfo = macidea_core_v2_abi_info()
+    if abiInfo.abi_major == MACIDEA_CORE_V2_ABI_MAJOR {
+        let caps = abiInfo.capability_flags
+        let hasStateless = (caps & UInt64(MACIDEA_V2_CAP_STATELESS_BIN)) == UInt64(MACIDEA_V2_CAP_STATELESS_BIN)
+        let hasDocHandle = (caps & UInt64(MACIDEA_V2_CAP_DOC_HANDLE)) == UInt64(MACIDEA_V2_CAP_DOC_HANDLE)
+        let hasIncrementalDiff = (caps & UInt64(MACIDEA_V2_CAP_INCREMENTAL_DIFF)) == UInt64(MACIDEA_V2_CAP_INCREMENTAL_DIFF)
+        let oldBytes = Array(fixture.oldText.utf8)
+        let newBytes = Array(fixture.newText.utf8)
+        let pathBytes = Array("bench.go".utf8)
+        let tokBytes = Array("//".utf8)
+
+        // 1. v2 stateless_line_edit (zero JSON)
+        if hasStateless {
+            var ffiS: [Double] = [], totS: [Double] = []
+            var respLen = 0
+            oldBytes.withUnsafeBufferPointer { srcBuf in
+                tokBytes.withUnsafeBufferPointer { tokBuf in
+                    let srcSlice = MacIdeaV2ByteSlice(ptr: srcBuf.baseAddress, len: srcBuf.count)
+                    let tokSlice = MacIdeaV2ByteSlice(ptr: tokBuf.baseAddress, len: tokBuf.count)
+                    for i in 0..<105 {
+                        var res = MacIdeaV2LineEditResult()
+                        var err = MacIdeaV2Error()
+                        let t0 = clock.now
+                        let rc = macidea_core_v2_stateless_line_edit(srcSlice, 0, 500, 0, tokSlice, &res, &err)
+                        precondition(rc == Int32(MACIDEA_V2_OK.rawValue))
+                        let t1 = clock.now
+                        let str = res.replacement_utf8.ptr.map {
+                            String(decoding: UnsafeBufferPointer(start: $0, count: res.replacement_utf8.len), as: UTF8.self)
+                        } ?? ""
+                        precondition(!str.isEmpty)
+                        respLen = res.replacement_utf8.len
+                        macidea_core_v2_free_bytes(res.replacement_utf8)
+                        macidea_core_v2_free_error(&err)
+                        let t2 = clock.now
+                        if i >= 5 {
+                            ffiS.append(durationMs(t1 - t0))
+                            totS.append(durationMs(t2 - t0))
+                        }
+                    }
+                }
+            }
+            cases["v2.stateless_line_edit"] = FFICaseResult(
+                req_bytes: oldBytes.count,
+                resp_bytes: respLen,
+                encode_ms: nil,
+                ffi_ms: summarize(ffiS),
+                decode_ms: nil,
+                total_swift_ms: summarize(totS)
+            )
+        }
+
+        // Open warm base + edited document handles when CAP_DOC_HANDLE is advertised
+        if hasDocHandle {
+            var baseHandle: UInt64 = 0, baseRev: UInt64 = 0
+            var liveHandle: UInt64 = 0, liveRev: UInt64 = 0
+            var openErr = MacIdeaV2Error()
+            oldBytes.withUnsafeBufferPointer { b1 in
+                pathBytes.withUnsafeBufferPointer { pb in
+                    let rc = macidea_core_v2_doc_open(
+                        MacIdeaV2ByteSlice(ptr: b1.baseAddress, len: b1.count),
+                        MacIdeaV2ByteSlice(ptr: pb.baseAddress, len: pb.count),
+                        &baseHandle, &baseRev, &openErr
+                    )
+                    precondition(rc == Int32(MACIDEA_V2_OK.rawValue))
+                }
+            }
+            newBytes.withUnsafeBufferPointer { b2 in
+                pathBytes.withUnsafeBufferPointer { pb in
+                    let rc = macidea_core_v2_doc_open(
+                        MacIdeaV2ByteSlice(ptr: b2.baseAddress, len: b2.count),
+                        MacIdeaV2ByteSlice(ptr: pb.baseAddress, len: pb.count),
+                        &liveHandle, &liveRev, &openErr
+                    )
+                    precondition(rc == Int32(MACIDEA_V2_OK.rawValue))
+                }
+            }
+            macidea_core_v2_free_error(&openErr)
+            defer {
+                _ = macidea_core_v2_doc_close(baseHandle)
+                _ = macidea_core_v2_doc_close(liveHandle)
+            }
+
+            // 2. v2 doc_line_edit (O(log N + local window) on warm 2.65 MiB handle)
+            do {
+                var ffiS: [Double] = [], totS: [Double] = []
+                var respLen = 0
+                tokBytes.withUnsafeBufferPointer { tokBuf in
+                    let tokSlice = MacIdeaV2ByteSlice(ptr: tokBuf.baseAddress, len: tokBuf.count)
+                    for i in 0..<110 {
+                        var res = MacIdeaV2LineEditResult()
+                        var err = MacIdeaV2Error()
+                        let t0 = clock.now
+                        let rc = macidea_core_v2_doc_line_edit(baseHandle, baseRev, 0, 500, 0, tokSlice, &res, &err)
+                        precondition(rc == Int32(MACIDEA_V2_OK.rawValue))
+                        let t1 = clock.now
+                        respLen = res.replacement_utf8.len
+                        _ = res.replacement_utf8.ptr.map {
+                            String(decoding: UnsafeBufferPointer(start: $0, count: res.replacement_utf8.len), as: UTF8.self)
+                        }
+                        macidea_core_v2_free_bytes(res.replacement_utf8)
+                        macidea_core_v2_free_error(&err)
+                        let t2 = clock.now
+                        if i >= 10 {
+                            ffiS.append(durationMs(t1 - t0))
+                            totS.append(durationMs(t2 - t0))
+                        }
+                    }
+                }
+                cases["v2.doc_line_edit"] = FFICaseResult(
+                    req_bytes: 0,
+                    resp_bytes: respLen,
+                    encode_ms: nil,
+                    ffi_ms: summarize(ffiS),
+                    decode_ms: nil,
+                    total_swift_ms: summarize(totS)
+                )
+            }
+
+            // 3. v2 doc_fold_regions (warm revision-cached binary packed structs)
+            do {
+                var ffiS: [Double] = [], totS: [Double] = []
+                var respLen = 0
+                for i in 0..<105 {
+                    var packed = MacIdeaV2OwnedBytes()
+                    var flags: UInt32 = 0
+                    var err = MacIdeaV2Error()
+                    let t0 = clock.now
+                    let rc = macidea_core_v2_doc_fold_regions(baseHandle, baseRev, 0, &packed, &flags, &err)
+                    precondition(rc == Int32(MACIDEA_V2_OK.rawValue))
+                    let t1 = clock.now
+                    respLen = packed.len
+                    macidea_core_v2_free_bytes(packed)
+                    macidea_core_v2_free_error(&err)
+                    let t2 = clock.now
+                    if i >= 5 {
+                        ffiS.append(durationMs(t1 - t0))
+                        totS.append(durationMs(t2 - t0))
+                    }
+                }
+                cases["v2.doc_fold_regions_warm"] = FFICaseResult(
+                    req_bytes: 0,
+                    resp_bytes: respLen,
+                    encode_ms: nil,
+                    ffi_ms: summarize(ffiS),
+                    decode_ms: nil,
+                    total_swift_ms: summarize(totS)
+                )
+            }
+
+            // 4. v2 doc_diff_against_base (warm handles, chunk-level Rope trim + packed hunks)
+            if hasIncrementalDiff {
+                var ffiS: [Double] = [], totS: [Double] = []
+                var respLen = 0
+                for i in 0..<105 {
+                    var packed = MacIdeaV2OwnedBytes()
+                    var blob = MacIdeaV2OwnedBytes()
+                    var flags: UInt32 = 0
+                    var err = MacIdeaV2Error()
+                    let t0 = clock.now
+                    let rc = macidea_core_v2_doc_diff_against_base(liveHandle, baseHandle, 0, &packed, &blob, &flags, &err)
+                    precondition(rc == Int32(MACIDEA_V2_OK.rawValue))
+                    let t1 = clock.now
+                    respLen = packed.len + blob.len
+                    macidea_core_v2_free_bytes(packed)
+                    macidea_core_v2_free_bytes(blob)
+                    macidea_core_v2_free_error(&err)
+                    let t2 = clock.now
+                    if i >= 5 {
+                        ffiS.append(durationMs(t1 - t0))
+                        totS.append(durationMs(t2 - t0))
+                    }
+                }
+                cases["v2.doc_diff_against_base"] = FFICaseResult(
+                    req_bytes: 0,
+                    resp_bytes: respLen,
+                    encode_ms: nil,
+                    ffi_ms: summarize(ffiS),
+                    decode_ms: nil,
+                    total_swift_ms: summarize(totS)
+                )
+            }
+        }
+    }
+
     return FFISuiteResult(
         fixture_bytes: fixture.bytes,
         fixture_mib: (Double(fixture.bytes) / (1024.0 * 1024.0) * 1000.0).rounded() / 1000.0,

@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "abiMajor": 2,
+  "abiMinor": 0,
+  "header": "rust/macidea-core/include/macidea_core_v2.h",
+  "structs": {
+    "MacIdeaV2AbiInfo": {
+      "size": 24,
+      "align": 8,
+      "offsets": {
+        "abi_major": 0,
+        "abi_minor": 4,
+        "capability_flags": 8,
+        "max_open_handles": 16,
+        "reserved": 20
+      }
+    },
+    "MacIdeaV2ByteSlice": {
+      "size": 16,
+      "align": 8,
+      "offsets": {
+        "ptr": 0,
+        "len": 8
+      }
+    },
+    "MacIdeaV2OwnedBytes": {
+      "size": 24,
+      "align": 8,
+      "offsets": {
+        "ptr": 0,
+        "len": 8,
+        "cap": 16
+      }
+    },
+    "MacIdeaV2Error": {
+      "size": 32,
+      "align": 8,
+      "offsets": {
+        "status": 0,
+        "reserved": 4,
+        "message": 8
+      }
+    },
+    "MacIdeaV2TextEdit": {
+      "size": 32,
+      "align": 8,
+      "offsets": {
+        "start_utf16": 0,
+        "end_utf16": 8,
+        "utf8_text": 16
+      }
+    },
+    "MacIdeaV2LineEditResult": {
+      "size": 64,
+      "align": 8,
+      "offsets": {
+        "flags": 0,
+        "reserved": 4,
+        "replaced_start_utf16": 8,
+        "replaced_len_utf16": 16,
+        "selection_start_utf16": 24,
+        "selection_len_utf16": 32,
+        "replacement_utf8": 40
+      }
+    },
+    "MacIdeaV2FoldRegion": {
+      "size": 12,
+      "align": 4,
+      "offsets": {
+        "start_line": 0,
+        "end_line": 4,
+        "kind": 8,
+        "flags": 9,
+        "reserved": 10
+      }
+    },
+    "MacIdeaV2DiffHunk": {
+      "size": 24,
+      "align": 4,
+      "offsets": {
+        "old_start_line": 0,
+        "old_line_count": 4,
+        "new_start_line": 8,
+        "new_line_count": 12,
+        "text_byte_offset": 16,
+        "text_byte_len": 20
+      }
+    }
+  }
+}

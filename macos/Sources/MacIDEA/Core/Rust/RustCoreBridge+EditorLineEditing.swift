@@ -27,11 +27,26 @@ extension RustCoreBridge {
     }
 
     /// Applies one deterministic line-level transform; nil marks a no-op.
+    /// Uses ABI v2 zero-JSON binary transport when linked, falling back to ABI v1 JSON.
     func editorLineEdit(
         _ operation: EditorLineEditOperation,
         source: String,
         selection: NSRange
     ) -> EditorLineEditResult? {
+        if RustCoreV2Bridge.supportsStatelessBinary {
+            do {
+                return try RustCoreV2Bridge.statelessLineEdit(
+                    operation,
+                    source: source,
+                    selection: selection
+                )
+            } catch RustCoreV2Error.unavailable {
+                // Fall through to ABI v1 JSON when stateless binary capability is absent.
+            } catch {
+                NSLog("Editor line edit v2 failed: %@", String(describing: error))
+                return nil
+            }
+        }
         let wireOperation: String
         let commentToken: String?
         switch operation {

@@ -4,6 +4,7 @@
 //! the JSON contract and fixtures remain independent of the presentation host.
 
 pub(crate) mod diff_engine;
+pub(crate) mod doc_handle;
 pub(crate) mod fold_regions;
 pub(crate) mod line_edit;
 pub(crate) mod structured_data;

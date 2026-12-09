@@ -1,4 +1,5 @@
 mod detectors;
+mod ffi_v2_tests;
 mod git;
 mod git_fetch;
 mod git_history_rewrite;

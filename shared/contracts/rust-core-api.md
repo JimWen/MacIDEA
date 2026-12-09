@@ -1765,3 +1765,48 @@ in `std::panic::catch_unwind` and backed by `memmap2` + `memchr` + lazy
 
 Callers free returned JSON strings via `macidea_core_free_string` and must keep
 page reads off the UI drawing thread.
+
+## ABI v2
+
+ABI v2 (`rust/macidea-core/include/macidea_core_v2.h`) is a strictly additive
+binary C ABI that leaves all 12 frozen ABI v1 symbols in `macidea_core.h`
+unchanged. Its `#[repr(C)]` struct sizes, alignments, and field offsets are
+locked across Rust and Swift by `shared/fixtures/ffi/abi-v2-layout.json`.
+
+- **Capability negotiation**: `macidea_core_v2_abi_info()` returns
+  `abi_major = 2`, `abi_minor = 0`, `capability_flags`
+  (`MACIDEA_V2_CAP_STATELESS_BIN | MACIDEA_V2_CAP_DOC_HANDLE | MACIDEA_V2_CAP_INCREMENTAL_DIFF`),
+  and `max_open_handles = 1024`. Clients require exact `abi_major == 2` and the
+  relevant capability bit before calling v2 entry points; unlinked weak bridge
+  stubs return `abi_major = 0` so hosts fall back transparently to ABI v1 JSON.
+- **Memory ownership & panic safety**: every `extern "C"` entry catches Rust
+  panics and returns `MACIDEA_V2_ERR_PANIC` (`255`). Returned `MacIdeaV2OwnedBytes`
+  buffers are alignment-1 byte vectors released via `macidea_core_v2_free_bytes`,
+  and `MacIdeaV2Error` diagnostics are released via `macidea_core_v2_free_error`.
+- **Stateless binary operations**:
+  - `macidea_core_v2_stateless_line_edit`: zero-JSON UTF-8 line edit returning
+    `MacIdeaV2LineEditResult` (`operation_kind`: `0 = toggleLineComment`,
+    `1 = duplicateLine`, `2 = deleteLine`, `3 = moveLineUp`, `4 = moveLineDown`,
+    `5 = copyLineUp`, `6 = copyLineDown`).
+  - `macidea_core_v2_stateless_diff`: zero-JSON Histogram line diff returning
+    packed `MacIdeaV2DiffHunk` records and a UTF-8 hunk text blob (`FLAG_TRUNCATED`
+    set when capped by `max_hunks` or the per-side line budget).
+- **Stateful `Rope`-backed document handles (files strictly below 20 MiB; files
+  at or above 20 MiB use `macidea_vdoc_*`)**:
+  - **Memory budgets**: `macidea_core_v2_doc_open` and
+    `macidea_core_v2_doc_apply_edits` reject any document reaching `20 MiB`
+    (`20 * 1024 * 1024` bytes) or pushing total retained handle bytes over the
+    `256 MiB` aggregate process ceiling with `MACIDEA_V2_ERR_LIMIT_EXCEEDED`
+    without mutating committed document state.
+  - `macidea_core_v2_doc_open`, `macidea_core_v2_doc_apply_edits`,
+    `macidea_core_v2_doc_close`: thread-safe per-handle `RwLock<Rope>` with
+    monotonic `revision` CAS (`MACIDEA_V2_ERR_STALE_REVISION`) and atomic
+    UTF-16 surrogate-pair boundary validation (`MACIDEA_V2_ERR_OUT_OF_RANGE`).
+  - `macidea_core_v2_doc_line_edit`: `O(log N + local-window)` line editing
+    matching `editor.lineEdit` identically without encoding the full buffer.
+  - `macidea_core_v2_doc_fold_regions`: revision-cached packed `MacIdeaV2FoldRegion`
+    records (`kind`: `0 = generic`, `1 = imports`, `2 = comment`, `3 = type`,
+    `4 = function`, `5 = region`, `6 = structured`).
+  - `macidea_core_v2_doc_diff_against_base`: deadlock-free ordered-lock diff
+    between two warm `Rope` handles with chunk-level common-prefix/suffix
+    trimming before Histogram diffing.
