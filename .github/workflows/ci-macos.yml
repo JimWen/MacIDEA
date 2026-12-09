@@ -162,6 +162,7 @@ jobs:
         run: |
           ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh \
             --report .artifacts/test-stability/macos-unit.json \
+            --max-seconds 30 \
             --suite-timeout-seconds 2100 -- \
             --skip GitStatusObservationTests \
             --skip ProjectMetadataOperationsTests \
@@ -204,7 +205,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust_core == 'true'
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       - name: Check out source

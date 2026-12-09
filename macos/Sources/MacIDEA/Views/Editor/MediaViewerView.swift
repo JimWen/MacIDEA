@@ -139,31 +139,8 @@ struct MediaViewerView: View {
     }
 
     private var checkerboard: some View {
-        GeometryReader { geometry in
-            Canvas { context, size in
-                let tile: CGFloat = 16
-                let columns = Int(ceil(size.width / tile))
-                let rows = Int(ceil(size.height / tile))
-                for row in 0..<rows {
-                    for column in 0..<columns {
-                        let color = (row + column).isMultiple(of: 2)
-                            ? Color.white.opacity(0.07)
-                            : Color.black.opacity(0.07)
-                        context.fill(
-                            Path(CGRect(
-                                x: CGFloat(column) * tile,
-                                y: CGFloat(row) * tile,
-                                width: tile,
-                                height: tile
-                            )),
-                            with: .color(color)
-                        )
-                    }
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-        }
-        .allowsHitTesting(false)
+        MediaCheckerboardBackgroundView()
+            .allowsHitTesting(false)
     }
 
     private var currentImageScale: CGFloat {
@@ -242,6 +219,43 @@ struct MediaViewerView: View {
         .padding(.horizontal, 12)
         .frame(height: 34)
         .background(MacIDEATheme.toolHeader)
+    }
+}
+
+/// Uses a cached CoreGraphics pattern image instead of SwiftUI `Canvas` so
+/// transparent-image checkerboards avoid per-tile path redraws and never crash
+/// Metal (`MTLLoader`) on headless macOS CI runners without a GPU device.
+private struct MediaCheckerboardBackgroundView: NSViewRepresentable {
+    func makeNSView(context: Context) -> CheckerboardNSView {
+        CheckerboardNSView()
+    }
+
+    func updateNSView(_ nsView: CheckerboardNSView, context: Context) {}
+
+    final class CheckerboardNSView: NSView {
+        private static let patternColor: NSColor = {
+            let tile: CGFloat = 16
+            let size = NSSize(width: tile * 2, height: tile * 2)
+            let image = NSImage(size: size, flipped: true) { _ in
+                NSColor.white.withAlphaComponent(0.07).setFill()
+                NSRect(x: 0, y: 0, width: tile, height: tile).fill()
+                NSRect(x: tile, y: tile, width: tile, height: tile).fill()
+                NSColor.black.withAlphaComponent(0.07).setFill()
+                NSRect(x: tile, y: 0, width: tile, height: tile).fill()
+                NSRect(x: 0, y: tile, width: tile, height: tile).fill()
+                return true
+            }
+            return NSColor(patternImage: image)
+        }()
+
+        override var isOpaque: Bool { false }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draw(_ dirtyRect: NSRect) {
+            Self.patternColor.setFill()
+            dirtyRect.fill()
+        }
     }
 }
 

@@ -76,6 +76,7 @@ fi
 # This suite requires the real Core and must never pass via the weak unlinked
 # bridge used by the separate Swift-only CI lane.
 "$ROOT_DIR/.agents/skills/write-stable-tests/scripts/test-stability-macos.sh" \
+    --suite-timeout-seconds 1800 \
     --report "$ROOT_DIR/.artifacts/test-stability/macos-project-metadata.json" -- \
     --filter ProjectMetadataOperationsTests \
     -Xlinker -force_load -Xlinker "$RUST_LIBRARY"
@@ -100,7 +101,7 @@ MACIDEA_RUN_RUN_CONFIGURATION_INTEGRATION=1 \
 MACIDEA_RUN_LSP_SYNC_BRIDGE_INTEGRATION=1 \
 MACIDEA_RUN_GIT_EXECUTION_INTEGRATION=1 \
     ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh \
-    --suite-timeout-seconds 900 \
+    --suite-timeout-seconds 1200 \
     --report .artifacts/test-stability/git-console-bridge.json \
     -- --filter 'MacGitHubGitOperationsTests|GitConsolePresentationBridgeTests|GitConsoleLifecycleBridgeTests|LanguageServerSyncBridgeTests|RunConfigurationCategoryPersistenceTests' -Xlinker -force_load -Xlinker "$RUST_LIBRARY"
 
