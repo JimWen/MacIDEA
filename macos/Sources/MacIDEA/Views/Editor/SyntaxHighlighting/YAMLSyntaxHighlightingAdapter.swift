@@ -24,8 +24,8 @@ enum YAMLSyntaxHighlightingAdapter {
     static func apply(to storage: NSTextStorage, palette: SyntaxHighlightingPalette, range target: NSRange) -> Int {
         let source = storage.string as NSString
         guard source.length > 0 else { return 0 }
-        let scanStart = lineRange(containing: target.location, in: source).location
-        let requiredEnd = NSMaxRange(lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
+        let scanStart = SyntaxHighlightingLineScan.lineRange(containing: target.location, in: source).location
+        let requiredEnd = NSMaxRange(SyntaxHighlightingLineScan.lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
         let cachedStateBeforeTarget = cachedBlockScalarIndent(at: scanStart - 1, in: storage)
         let shouldConverge = cachedBlockScalarIndent(afterLineEndingAt: requiredEnd, in: storage) != nil
         var blockScalarIndent = cachedStateBeforeTarget?.indent
@@ -88,13 +88,13 @@ enum YAMLSyntaxHighlightingAdapter {
         while lineStart < source.length {
             let lineRange = source.lineRange(for: NSRange(location: lineStart, length: 0))
             let cachedExitState = cachedBlockScalarIndent(after: lineRange, in: storage)
-            let contentRange = lineContentRange(in: source, lineRange: lineRange)
+            let contentRange = SyntaxHighlightingLineScan.lineContentRange(in: source, lineRange: lineRange)
             let indentation = indentationLength(in: source, range: contentRange)
             storage.addAttribute(.foregroundColor, value: palette.text, range: lineRange)
 
             if let scalarIndent = blockScalarIndent {
                 if isBlank(in: source, range: contentRange) || indentation > scalarIndent {
-                    addColor(palette.string, to: storage, range: contentRange, limitedTo: lineRange)
+                    SyntaxHighlightingLineScan.addColor(palette.string, to: storage, range: contentRange, limitedTo: lineRange)
                     recordLineState(blockScalarIndent, for: lineRange)
                     scannedLineCount += 1
                     lineStart = NSMaxRange(lineRange)
@@ -125,7 +125,7 @@ enum YAMLSyntaxHighlightingAdapter {
                 target: lineRange
             )
             if let commentLocation {
-                addColor(
+                SyntaxHighlightingLineScan.addColor(
                     palette.comment,
                     to: storage,
                     range: NSRange(location: commentLocation, length: NSMaxRange(contentRange) - commentLocation),
@@ -164,22 +164,22 @@ enum YAMLSyntaxHighlightingAdapter {
 
         // Explicit mapping key: `^[ \t]*\?[ \t]+(.+?)[ \t]*$`
         var leading = range.location
-        while leading < limit, isWhitespace(source.character(at: leading)) {
+        while leading < limit, SyntaxHighlightingLineScan.isWhitespace(source.character(at: leading)) {
             leading += 1
         }
         if leading + 1 < limit,
            source.character(at: leading) == 63, // '?'
-           isWhitespace(source.character(at: leading + 1)) {
+           SyntaxHighlightingLineScan.isWhitespace(source.character(at: leading + 1)) {
             var keyStart = leading + 1
-            while keyStart < limit, isWhitespace(source.character(at: keyStart)) {
+            while keyStart < limit, SyntaxHighlightingLineScan.isWhitespace(source.character(at: keyStart)) {
                 keyStart += 1
             }
             var keyEnd = limit
-            while keyEnd > keyStart, isWhitespace(source.character(at: keyEnd - 1)) {
+            while keyEnd > keyStart, SyntaxHighlightingLineScan.isWhitespace(source.character(at: keyEnd - 1)) {
                 keyEnd -= 1
             }
             if keyEnd > keyStart {
-                addColor(
+                SyntaxHighlightingLineScan.addColor(
                     palette.property,
                     to: storage,
                     range: NSRange(location: keyStart, length: keyEnd - keyStart),
@@ -196,7 +196,7 @@ enum YAMLSyntaxHighlightingAdapter {
             if canStartMappingKey {
                 canStartMappingKey = false
                 if let keyResult = matchMappingKey(in: source, from: cursor, limit: limit) {
-                    addColor(palette.property, to: storage, range: keyResult.keyRange, limitedTo: target)
+                    SyntaxHighlightingLineScan.addColor(palette.property, to: storage, range: keyResult.keyRange, limitedTo: target)
                     cursor = keyResult.afterColon
                     continue
                 }
@@ -212,7 +212,7 @@ enum YAMLSyntaxHighlightingAdapter {
 
             if ch == 34 || ch == 39 { // '"' or '\''
                 let end = scanQuotedStringEnd(in: source, from: cursor, limit: limit, quote: ch)
-                addColor(
+                SyntaxHighlightingLineScan.addColor(
                     palette.string,
                     to: storage,
                     range: NSRange(location: cursor, length: end - cursor),
@@ -228,7 +228,7 @@ enum YAMLSyntaxHighlightingAdapter {
                     end += 1
                 }
                 if end > cursor + 1 {
-                    addColor(
+                    SyntaxHighlightingLineScan.addColor(
                         palette.annotation,
                         to: storage,
                         range: NSRange(location: cursor, length: end - cursor),
@@ -244,7 +244,7 @@ enum YAMLSyntaxHighlightingAdapter {
                 while end < limit, isTagChar(source.character(at: end)) {
                     end += 1
                 }
-                addColor(
+                SyntaxHighlightingLineScan.addColor(
                     palette.annotation,
                     to: storage,
                     range: NSRange(location: cursor, length: end - cursor),
@@ -257,7 +257,7 @@ enum YAMLSyntaxHighlightingAdapter {
             let hasWordBoundaryBefore = cursor == range.location || !isScalarWordChar(source.character(at: cursor - 1))
             if hasWordBoundaryBefore {
                 if let keywordEnd = matchKeywordEnd(in: source, from: cursor, limit: limit) {
-                    addColor(
+                    SyntaxHighlightingLineScan.addColor(
                         palette.keyword,
                         to: storage,
                         range: NSRange(location: cursor, length: keywordEnd - cursor),
@@ -267,7 +267,7 @@ enum YAMLSyntaxHighlightingAdapter {
                     continue
                 }
                 if let numberEnd = matchNumberEnd(in: source, from: cursor, limit: limit) {
-                    addColor(
+                    SyntaxHighlightingLineScan.addColor(
                         palette.number,
                         to: storage,
                         range: NSRange(location: cursor, length: numberEnd - cursor),
@@ -288,16 +288,16 @@ enum YAMLSyntaxHighlightingAdapter {
         limit: Int
     ) -> (keyRange: NSRange, afterColon: Int)? {
         var cursor = start
-        while cursor < limit, isWhitespace(source.character(at: cursor)) {
+        while cursor < limit, SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) {
             cursor += 1
         }
         guard cursor < limit else { return nil }
         // Optional sequence dash prefix: `- key:`
         if source.character(at: cursor) == 45, // '-'
            cursor + 1 < limit,
-           isWhitespace(source.character(at: cursor + 1)) {
+           SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor + 1)) {
             cursor += 2
-            while cursor < limit, isWhitespace(source.character(at: cursor)) {
+            while cursor < limit, SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) {
                 cursor += 1
             }
             guard cursor < limit else { return nil }
@@ -308,12 +308,12 @@ enum YAMLSyntaxHighlightingAdapter {
             let end = scanQuotedStringEnd(in: source, from: cursor, limit: limit, quote: first)
             guard end > cursor + 1, source.character(at: end - 1) == first else { return nil }
             var colon = end
-            while colon < limit, isWhitespace(source.character(at: colon)) {
+            while colon < limit, SyntaxHighlightingLineScan.isWhitespace(source.character(at: colon)) {
                 colon += 1
             }
             guard colon < limit,
                   source.character(at: colon) == 58, // ':'
-                  (colon + 1 == limit || isWhitespace(source.character(at: colon + 1))) else {
+                  (colon + 1 == limit || SyntaxHighlightingLineScan.isWhitespace(source.character(at: colon + 1))) else {
                 return nil
             }
             return (NSRange(location: cursor, length: end - cursor), colon + 1)
@@ -325,9 +325,9 @@ enum YAMLSyntaxHighlightingAdapter {
         while scan < limit {
             let ch = source.character(at: scan)
             if ch == 58 { // ':'
-                if scan + 1 == limit || isWhitespace(source.character(at: scan + 1)) {
+                if scan + 1 == limit || SyntaxHighlightingLineScan.isWhitespace(source.character(at: scan + 1)) {
                     var keyEnd = scan
-                    while keyEnd > cursor, isWhitespace(source.character(at: keyEnd - 1)) {
+                    while keyEnd > cursor, SyntaxHighlightingLineScan.isWhitespace(source.character(at: keyEnd - 1)) {
                         keyEnd -= 1
                     }
                     guard keyEnd > cursor else { return nil }
@@ -553,7 +553,7 @@ enum YAMLSyntaxHighlightingAdapter {
         source: NSString,
         blockScalarIndent: inout Int?
     ) {
-        let contentRange = lineContentRange(in: source, lineRange: lineRange)
+        let contentRange = SyntaxHighlightingLineScan.lineContentRange(in: source, lineRange: lineRange)
         let indentation = indentationLength(in: source, range: contentRange)
         if let scalarIndent = blockScalarIndent {
             if isBlank(in: source, range: contentRange) || indentation > scalarIndent {
@@ -618,22 +618,7 @@ enum YAMLSyntaxHighlightingAdapter {
         return cachedExitState.indent == blockScalarIndent
     }
 
-    private static func lineRange(containing location: Int, in source: NSString) -> NSRange {
-        source.lineRange(
-            for: NSRange(location: min(max(0, location), max(0, source.length - 1)), length: 0)
-        )
-    }
 
-    private static func addColor(
-        _ color: NSColor,
-        to storage: NSTextStorage,
-        range: NSRange,
-        limitedTo target: NSRange
-    ) {
-        let affectedRange = NSIntersectionRange(range, target)
-        guard affectedRange.length > 0 else { return }
-        storage.addAttribute(.foregroundColor, value: color, range: affectedRange)
-    }
 
     private static func firstCommentLocation(in source: NSString, range: NSRange) -> Int? {
         var cursor = range.location
@@ -652,7 +637,7 @@ enum YAMLSyntaxHighlightingAdapter {
             } else if character == 35,
                       !inSingleQuote,
                       !inDoubleQuote,
-                      (cursor == range.location || isWhitespace(source.character(at: cursor - 1))) {
+                      (cursor == range.location || SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor - 1))) {
                 return cursor
             }
             cursor += 1
@@ -663,7 +648,7 @@ enum YAMLSyntaxHighlightingAdapter {
     private static func isBlockScalarHeader(in source: NSString, range: NSRange) -> Bool {
         if let separator = firstUnquotedColon(in: source, range: range) {
             var cursor = separator + 1
-            while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
+            while cursor < NSMaxRange(range), SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) {
                 cursor += 1
             }
             if cursor < NSMaxRange(range) {
@@ -675,16 +660,16 @@ enum YAMLSyntaxHighlightingAdapter {
         }
         // Also detect sequence-item block scalars such as `- |`, `- |-`, `- >+`.
         var cursor = range.location
-        while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
+        while cursor < NSMaxRange(range), SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) {
             cursor += 1
         }
         guard cursor + 1 < NSMaxRange(range),
               source.character(at: cursor) == 45, // '-'
-              isWhitespace(source.character(at: cursor + 1)) else {
+              SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor + 1)) else {
             return false
         }
         cursor += 2
-        while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
+        while cursor < NSMaxRange(range), SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) {
             cursor += 1
         }
         guard cursor < NSMaxRange(range) else { return false }
@@ -714,19 +699,10 @@ enum YAMLSyntaxHighlightingAdapter {
         return nil
     }
 
-    private static func lineContentRange(in source: NSString, lineRange: NSRange) -> NSRange {
-        var end = NSMaxRange(lineRange)
-        while end > lineRange.location {
-            let character = source.character(at: end - 1)
-            guard character == 10 || character == 13 else { break }
-            end -= 1
-        }
-        return NSRange(location: lineRange.location, length: end - lineRange.location)
-    }
 
     private static func indentationLength(in source: NSString, range: NSRange) -> Int {
         var cursor = range.location
-        while cursor < NSMaxRange(range), isWhitespace(source.character(at: cursor)) {
+        while cursor < NSMaxRange(range), SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) {
             cursor += 1
         }
         return cursor - range.location
@@ -735,13 +711,10 @@ enum YAMLSyntaxHighlightingAdapter {
     private static func isBlank(in source: NSString, range: NSRange) -> Bool {
         var cursor = range.location
         while cursor < NSMaxRange(range) {
-            guard isWhitespace(source.character(at: cursor)) else { return false }
+            guard SyntaxHighlightingLineScan.isWhitespace(source.character(at: cursor)) else { return false }
             cursor += 1
         }
         return true
     }
 
-    private static func isWhitespace(_ character: unichar) -> Bool {
-        character == 32 || character == 9
-    }
 }

@@ -1,35 +1,8 @@
 //! Validation and routing from versioned command names to their owning domains.
 
-use crate::diagnostics::{BuildManifestRequest, RedactTextRequest};
-use crate::git::{
-    self, GitApplyRequest, GitBlameRequest, GitCheckoutPreflightRequest, GitCommandRequest,
-    GitCommitFilesRequest, GitCommitRequest, GitComparisonRequest, GitConflictMarkerRequest,
-    GitDiffRequest, GitHistoryCursorCloseRequest, GitHistoryPageRequest, GitHistoryRequest,
-    GitHistoryRewritePreviewRequest, GitIntegrationPreflightRequest, GitOperationStateRequest,
-    GitPullPreflightRequest, GitPullRequestContextRequest, GitPushPreviewRequest,
-    GitRebaseControlRequest, GitRebasePreviewRequest, GitRebaseSessionRequest,
-    GitRebaseStartRequest, GitReferencesRequest, GitStashesRequest, GitStatusRequest,
-    GitWatchContextRequest, GitWorktreesRequest, GitWriteRequest, PatchApplyRequest,
-    PatchExportRequest, PatchPreviewRequest, WorkspaceRepositoriesRequest,
-};
-use crate::github::{NormalizeResponseRequest, ParseRemoteRequest, RequestPlanRequest};
-use crate::languages::{
-    JavaClassNameRequest, JavaCodeVisionRequest, JavaRunConfigurationsRequest,
-    JavaSourceDefinitionRequest, JavaStructureRequest,
-};
-use crate::project::MarkdownRenderRequest;
-use crate::project::{
-    self, DocumentLifecycleRequest, DocumentSymbolsRequest, FileReadRequest, FileWriteRequest,
-    ReplacementPreviewRequest, SearchIndexRequest, SearchIndexUpdateRequest, SearchRequest,
-    WorkspaceSnapshotRequest,
-};
-use crate::project::{
-    HistoryContentRequest, HistoryDeleteRequest, HistoryEntriesRequest, HistoryRecordRequest,
-    HistoryRelocateRequest, HistoryRenameRequest,
-};
-use crate::protocol::CoreResponse;
-use crate::protocol::{CoreCommand, CoreRequest};
-use crate::protocol::{CoreError, ErrorCode};
+use crate::git;
+use crate::project;
+use crate::protocol::{CoreCommand, CoreError, CoreRequest, CoreResponse, ErrorCode};
 use serde_json::json;
 
 pub fn execute_json(request: &str) -> String {
@@ -41,6 +14,104 @@ pub fn execute_json(request: &str) -> String {
         ))
         .expect("fallback response should encode")
     })
+}
+
+struct DispatchContext {
+    id: Option<String>,
+    payload: serde_json::Value,
+}
+
+impl DispatchContext {
+    fn decode<Req: serde::de::DeserializeOwned>(
+        self,
+        invalid_message: &str,
+    ) -> Result<(Option<String>, Req), CoreResponse> {
+        let id = self.id;
+        serde_json::from_value::<Req>(self.payload)
+            .map(|req| (id.clone(), req))
+            .map_err(|error| {
+                CoreResponse::failure(
+                    id,
+                    CoreError::new(ErrorCode::InvalidRequest, invalid_message)
+                        .with_details(error.to_string()),
+                )
+            })
+    }
+
+    fn run<Req, Res>(
+        self,
+        invalid_message: &str,
+        encode_message: &str,
+        handler: fn(Req) -> Result<Res, CoreError>,
+    ) -> CoreResponse
+    where
+        Req: serde::de::DeserializeOwned,
+        Res: serde::Serialize,
+    {
+        match self.decode::<Req>(invalid_message) {
+            Ok((id, req)) => match handler(req) {
+                Ok(data) => {
+                    CoreResponse::success(id, serde_json::to_value(data).expect(encode_message))
+                }
+                Err(error) => CoreResponse::failure(id, error),
+            },
+            Err(response) => response,
+        }
+    }
+
+    fn ok<Req, Res>(
+        self,
+        invalid_message: &str,
+        encode_message: &str,
+        handler: fn(Req) -> Res,
+    ) -> CoreResponse
+    where
+        Req: serde::de::DeserializeOwned,
+        Res: serde::Serialize,
+    {
+        match self.decode::<Req>(invalid_message) {
+            Ok((id, req)) => CoreResponse::success(
+                id,
+                serde_json::to_value(handler(req)).expect(encode_message),
+            ),
+            Err(response) => response,
+        }
+    }
+
+    fn value<Req>(
+        self,
+        invalid_message: &str,
+        handler: fn(Req) -> Result<serde_json::Value, CoreError>,
+    ) -> CoreResponse
+    where
+        Req: serde::de::DeserializeOwned,
+    {
+        match self.decode::<Req>(invalid_message) {
+            Ok((id, req)) => match handler(req) {
+                Ok(data) => CoreResponse::success(id, data),
+                Err(error) => CoreResponse::failure(id, error),
+            },
+            Err(response) => response,
+        }
+    }
+
+    fn unit<Req>(
+        self,
+        invalid_message: &str,
+        ok_value: serde_json::Value,
+        handler: fn(Req) -> Result<(), CoreError>,
+    ) -> CoreResponse
+    where
+        Req: serde::de::DeserializeOwned,
+    {
+        match self.decode::<Req>(invalid_message) {
+            Ok((id, req)) => match handler(req) {
+                Ok(()) => CoreResponse::success(id, ok_value),
+                Err(error) => CoreResponse::failure(id, error),
+            },
+            Err(response) => response,
+        }
+    }
 }
 
 fn execute(request: &str) -> CoreResponse {
@@ -77,6 +148,10 @@ fn execute(request: &str) -> CoreResponse {
         );
     };
 
+    let ctx = DispatchContext {
+        id: id.clone(),
+        payload: parsed.payload,
+    };
     let response = match command {
         CoreCommand::Ping => CoreResponse::success(
             id,
@@ -85,1139 +160,341 @@ fn execute(request: &str) -> CoreResponse {
                 "coreVersion": env!("CARGO_PKG_VERSION")
             }),
         ),
-        CoreCommand::WorkspaceSnapshot => {
-            match serde_json::from_value::<WorkspaceSnapshotRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid workspace snapshot request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(project::snapshot)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("snapshot should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceRepositories => {
-            match serde_json::from_value::<WorkspaceRepositoriesRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid workspace repositories request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::workspace_repositories)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("workspace repositories should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceSearchIndexWarm => {
-            match serde_json::from_value::<SearchIndexRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid search index request")
-                        .with_details(error.to_string())
-                })
-                .and_then(project::warm_search_index)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("search index status should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceSearchIndexUpdate => {
-            match serde_json::from_value::<SearchIndexUpdateRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid search index update")
-                        .with_details(error.to_string())
-                })
-                .and_then(project::update_search_index)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("search index status should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceSearchIndexInvalidate => {
-            match serde_json::from_value::<SearchIndexRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid search index request")
-                        .with_details(error.to_string())
-                })
-                .and_then(project::invalidate_search_index)
-            {
-                Ok(()) => CoreResponse::success(id, json!({})),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceSearch => {
-            match serde_json::from_value::<SearchRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid search request")
-                        .with_details(error.to_string())
-                })
-                .and_then(project::search)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("search should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceSearchEverywhere => {
-            match serde_json::from_value::<SearchRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Search Everywhere request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(project::search_everywhere)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("search everywhere should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceDocumentSymbols => {
-            match serde_json::from_value::<DocumentSymbolsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid document symbols request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(project::document_symbols)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("document symbols should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::WorkspaceReplacePreview => {
-            match serde_json::from_value::<ReplacementPreviewRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid replacement preview request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(project::replace_preview)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("replacement preview should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::FileRead => match serde_json::from_value::<FileReadRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid file read request")
-                    .with_details(error.to_string())
-            })
-            .and_then(project::read_file)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("file response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::FileWrite => match serde_json::from_value::<FileWriteRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid file write request")
-                    .with_details(error.to_string())
-            })
-            .and_then(project::write_file)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("file response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::DocumentLifecycle => {
-            match serde_json::from_value::<DocumentLifecycleRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid document lifecycle request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(project::decide_document_lifecycle)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("document lifecycle decision should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::HistoryRecord => {
-            match serde_json::from_value::<HistoryRecordRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid history record request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::project::record)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("history response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::HistoryEntries => {
-            match serde_json::from_value::<HistoryEntriesRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid history entries request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::project::entries)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("history entries should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::HistoryContent => {
-            match serde_json::from_value::<HistoryContentRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid history content request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::project::content)
-            {
-                Ok(data) => CoreResponse::success(id, serde_json::json!({"text": data})),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::HistoryRelocate => {
-            match serde_json::from_value::<HistoryRelocateRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid history relocate request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::project::relocate)
-            {
-                Ok(()) => CoreResponse::success(id, serde_json::json!({"relocated": true})),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::HistoryRename => {
-            match serde_json::from_value::<HistoryRenameRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid history rename request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::project::rename)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("history entry should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::HistoryDelete => {
-            match serde_json::from_value::<HistoryDeleteRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid history delete request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::project::delete)
-            {
-                Ok(()) => CoreResponse::success(id, serde_json::json!({"deleted": true})),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::MarkdownRender => {
-            match serde_json::from_value::<MarkdownRenderRequest>(parsed.payload).map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid Markdown render request")
-                    .with_details(error.to_string())
-            }) {
-                Ok(request) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(crate::project::render(request))
-                        .expect("Markdown render response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugCreateSession => {
-            match serde_json::from_value::<crate::debug::CreateSessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug create-session request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::create_session)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug session update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugLaunch => {
-            match serde_json::from_value::<crate::debug::LaunchRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid debug launch request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::debug::launch)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug launch update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugJavaTestLaunch => {
-            match serde_json::from_value::<crate::debug::JavaTestLaunchRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java test debug launch request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::java_test_launch)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Java test debug launch configuration should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugSteppingFilters => {
-            match serde_json::from_value::<crate::debug::DebugSteppingFiltersRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid debug stepping-filters request",
-                )
-                .with_details(error.to_string())
-            })
-            .and_then(crate::debug::stepping_filters)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug stepping filters should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugRelocateBreakpoints => {
-            match serde_json::from_value::<crate::debug::RelocateBreakpointsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug relocate-breakpoints request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::relocate_breakpoints)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug breakpoint relocation should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugSetBreakpoints => {
-            match serde_json::from_value::<crate::debug::SetBreakpointsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug set-breakpoints request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::set_breakpoints)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug breakpoint update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugSetExceptionBreakpoints => {
-            match serde_json::from_value::<crate::debug::SetExceptionBreakpointsRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid debug set-exception-breakpoints request",
-                )
-                .with_details(error.to_string())
-            })
-            .and_then(crate::debug::set_exception_breakpoints)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Debug exception breakpoint update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugSetFunctionBreakpoints => {
-            match serde_json::from_value::<crate::debug::SetFunctionBreakpointsRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid debug set-function-breakpoints request",
-                )
-                .with_details(error.to_string())
-            })
-            .and_then(crate::debug::set_function_breakpoints)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Debug function breakpoint update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugDataBreakpointInfo => {
-            match serde_json::from_value::<crate::debug::DataBreakpointInfoRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug data-breakpoint-info request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::data_breakpoint_info)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Debug data breakpoint info update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugSetDataBreakpoints => {
-            match serde_json::from_value::<crate::debug::SetDataBreakpointsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug set-data-breakpoints request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::set_data_breakpoints)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug data breakpoint update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugSetVariable => {
-            match serde_json::from_value::<crate::debug::SetVariableRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug set-variable request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::set_variable)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug variable update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugCancelOperation => {
-            match serde_json::from_value::<crate::debug::CancelOperationRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug cancel-operation request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::cancel_operation)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug cancellation update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugExecute => {
-            match serde_json::from_value::<crate::debug::ExecuteRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid debug execute request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::debug::execute)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug execution update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugInspect => {
-            match serde_json::from_value::<crate::debug::InspectRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid debug inspect request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::debug::inspect)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug inspection update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugReceive => {
-            match serde_json::from_value::<crate::debug::ReceiveRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid debug receive request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::debug::receive)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug receive update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugRunInTerminalResponse => {
-            match serde_json::from_value::<crate::debug::DebugRunInTerminalResponseRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid debug run-in-terminal response",
-                )
-                .with_details(error.to_string())
-            })
-            .and_then(crate::debug::run_in_terminal_response)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Debug run-in-terminal response update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugDisconnect => {
-            match serde_json::from_value::<crate::debug::SessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug disconnect request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::disconnect)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Debug disconnect update should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DebugDestroySession => {
-            match serde_json::from_value::<crate::debug::SessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid debug destroy-session request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::debug::destroy_session)
-            {
-                Ok(()) => CoreResponse::success(id, json!({"destroyed": true})),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspApplyTextEdits => {
-            match serde_json::from_value::<crate::lsp::ApplyTextEditsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP text edit request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::apply_text_edits)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP text edit response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorLineEdit => {
-            match serde_json::from_value::<crate::editor::LineEditRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid editor line edit request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::editor::line_edit)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Editor line edit response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorLineCommentToken => {
-            match serde_json::from_value::<crate::editor::LineCommentTokenRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid editor line comment token request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .map(crate::editor::line_comment_token)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Comment token response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorFoldRegions => {
-            match serde_json::from_value::<crate::editor::EditorFoldRegionsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid editor fold regions request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .map(crate::editor::fold_regions)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Editor fold regions should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorStructuredInspect => {
-            match serde_json::from_value::<crate::editor::StructuredInspectRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid structured inspect request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .map(crate::editor::structured_inspect)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Structured inspect should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorStructuredTransform => {
-            match serde_json::from_value::<crate::editor::StructuredTransformRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid structured transform request",
-                )
-                .with_details(error.to_string())
-            })
-            .and_then(crate::editor::structured_transform)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Structured transform should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorComputeDiff => {
-            match serde_json::from_value::<crate::editor::EditorComputeDiffRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid editor diff request")
-                        .with_details(error.to_string())
-                })
-                .map(crate::editor::compute_diff)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Editor diff response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::EditorComputeIntralineBatch => {
-            match serde_json::from_value::<crate::editor::EditorComputeIntralineBatchRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid editor intraline batch request",
-                )
-                .with_details(error.to_string())
-            })
-            .map(crate::editor::compute_intraline_batch)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Editor intraline batch response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspPlainSnippet => {
-            match serde_json::from_value::<crate::lsp::PlainSnippetRequest>(parsed.payload).map_err(
-                |error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP snippet request")
-                        .with_details(error.to_string())
-                },
-            ) {
-                Ok(request) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(crate::lsp::plain_snippet(request))
-                        .expect("LSP snippet response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspBuiltinCompletions => {
-            match serde_json::from_value::<crate::lsp::BuiltinRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP completion request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::builtin_completions)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP completion response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspBuiltinHover => {
-            match serde_json::from_value::<crate::lsp::BuiltinRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP hover request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::builtin_hover)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP hover response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspBuiltinSignatureHelp => {
-            match serde_json::from_value::<crate::lsp::BuiltinRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP signature help request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::builtin_signature_help)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP signature help response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspBuiltinNavigation => {
-            match serde_json::from_value::<crate::lsp::BuiltinNavigationRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP navigation request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::builtin_navigation)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP navigation response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspStartServer => {
-            match serde_json::from_value::<crate::lsp::StartServerRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP start-server request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::start_server)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP start-server response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspJdtWorkspaceKey => {
-            match serde_json::from_value::<crate::lsp::JdtWorkspaceKeyRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid JDT LS workspace-key request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .map(crate::lsp::resolve_workspace_key)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("JDT LS workspace key should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaWorkspacePolicy => {
-            match serde_json::from_value::<crate::lsp::JavaWorkspacePolicyRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java workspace-policy request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::java_workspace_policy)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Java workspace policy should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaJdtCacheRetention => {
-            match serde_json::from_value::<crate::lsp::JdtCacheRetentionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid JDT LS cache-retention request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::jdt_cache_retention)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("JDT LS cache retention should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaJdtWorkspaceFingerprint => {
-            match serde_json::from_value::<crate::lsp::JdtWorkspaceFingerprintRequest>(
-                parsed.payload,
-            )
-            .map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid JDT LS workspace-fingerprint request",
-                )
-                .with_details(error.to_string())
-            })
-            .and_then(crate::lsp::jdt_workspace_fingerprint)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("JDT LS workspace fingerprint should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspStopServer => {
-            match serde_json::from_value::<crate::lsp::SessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP stop-server request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::stop_server)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP stop-server response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspSyncDocument => {
-            match serde_json::from_value::<crate::lsp::SyncDocumentRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP sync-document request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::sync_document)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP sync-document response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspWorkspaceFilesChanged => {
-            match serde_json::from_value::<crate::lsp::WorkspaceFilesChangedRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP workspace-files-changed request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::workspace_files_changed)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("LSP workspace-files-changed response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspCloseDocument => {
-            match serde_json::from_value::<crate::lsp::CloseDocumentRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP close-document request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::close_document)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP close-document response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspRequest => {
-            match serde_json::from_value::<crate::lsp::SemanticRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid semantic LSP request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::semantic_request)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Semantic LSP response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaNavigationMarkers => {
-            match serde_json::from_value::<crate::lsp::JavaNavigationMarkersRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java navigation-markers request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::java_navigation_markers)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Java navigation marker operation should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaResolveNavigation => {
-            match serde_json::from_value::<crate::lsp::JavaResolveNavigationRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java resolve-navigation request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::java_resolve_navigation)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Java navigation resolution operation should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspCancelOperation => {
-            match serde_json::from_value::<crate::lsp::CancelOperationRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP cancellation request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::cancel_operation)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP cancellation response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspPollEvents => {
-            match serde_json::from_value::<crate::lsp::SessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP poll-events request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::poll_events)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP poll-events response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspWaitEvents => {
-            match serde_json::from_value::<crate::lsp::WaitEventsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid LSP wait-events request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::wait_events)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP wait-events response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::LspDestroyServer => {
-            match serde_json::from_value::<crate::lsp::SessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid LSP destroy-server request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::lsp::destroy_server)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("LSP destroy-server response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaRunConfigurations => {
-            match serde_json::from_value::<JavaRunConfigurationsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java run configuration request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::languages::run_configurations)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Java run configuration response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
+        CoreCommand::WorkspaceSnapshot => ctx.run(
+            "Invalid workspace snapshot request",
+            "snapshot should encode",
+            project::snapshot,
+        ),
+        CoreCommand::WorkspaceRepositories => ctx.run(
+            "Invalid workspace repositories request",
+            "workspace repositories should encode",
+            git::workspace_repositories,
+        ),
+        CoreCommand::WorkspaceSearchIndexWarm => ctx.run(
+            "Invalid search index request",
+            "search index status should encode",
+            project::warm_search_index,
+        ),
+        CoreCommand::WorkspaceSearchIndexUpdate => ctx.run(
+            "Invalid search index update",
+            "search index status should encode",
+            project::update_search_index,
+        ),
+        CoreCommand::WorkspaceSearchIndexInvalidate => ctx.unit(
+            "Invalid search index request",
+            json!({}),
+            project::invalidate_search_index,
+        ),
+        CoreCommand::WorkspaceSearch => ctx.run(
+            "Invalid search request",
+            "search should encode",
+            project::search,
+        ),
+        CoreCommand::WorkspaceSearchEverywhere => ctx.run(
+            "Invalid Search Everywhere request",
+            "search everywhere should encode",
+            project::search_everywhere,
+        ),
+        CoreCommand::WorkspaceDocumentSymbols => ctx.run(
+            "Invalid document symbols request",
+            "document symbols should encode",
+            project::document_symbols,
+        ),
+        CoreCommand::WorkspaceReplacePreview => ctx.run(
+            "Invalid replacement preview request",
+            "replacement preview should encode",
+            project::replace_preview,
+        ),
+        CoreCommand::FileRead => ctx.run(
+            "Invalid file read request",
+            "file response should encode",
+            project::read_file,
+        ),
+        CoreCommand::FileWrite => ctx.run(
+            "Invalid file write request",
+            "file response should encode",
+            project::write_file,
+        ),
+        CoreCommand::DocumentLifecycle => ctx.run(
+            "Invalid document lifecycle request",
+            "document lifecycle decision should encode",
+            project::decide_document_lifecycle,
+        ),
+        CoreCommand::HistoryRecord => ctx.run(
+            "Invalid history record request",
+            "history response should encode",
+            crate::project::record,
+        ),
+        CoreCommand::HistoryEntries => ctx.run(
+            "Invalid history entries request",
+            "history entries should encode",
+            crate::project::entries,
+        ),
+        CoreCommand::HistoryContent => ctx.value("Invalid history content request", |req| {
+            crate::project::content(req).map(|text| json!({"text": text}))
+        }),
+        CoreCommand::HistoryRelocate => ctx.unit(
+            "Invalid history relocate request",
+            json!({"relocated": true}),
+            crate::project::relocate,
+        ),
+        CoreCommand::HistoryRename => ctx.run(
+            "Invalid history rename request",
+            "history entry should encode",
+            crate::project::rename,
+        ),
+        CoreCommand::HistoryDelete => ctx.unit(
+            "Invalid history delete request",
+            json!({"deleted": true}),
+            crate::project::delete,
+        ),
+        CoreCommand::MarkdownRender => ctx.ok(
+            "Invalid Markdown render request",
+            "Markdown render response should encode",
+            crate::project::render,
+        ),
+        CoreCommand::DebugCreateSession => ctx.run(
+            "Invalid debug create-session request",
+            "Debug session update should encode",
+            crate::debug::create_session,
+        ),
+        CoreCommand::DebugLaunch => ctx.run(
+            "Invalid debug launch request",
+            "Debug launch update should encode",
+            crate::debug::launch,
+        ),
+        CoreCommand::DebugJavaTestLaunch => ctx.run(
+            "Invalid Java test debug launch request",
+            "Java test debug launch configuration should encode",
+            crate::debug::java_test_launch,
+        ),
+        CoreCommand::DebugSteppingFilters => ctx.run(
+            "Invalid debug stepping-filters request",
+            "Debug stepping filters should encode",
+            crate::debug::stepping_filters,
+        ),
+        CoreCommand::DebugRelocateBreakpoints => ctx.run(
+            "Invalid debug relocate-breakpoints request",
+            "Debug breakpoint relocation should encode",
+            crate::debug::relocate_breakpoints,
+        ),
+        CoreCommand::DebugSetBreakpoints => ctx.run(
+            "Invalid debug set-breakpoints request",
+            "Debug breakpoint update should encode",
+            crate::debug::set_breakpoints,
+        ),
+        CoreCommand::DebugSetExceptionBreakpoints => ctx.run(
+            "Invalid debug set-exception-breakpoints request",
+            "Debug exception breakpoint update should encode",
+            crate::debug::set_exception_breakpoints,
+        ),
+        CoreCommand::DebugSetFunctionBreakpoints => ctx.run(
+            "Invalid debug set-function-breakpoints request",
+            "Debug function breakpoint update should encode",
+            crate::debug::set_function_breakpoints,
+        ),
+        CoreCommand::DebugDataBreakpointInfo => ctx.run(
+            "Invalid debug data-breakpoint-info request",
+            "Debug data breakpoint info update should encode",
+            crate::debug::data_breakpoint_info,
+        ),
+        CoreCommand::DebugSetDataBreakpoints => ctx.run(
+            "Invalid debug set-data-breakpoints request",
+            "Debug data breakpoint update should encode",
+            crate::debug::set_data_breakpoints,
+        ),
+        CoreCommand::DebugSetVariable => ctx.run(
+            "Invalid debug set-variable request",
+            "Debug variable update should encode",
+            crate::debug::set_variable,
+        ),
+        CoreCommand::DebugCancelOperation => ctx.run(
+            "Invalid debug cancel-operation request",
+            "Debug cancellation update should encode",
+            crate::debug::cancel_operation,
+        ),
+        CoreCommand::DebugExecute => ctx.run(
+            "Invalid debug execute request",
+            "Debug execution update should encode",
+            crate::debug::execute,
+        ),
+        CoreCommand::DebugInspect => ctx.run(
+            "Invalid debug inspect request",
+            "Debug inspection update should encode",
+            crate::debug::inspect,
+        ),
+        CoreCommand::DebugReceive => ctx.run(
+            "Invalid debug receive request",
+            "Debug receive update should encode",
+            crate::debug::receive,
+        ),
+        CoreCommand::DebugRunInTerminalResponse => ctx.run(
+            "Invalid debug run-in-terminal response",
+            "Debug run-in-terminal response update should encode",
+            crate::debug::run_in_terminal_response,
+        ),
+        CoreCommand::DebugDisconnect => ctx.run(
+            "Invalid debug disconnect request",
+            "Debug disconnect update should encode",
+            crate::debug::disconnect,
+        ),
+        CoreCommand::DebugDestroySession => ctx.unit(
+            "Invalid debug destroy-session request",
+            json!({"destroyed": true}),
+            crate::debug::destroy_session,
+        ),
+        CoreCommand::LspApplyTextEdits => ctx.run(
+            "Invalid LSP text edit request",
+            "LSP text edit response should encode",
+            crate::lsp::apply_text_edits,
+        ),
+        CoreCommand::EditorLineEdit => ctx.run(
+            "Invalid editor line edit request",
+            "Editor line edit response should encode",
+            crate::editor::line_edit,
+        ),
+        CoreCommand::EditorLineCommentToken => ctx.ok(
+            "Invalid editor line comment token request",
+            "Comment token response should encode",
+            crate::editor::line_comment_token,
+        ),
+        CoreCommand::EditorFoldRegions => ctx.ok(
+            "Invalid editor fold regions request",
+            "Editor fold regions should encode",
+            crate::editor::fold_regions,
+        ),
+        CoreCommand::EditorStructuredInspect => ctx.ok(
+            "Invalid structured inspect request",
+            "Structured inspect should encode",
+            crate::editor::structured_inspect,
+        ),
+        CoreCommand::EditorStructuredTransform => ctx.run(
+            "Invalid structured transform request",
+            "Structured transform should encode",
+            crate::editor::structured_transform,
+        ),
+        CoreCommand::EditorComputeDiff => ctx.ok(
+            "Invalid editor diff request",
+            "Editor diff response should encode",
+            crate::editor::compute_diff,
+        ),
+        CoreCommand::EditorComputeIntralineBatch => ctx.ok(
+            "Invalid editor intraline batch request",
+            "Editor intraline batch response should encode",
+            crate::editor::compute_intraline_batch,
+        ),
+        CoreCommand::LspPlainSnippet => ctx.ok(
+            "Invalid LSP snippet request",
+            "LSP snippet response should encode",
+            crate::lsp::plain_snippet,
+        ),
+        CoreCommand::LspBuiltinCompletions => ctx.run(
+            "Invalid LSP completion request",
+            "LSP completion response should encode",
+            crate::lsp::builtin_completions,
+        ),
+        CoreCommand::LspBuiltinHover => ctx.run(
+            "Invalid LSP hover request",
+            "LSP hover response should encode",
+            crate::lsp::builtin_hover,
+        ),
+        CoreCommand::LspBuiltinSignatureHelp => ctx.run(
+            "Invalid LSP signature help request",
+            "LSP signature help response should encode",
+            crate::lsp::builtin_signature_help,
+        ),
+        CoreCommand::LspBuiltinNavigation => ctx.run(
+            "Invalid LSP navigation request",
+            "LSP navigation response should encode",
+            crate::lsp::builtin_navigation,
+        ),
+        CoreCommand::LspStartServer => ctx.run(
+            "Invalid LSP start-server request",
+            "LSP start-server response should encode",
+            crate::lsp::start_server,
+        ),
+        CoreCommand::LspJdtWorkspaceKey => ctx.ok(
+            "Invalid JDT LS workspace-key request",
+            "JDT LS workspace key should encode",
+            crate::lsp::resolve_workspace_key,
+        ),
+        CoreCommand::JavaWorkspacePolicy => ctx.run(
+            "Invalid Java workspace-policy request",
+            "Java workspace policy should encode",
+            crate::lsp::java_workspace_policy,
+        ),
+        CoreCommand::JavaJdtCacheRetention => ctx.run(
+            "Invalid JDT LS cache-retention request",
+            "JDT LS cache retention should encode",
+            crate::lsp::jdt_cache_retention,
+        ),
+        CoreCommand::JavaJdtWorkspaceFingerprint => ctx.run(
+            "Invalid JDT LS workspace-fingerprint request",
+            "JDT LS workspace fingerprint should encode",
+            crate::lsp::jdt_workspace_fingerprint,
+        ),
+        CoreCommand::LspStopServer => ctx.run(
+            "Invalid LSP stop-server request",
+            "LSP stop-server response should encode",
+            crate::lsp::stop_server,
+        ),
+        CoreCommand::LspSyncDocument => ctx.run(
+            "Invalid LSP sync-document request",
+            "LSP sync-document response should encode",
+            crate::lsp::sync_document,
+        ),
+        CoreCommand::LspWorkspaceFilesChanged => ctx.run(
+            "Invalid LSP workspace-files-changed request",
+            "LSP workspace-files-changed response should encode",
+            crate::lsp::workspace_files_changed,
+        ),
+        CoreCommand::LspCloseDocument => ctx.run(
+            "Invalid LSP close-document request",
+            "LSP close-document response should encode",
+            crate::lsp::close_document,
+        ),
+        CoreCommand::LspRequest => ctx.run(
+            "Invalid semantic LSP request",
+            "Semantic LSP response should encode",
+            crate::lsp::semantic_request,
+        ),
+        CoreCommand::JavaNavigationMarkers => ctx.run(
+            "Invalid Java navigation-markers request",
+            "Java navigation marker operation should encode",
+            crate::lsp::java_navigation_markers,
+        ),
+        CoreCommand::JavaResolveNavigation => ctx.run(
+            "Invalid Java resolve-navigation request",
+            "Java navigation resolution operation should encode",
+            crate::lsp::java_resolve_navigation,
+        ),
+        CoreCommand::LspCancelOperation => ctx.run(
+            "Invalid LSP cancellation request",
+            "LSP cancellation response should encode",
+            crate::lsp::cancel_operation,
+        ),
+        CoreCommand::LspPollEvents => ctx.run(
+            "Invalid LSP poll-events request",
+            "LSP poll-events response should encode",
+            crate::lsp::poll_events,
+        ),
+        CoreCommand::LspWaitEvents => ctx.run(
+            "Invalid LSP wait-events request",
+            "LSP wait-events response should encode",
+            crate::lsp::wait_events,
+        ),
+        CoreCommand::LspDestroyServer => ctx.run(
+            "Invalid LSP destroy-server request",
+            "LSP destroy-server response should encode",
+            crate::lsp::destroy_server,
+        ),
+        CoreCommand::JavaRunConfigurations => ctx.run(
+            "Invalid Java run configuration request",
+            "Java run configuration response should encode",
+            crate::languages::run_configurations,
+        ),
         CoreCommand::ExecutionNormalizeProjectMetadata => {
-            match serde_json::from_value::<crate::execution::ProjectMetadataRequest>(parsed.payload)
+            match serde_json::from_value::<crate::execution::ProjectMetadataRequest>(ctx.payload)
                 .map_err(|_| {
                     CoreError::new(
                         ErrorCode::InvalidRequest,
@@ -1230,421 +507,135 @@ fn execute(request: &str) -> CoreResponse {
                 Err(error) => CoreResponse::failure(id, error),
             }
         }
-        CoreCommand::RunConfigInspect => {
-            match serde_json::from_value::<crate::execution::InspectRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid run configuration inspect request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::execution::inspect)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::RunConfigGenerate => {
-            match serde_json::from_value::<crate::execution::GenerateRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid run configuration generate request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::execution::generate)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::RunConfigResolve => {
-            match serde_json::from_value::<crate::execution::ResolveRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid run configuration resolve request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::execution::resolve)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::RunConfigUpdateOptions => {
-            match serde_json::from_value::<crate::execution::UpdateOptionsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid run options request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::execution::update_options)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::RunConfigSaveEditorChanges => {
-            match serde_json::from_value::<crate::execution::UpdateOptionsRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid run configuration editor request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::execution::save_editor_changes)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::RunConfigCreateLaunchPlan => {
-            match serde_json::from_value::<crate::execution::LaunchPlanRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid launch plan request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::execution::create_launch_plan)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaCodeVision => {
-            match serde_json::from_value::<JavaCodeVisionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java code vision request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::languages::code_vision)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Java code vision response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaClassName => {
-            match serde_json::from_value::<JavaClassNameRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Java class name request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::languages::class_name)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Java class name response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaSourceDefinition => {
-            match serde_json::from_value::<JavaSourceDefinitionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Java source definition request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(crate::languages::source_definition)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Java source definition should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::JavaStructure => {
-            match serde_json::from_value::<JavaStructureRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Java structure request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::languages::structure)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Java structure response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitStatus => match serde_json::from_value::<GitStatusRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid Git status request")
-                    .with_details(error.to_string())
-            })
-            .and_then(git::status)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("Git response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::GitWatchContext => {
-            match serde_json::from_value::<GitWatchContextRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git watch context request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::watch_context)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git watch context should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-
-        CoreCommand::GitWorktrees => {
-            match serde_json::from_value::<GitWorktreesRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git worktrees request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::worktrees)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git worktrees should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-
-        CoreCommand::GitPullRequestContext => {
-            match serde_json::from_value::<GitPullRequestContextRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git pull request context request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::pull_request_context)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git pull request context should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-
-        CoreCommand::GitCommand => {
-            match serde_json::from_value::<GitCommandRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git command request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::command)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git command response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitRebasePreview => {
-            match serde_json::from_value::<GitRebasePreviewRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid rebase preview request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::rebase_preview)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Rebase preview should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitRebaseStart => {
-            match serde_json::from_value::<GitRebaseStartRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid rebase start request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::rebase_start)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Rebase start should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitRebaseSession => {
-            match serde_json::from_value::<GitRebaseSessionRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid rebase session request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::rebase_session)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Rebase session should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitRebaseControl => {
-            match serde_json::from_value::<GitRebaseControlRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid rebase control request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::rebase_control)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Rebase control should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitRepositorySetup => {
-            match serde_json::from_value::<git::GitSetupRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git setup request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::repository_setup)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git setup should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitInitialize => {
-            match serde_json::from_value::<git::GitSetupRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git setup request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::initialize_repository)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git setup should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitConfigureIdentity => {
-            match serde_json::from_value::<git::GitConfigureIdentityRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git setup request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::configure_identity)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git setup should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitPatchExport => {
-            match serde_json::from_value::<PatchExportRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid patch export request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::export_patch)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Patch export should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitPatchPreview => {
-            match serde_json::from_value::<PatchPreviewRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid patch preview request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::preview_patch)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Patch preview should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitPatchApply => {
-            match serde_json::from_value::<PatchApplyRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid patch apply request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::apply_patch_reviewed)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Patch apply should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitHistoryRewritePreview => {
-            match serde_json::from_value::<GitHistoryRewritePreviewRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid history rewrite preview request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::history_rewrite_preview)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("History rewrite preview should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitWrite => {
-            match serde_json::from_value::<GitWriteRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git write request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::write)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git write response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
+        CoreCommand::RunConfigInspect => ctx.value(
+            "Invalid run configuration inspect request",
+            crate::execution::inspect,
+        ),
+        CoreCommand::RunConfigGenerate => ctx.value(
+            "Invalid run configuration generate request",
+            crate::execution::generate,
+        ),
+        CoreCommand::RunConfigResolve => ctx.value(
+            "Invalid run configuration resolve request",
+            crate::execution::resolve,
+        ),
+        CoreCommand::RunConfigUpdateOptions => ctx.value(
+            "Invalid run options request",
+            crate::execution::update_options,
+        ),
+        CoreCommand::RunConfigSaveEditorChanges => ctx.value(
+            "Invalid run configuration editor request",
+            crate::execution::save_editor_changes,
+        ),
+        CoreCommand::RunConfigCreateLaunchPlan => ctx.value(
+            "Invalid launch plan request",
+            crate::execution::create_launch_plan,
+        ),
+        CoreCommand::JavaCodeVision => ctx.run(
+            "Invalid Java code vision request",
+            "Java code vision response should encode",
+            crate::languages::code_vision,
+        ),
+        CoreCommand::JavaClassName => ctx.run(
+            "Invalid Java class name request",
+            "Java class name response should encode",
+            crate::languages::class_name,
+        ),
+        CoreCommand::JavaSourceDefinition => ctx.run(
+            "Invalid Java source definition request",
+            "Java source definition should encode",
+            crate::languages::source_definition,
+        ),
+        CoreCommand::JavaStructure => ctx.run(
+            "Invalid Java structure request",
+            "Java structure response should encode",
+            crate::languages::structure,
+        ),
+        CoreCommand::GitStatus => ctx.run(
+            "Invalid Git status request",
+            "Git response should encode",
+            git::status,
+        ),
+        CoreCommand::GitWatchContext => ctx.run(
+            "Invalid Git watch context request",
+            "Git watch context should encode",
+            git::watch_context,
+        ),
+        CoreCommand::GitWorktrees => ctx.run(
+            "Invalid Git worktrees request",
+            "Git worktrees should encode",
+            git::worktrees,
+        ),
+        CoreCommand::GitPullRequestContext => ctx.run(
+            "Invalid Git pull request context request",
+            "Git pull request context should encode",
+            git::pull_request_context,
+        ),
+        CoreCommand::GitCommand => ctx.run(
+            "Invalid Git command request",
+            "Git command response should encode",
+            git::command,
+        ),
+        CoreCommand::GitRebasePreview => ctx.run(
+            "Invalid rebase preview request",
+            "Rebase preview should encode",
+            git::rebase_preview,
+        ),
+        CoreCommand::GitRebaseStart => ctx.run(
+            "Invalid rebase start request",
+            "Rebase start should encode",
+            git::rebase_start,
+        ),
+        CoreCommand::GitRebaseSession => ctx.run(
+            "Invalid rebase session request",
+            "Rebase session should encode",
+            git::rebase_session,
+        ),
+        CoreCommand::GitRebaseControl => ctx.run(
+            "Invalid rebase control request",
+            "Rebase control should encode",
+            git::rebase_control,
+        ),
+        CoreCommand::GitRepositorySetup => ctx.run(
+            "Invalid Git setup request",
+            "Git setup should encode",
+            git::repository_setup,
+        ),
+        CoreCommand::GitInitialize => ctx.run(
+            "Invalid Git setup request",
+            "Git setup should encode",
+            git::initialize_repository,
+        ),
+        CoreCommand::GitConfigureIdentity => ctx.run(
+            "Invalid Git setup request",
+            "Git setup should encode",
+            git::configure_identity,
+        ),
+        CoreCommand::GitPatchExport => ctx.run(
+            "Invalid patch export request",
+            "Patch export should encode",
+            git::export_patch,
+        ),
+        CoreCommand::GitPatchPreview => ctx.run(
+            "Invalid patch preview request",
+            "Patch preview should encode",
+            git::preview_patch,
+        ),
+        CoreCommand::GitPatchApply => ctx.run(
+            "Invalid patch apply request",
+            "Patch apply should encode",
+            git::apply_patch_reviewed,
+        ),
+        CoreCommand::GitHistoryRewritePreview => ctx.run(
+            "Invalid history rewrite preview request",
+            "History rewrite preview should encode",
+            git::history_rewrite_preview,
+        ),
+        CoreCommand::GitWrite => ctx.run(
+            "Invalid Git write request",
+            "Git write response should encode",
+            git::write,
+        ),
         CoreCommand::GitAuthRespond => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1652,7 +643,7 @@ fn execute(request: &str) -> CoreResponse {
                 request_id: String,
                 answer: Option<String>,
             }
-            match serde_json::from_value::<Reply>(parsed.payload) {
+            match serde_json::from_value::<Reply>(ctx.payload) {
                 Ok(reply) => CoreResponse::success(
                     id,
                     json!({ "accepted": macidea_git_host::authentication::respond(&reply.request_id, reply.answer) }),
@@ -1668,398 +659,135 @@ fn execute(request: &str) -> CoreResponse {
         }
         CoreCommand::GitExecutionInspect | CoreCommand::GitExecutionConfigure => {
             match git::configuration::dispatch(
-                parsed.payload,
+                ctx.payload,
                 matches!(command, CoreCommand::GitExecutionConfigure),
             ) {
                 Ok(value) => CoreResponse::success(id, value),
                 Err(error) => CoreResponse::failure(id, error),
             }
         }
-        CoreCommand::GitRemoteUrl => match git::configuration::remote_url(parsed.payload) {
+        CoreCommand::GitRemoteUrl => match git::configuration::remote_url(ctx.payload) {
             Ok(value) => CoreResponse::success(id, value),
             Err(error) => CoreResponse::failure(id, error),
         },
-        CoreCommand::GitConsolePresentation => {
-            match serde_json::from_value::<git::console::Request>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git console snapshot")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::console::present)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Console presentation should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitFetchPlan => {
-            match serde_json::from_value::<git::GitFetchPlanRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Fetch plan request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::fetch_plan)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Fetch plan should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitDiff => match serde_json::from_value::<GitDiffRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid Git diff request")
-                    .with_details(error.to_string())
-            })
-            .and_then(git::diff)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("Git diff response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::GitApply => match serde_json::from_value::<GitApplyRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid Git apply request")
-                    .with_details(error.to_string())
-            })
-            .and_then(git::apply)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("Git apply response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::GitHistory => {
-            match serde_json::from_value::<GitHistoryRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git history request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::history)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git history response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitReferences => {
-            match serde_json::from_value::<GitReferencesRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git references request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::references)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git references response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitHistoryPage => {
-            match serde_json::from_value::<GitHistoryPageRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git history page request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::history_page)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git history page response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitHistoryCursorClose => {
-            match serde_json::from_value::<GitHistoryCursorCloseRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git history cursor close request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::close_history_cursor)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Git history cursor close response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitPushPreview => {
-            match serde_json::from_value::<GitPushPreviewRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git push preview request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::push_preview)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git push preview response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitCommit => match serde_json::from_value::<GitCommitRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid Git commit request")
-                    .with_details(error.to_string())
-            })
-            .and_then(git::commit)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("Git commit response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::GitCommitFiles => {
-            match serde_json::from_value::<GitCommitFilesRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git commit files request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::commit_files)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git commit files response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitComparison => {
-            match serde_json::from_value::<GitComparisonRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git comparison request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::comparison)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git comparison response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitStashes => {
-            match serde_json::from_value::<GitStashesRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid Git stashes request")
-                        .with_details(error.to_string())
-                })
-                .and_then(git::stashes)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git stashes response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitCheckoutPreflight => {
-            match serde_json::from_value::<GitCheckoutPreflightRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git checkout preflight request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::checkout_preflight)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Git checkout preflight response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitPullPreflight => {
-            match serde_json::from_value::<GitPullPreflightRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git pull preflight request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::pull_preflight)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git pull preflight response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitConflictMarkers => {
-            match serde_json::from_value::<GitConflictMarkerRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git conflict marker request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::conflict_marker_paths)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git conflict marker response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitIntegrationPreflight => {
-            match serde_json::from_value::<GitIntegrationPreflightRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git integration preflight request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::integration_preflight)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data)
-                        .expect("Git integration preflight response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitOperationState => {
-            match serde_json::from_value::<GitOperationStateRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(
-                        ErrorCode::InvalidRequest,
-                        "Invalid Git operation state request",
-                    )
-                    .with_details(error.to_string())
-                })
-                .and_then(git::operation_state)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("Git operation state response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitBlame => match serde_json::from_value::<GitBlameRequest>(parsed.payload)
-            .map_err(|error| {
-                CoreError::new(ErrorCode::InvalidRequest, "Invalid Git blame request")
-                    .with_details(error.to_string())
-            })
-            .and_then(git::blame)
-        {
-            Ok(data) => CoreResponse::success(
-                id,
-                serde_json::to_value(data).expect("Git blame response should encode"),
-            ),
-            Err(error) => CoreResponse::failure(id, error),
-        },
-        CoreCommand::GitHubParseRemote => {
-            match serde_json::from_value::<ParseRemoteRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid GitHub remote request")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::github::parse_remote)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("GitHub repository should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::GitHubRequestPlan => {
-            match serde_json::from_value::<RequestPlanRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid GitHub request plan")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::github::request_plan)
-            {
-                Ok(data) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(data).expect("GitHub request plan should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
+        CoreCommand::GitConsolePresentation => ctx.run(
+            "Invalid Git console snapshot",
+            "Console presentation should encode",
+            git::console::present,
+        ),
+        CoreCommand::GitFetchPlan => ctx.run(
+            "Invalid Fetch plan request",
+            "Fetch plan should encode",
+            git::fetch_plan,
+        ),
+        CoreCommand::GitDiff => ctx.run(
+            "Invalid Git diff request",
+            "Git diff response should encode",
+            git::diff,
+        ),
+        CoreCommand::GitApply => ctx.run(
+            "Invalid Git apply request",
+            "Git apply response should encode",
+            git::apply,
+        ),
+        CoreCommand::GitHistory => ctx.run(
+            "Invalid Git history request",
+            "Git history response should encode",
+            git::history,
+        ),
+        CoreCommand::GitReferences => ctx.run(
+            "Invalid Git references request",
+            "Git references response should encode",
+            git::references,
+        ),
+        CoreCommand::GitHistoryPage => ctx.run(
+            "Invalid Git history page request",
+            "Git history page response should encode",
+            git::history_page,
+        ),
+        CoreCommand::GitHistoryCursorClose => ctx.run(
+            "Invalid Git history cursor close request",
+            "Git history cursor close response should encode",
+            git::close_history_cursor,
+        ),
+        CoreCommand::GitPushPreview => ctx.run(
+            "Invalid Git push preview request",
+            "Git push preview response should encode",
+            git::push_preview,
+        ),
+        CoreCommand::GitCommit => ctx.run(
+            "Invalid Git commit request",
+            "Git commit response should encode",
+            git::commit,
+        ),
+        CoreCommand::GitCommitFiles => ctx.run(
+            "Invalid Git commit files request",
+            "Git commit files response should encode",
+            git::commit_files,
+        ),
+        CoreCommand::GitComparison => ctx.run(
+            "Invalid Git comparison request",
+            "Git comparison response should encode",
+            git::comparison,
+        ),
+        CoreCommand::GitStashes => ctx.run(
+            "Invalid Git stashes request",
+            "Git stashes response should encode",
+            git::stashes,
+        ),
+        CoreCommand::GitCheckoutPreflight => ctx.run(
+            "Invalid Git checkout preflight request",
+            "Git checkout preflight response should encode",
+            git::checkout_preflight,
+        ),
+        CoreCommand::GitPullPreflight => ctx.run(
+            "Invalid Git pull preflight request",
+            "Git pull preflight response should encode",
+            git::pull_preflight,
+        ),
+        CoreCommand::GitConflictMarkers => ctx.run(
+            "Invalid Git conflict marker request",
+            "Git conflict marker response should encode",
+            git::conflict_marker_paths,
+        ),
+        CoreCommand::GitIntegrationPreflight => ctx.run(
+            "Invalid Git integration preflight request",
+            "Git integration preflight response should encode",
+            git::integration_preflight,
+        ),
+        CoreCommand::GitOperationState => ctx.run(
+            "Invalid Git operation state request",
+            "Git operation state response should encode",
+            git::operation_state,
+        ),
+        CoreCommand::GitBlame => ctx.run(
+            "Invalid Git blame request",
+            "Git blame response should encode",
+            git::blame,
+        ),
+        CoreCommand::GitHubParseRemote => ctx.run(
+            "Invalid GitHub remote request",
+            "GitHub repository should encode",
+            crate::github::parse_remote,
+        ),
+        CoreCommand::GitHubRequestPlan => ctx.run(
+            "Invalid GitHub request plan",
+            "GitHub request plan should encode",
+            crate::github::request_plan,
+        ),
         CoreCommand::GitHubNormalizeResponse => {
-            match serde_json::from_value::<NormalizeResponseRequest>(parsed.payload)
-                .map_err(|error| {
-                    CoreError::new(ErrorCode::InvalidRequest, "Invalid GitHub response")
-                        .with_details(error.to_string())
-                })
-                .and_then(crate::github::normalize_response)
-            {
-                Ok(data) => CoreResponse::success(id, data),
-                Err(error) => CoreResponse::failure(id, error),
-            }
+            ctx.value("Invalid GitHub response", crate::github::normalize_response)
         }
-        CoreCommand::DiagnosticsRedactText => {
-            match serde_json::from_value::<RedactTextRequest>(parsed.payload).map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid diagnostics redact request",
-                )
-                .with_details(error.to_string())
-            }) {
-                Ok(request) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(crate::diagnostics::redact_text(request))
-                        .expect("Diagnostics redact response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
-        CoreCommand::DiagnosticsBuildManifest => {
-            match serde_json::from_value::<BuildManifestRequest>(parsed.payload).map_err(|error| {
-                CoreError::new(
-                    ErrorCode::InvalidRequest,
-                    "Invalid diagnostics manifest request",
-                )
-                .with_details(error.to_string())
-            }) {
-                Ok(request) => CoreResponse::success(
-                    id,
-                    serde_json::to_value(crate::diagnostics::build_manifest(request))
-                        .expect("Diagnostics manifest response should encode"),
-                ),
-                Err(error) => CoreResponse::failure(id, error),
-            }
-        }
+        CoreCommand::DiagnosticsRedactText => ctx.ok(
+            "Invalid diagnostics redact request",
+            "Diagnostics redact response should encode",
+            crate::diagnostics::redact_text,
+        ),
+        CoreCommand::DiagnosticsBuildManifest => ctx.ok(
+            "Invalid diagnostics manifest request",
+            "Diagnostics manifest response should encode",
+            crate::diagnostics::build_manifest,
+        ),
     };
     if response.is_success() {
         match crate::protocol::cancellation::check() {

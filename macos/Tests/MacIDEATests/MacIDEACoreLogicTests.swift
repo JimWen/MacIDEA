@@ -3,6 +3,7 @@ import Combine
 import CoreServices
 import Foundation
 import MacIDEAApplicationKernel
+import MacIDEACoreContracts
 @testable import MacIDEADatabaseModule
 @testable import MacIDEAGitModule
 import MacIDEALocalHistoryModule

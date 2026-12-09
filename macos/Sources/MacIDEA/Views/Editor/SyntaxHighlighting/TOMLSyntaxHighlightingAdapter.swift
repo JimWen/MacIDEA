@@ -8,18 +8,18 @@ enum TOMLSyntaxHighlightingAdapter {
     }
 
     private static let multilineStateAttribute = NSAttributedString.Key("macidea.toml.multiline-state")
-    private static let numberExpression = expression(
+    private static let numberExpression = SyntaxHighlightingLineScan.expression(
         #"(?<![A-Za-z0-9_.-])[-+]?(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][-+]?\d+)?|inf|nan)(?![A-Za-z0-9_.-])"#,
         options: [.caseInsensitive]
     )
-    private static let dateExpression = expression(
+    private static let dateExpression = SyntaxHighlightingLineScan.expression(
         #"\b\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[-+]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"#
     )
-    private static let booleanExpression = expression(
+    private static let booleanExpression = SyntaxHighlightingLineScan.expression(
         #"(?<![A-Za-z0-9_.-])(?:true|false)(?![A-Za-z0-9_.-])"#,
         options: [.caseInsensitive]
     )
-    private static let inlinePropertyExpression = expression(
+    private static let inlinePropertyExpression = SyntaxHighlightingLineScan.expression(
         #"(?:[,{])[ \t]*([A-Za-z0-9_-]+|\"(?:\\.|[^\"\\])*\"|'[^']*')(?=[ \t]*=)"#
     )
 
@@ -28,8 +28,8 @@ enum TOMLSyntaxHighlightingAdapter {
         let stringSource = storage.string
         let source = stringSource as NSString
         guard source.length > 0 else { return 0 }
-        let scanStart = lineRange(containing: target.location, in: source).location
-        let requiredEnd = NSMaxRange(lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
+        let scanStart = SyntaxHighlightingLineScan.lineRange(containing: target.location, in: source).location
+        let requiredEnd = NSMaxRange(SyntaxHighlightingLineScan.lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
         let cachedStateBeforeTarget = cachedMultilineState(at: scanStart - 1, in: storage)
         let shouldConverge = cachedMultilineState(afterLineEndingAt: requiredEnd, in: storage) != nil
         var multilineDelimiter = cachedStateBeforeTarget?.delimiter
@@ -89,7 +89,7 @@ enum TOMLSyntaxHighlightingAdapter {
         while lineStart < source.length {
             let lineRange = source.lineRange(for: NSRange(location: lineStart, length: 0))
             let cachedExitState = cachedMultilineState(after: lineRange, in: storage)
-            let contentRange = lineContentRange(in: source, lineRange: lineRange)
+            let contentRange = SyntaxHighlightingLineScan.lineContentRange(in: source, lineRange: lineRange)
             storage.addAttribute(.foregroundColor, value: palette.text, range: lineRange)
 
             if let activeMultilineDelimiter = multilineDelimiter {
@@ -100,7 +100,7 @@ enum TOMLSyntaxHighlightingAdapter {
                     from: contentRange.location,
                     limit: NSMaxRange(contentRange)
                 ) {
-                    addColor(
+                    SyntaxHighlightingLineScan.addColor(
                         palette.string,
                         to: storage,
                         range: NSRange(
@@ -114,7 +114,7 @@ enum TOMLSyntaxHighlightingAdapter {
                         length: NSMaxRange(contentRange) - NSMaxRange(closingRange)
                     )
                     if let commentLocation = firstCommentLocation(in: source, range: remainder) {
-                        addColor(
+                        SyntaxHighlightingLineScan.addColor(
                             palette.comment,
                             to: storage,
                             range: NSRange(location: commentLocation, length: NSMaxRange(contentRange) - commentLocation),
@@ -123,7 +123,7 @@ enum TOMLSyntaxHighlightingAdapter {
                     }
                     multilineDelimiter = nil
                 } else {
-                    addColor(palette.string, to: storage, range: contentRange, limitedTo: lineRange)
+                    SyntaxHighlightingLineScan.addColor(palette.string, to: storage, range: contentRange, limitedTo: lineRange)
                 }
                 recordLineState(multilineDelimiter, for: lineRange)
                 scannedLineCount += 1
@@ -147,20 +147,20 @@ enum TOMLSyntaxHighlightingAdapter {
             )
 
             if let tableRange = tableHeaderRange(in: source, range: bodyRange) {
-                addColor(palette.type, to: storage, range: tableRange, limitedTo: lineRange)
+                SyntaxHighlightingLineScan.addColor(palette.type, to: storage, range: tableRange, limitedTo: lineRange)
             } else if let separator = firstAssignmentSeparator(in: source, range: bodyRange) {
-                let keyRange = trimmedRange(
+                let keyRange = SyntaxHighlightingLineScan.trimmedRange(
                     in: source,
                     range: NSRange(location: bodyRange.location, length: separator - bodyRange.location)
                 )
-                let valueRange = trimmedRange(
+                let valueRange = SyntaxHighlightingLineScan.trimmedRange(
                     in: source,
                     range: NSRange(location: separator + 1, length: NSMaxRange(bodyRange) - separator - 1)
                 )
-                addColor(palette.property, to: storage, range: keyRange, limitedTo: lineRange)
+                SyntaxHighlightingLineScan.addColor(palette.property, to: storage, range: keyRange, limitedTo: lineRange)
                 let stringTokens = stringTokenRanges(in: source, range: valueRange)
                 for stringRange in stringTokens.ranges {
-                    addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
+                    SyntaxHighlightingLineScan.addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
                 }
                 applyUnquoted(numberExpression, color: palette.number, stringSource: stringSource, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
                 applyUnquoted(dateExpression, color: palette.number, stringSource: stringSource, storage: storage, range: valueRange, excluding: stringTokens.ranges, target: lineRange)
@@ -178,7 +178,7 @@ enum TOMLSyntaxHighlightingAdapter {
                 // Highlight continuation lines inside multiline arrays or inline tables.
                 let stringTokens = stringTokenRanges(in: source, range: bodyRange)
                 for stringRange in stringTokens.ranges {
-                    addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
+                    SyntaxHighlightingLineScan.addColor(palette.string, to: storage, range: stringRange, limitedTo: lineRange)
                 }
                 applyUnquoted(numberExpression, color: palette.number, stringSource: stringSource, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
                 applyUnquoted(dateExpression, color: palette.number, stringSource: stringSource, storage: storage, range: bodyRange, excluding: stringTokens.ranges, target: lineRange)
@@ -195,7 +195,7 @@ enum TOMLSyntaxHighlightingAdapter {
             }
 
             if let commentLocation {
-                addColor(
+                SyntaxHighlightingLineScan.addColor(
                     palette.comment,
                     to: storage,
                     range: NSRange(location: commentLocation, length: NSMaxRange(contentRange) - commentLocation),
@@ -246,7 +246,7 @@ enum TOMLSyntaxHighlightingAdapter {
             guard let match, !stringRanges.contains(where: { NSIntersectionRange(match.range, $0).length > 0 }) else {
                 return
             }
-            addColor(color, to: storage, range: match.range, limitedTo: target)
+            SyntaxHighlightingLineScan.addColor(color, to: storage, range: match.range, limitedTo: target)
         }
     }
 
@@ -267,7 +267,7 @@ enum TOMLSyntaxHighlightingAdapter {
             }) else {
                 return
             }
-            addColor(palette.property, to: storage, range: propertyRange, limitedTo: target)
+            SyntaxHighlightingLineScan.addColor(palette.property, to: storage, range: propertyRange, limitedTo: target)
         }
     }
 
@@ -276,7 +276,7 @@ enum TOMLSyntaxHighlightingAdapter {
         source: NSString,
         multilineDelimiter: inout String?
     ) {
-        let contentRange = lineContentRange(in: source, lineRange: lineRange)
+        let contentRange = SyntaxHighlightingLineScan.lineContentRange(in: source, lineRange: lineRange)
         if let activeMultilineDelimiter = multilineDelimiter {
             if stringClosingRange(
                 delimiterCharacter: activeMultilineDelimiter == "\"\"\"" ? 34 : 39,
@@ -296,7 +296,7 @@ enum TOMLSyntaxHighlightingAdapter {
             length: (commentLocation ?? NSMaxRange(contentRange)) - contentRange.location
         )
         guard let separator = firstAssignmentSeparator(in: source, range: bodyRange) else { return }
-        let valueRange = trimmedRange(
+        let valueRange = SyntaxHighlightingLineScan.trimmedRange(
             in: source,
             range: NSRange(location: separator + 1, length: NSMaxRange(bodyRange) - separator - 1)
         )
@@ -350,25 +350,10 @@ enum TOMLSyntaxHighlightingAdapter {
         return cachedExitState.delimiter == multilineDelimiter
     }
 
-    private static func lineRange(containing location: Int, in source: NSString) -> NSRange {
-        source.lineRange(
-            for: NSRange(location: min(max(0, location), max(0, source.length - 1)), length: 0)
-        )
-    }
 
-    private static func addColor(
-        _ color: NSColor,
-        to storage: NSTextStorage,
-        range: NSRange,
-        limitedTo target: NSRange
-    ) {
-        let affectedRange = NSIntersectionRange(range, target)
-        guard affectedRange.length > 0 else { return }
-        storage.addAttribute(.foregroundColor, value: color, range: affectedRange)
-    }
 
     private static func tableHeaderRange(in source: NSString, range: NSRange) -> NSRange? {
-        let trimmed = trimmedRange(in: source, range: range)
+        let trimmed = SyntaxHighlightingLineScan.trimmedRange(in: source, range: range)
         guard trimmed.length >= 3,
               source.character(at: trimmed.location) == 91,
               source.character(at: NSMaxRange(trimmed) - 1) == 93 else {
@@ -509,36 +494,7 @@ enum TOMLSyntaxHighlightingAdapter {
         return nil
     }
 
-    private static func lineContentRange(in source: NSString, lineRange: NSRange) -> NSRange {
-        var end = NSMaxRange(lineRange)
-        while end > lineRange.location {
-            let character = source.character(at: end - 1)
-            guard character == 10 || character == 13 else { break }
-            end -= 1
-        }
-        return NSRange(location: lineRange.location, length: end - lineRange.location)
-    }
 
-    private static func trimmedRange(in source: NSString, range: NSRange) -> NSRange {
-        var start = range.location
-        var end = NSMaxRange(range)
-        while start < end, isWhitespace(source.character(at: start)) {
-            start += 1
-        }
-        while end > start, isWhitespace(source.character(at: end - 1)) {
-            end -= 1
-        }
-        return NSRange(location: start, length: end - start)
-    }
 
-    private static func isWhitespace(_ character: unichar) -> Bool {
-        character == 32 || character == 9
-    }
 
-    private static func expression(
-        _ pattern: String,
-        options: NSRegularExpression.Options = []
-    ) -> NSRegularExpression {
-        try! NSRegularExpression(pattern: pattern, options: options)
-    }
 }

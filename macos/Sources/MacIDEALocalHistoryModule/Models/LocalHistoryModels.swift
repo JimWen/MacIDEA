@@ -87,7 +87,7 @@ public enum LocalHistoryDiffBuilder {
             }
             // Pair by similarity so an unrelated delete and insert do not render
             // as one bogus modification. Shared with the Rust diff path.
-            let pairs = LocalHistoryDiffPairing.pairs(
+            let pairs = DiffPairing.pairs(
                 removed: removed.map(\.1),
                 added: inserted.map(\.1)
             )

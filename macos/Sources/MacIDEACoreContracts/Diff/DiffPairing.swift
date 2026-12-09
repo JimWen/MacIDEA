@@ -3,17 +3,16 @@ import Foundation
 /// Aligns a block of removed lines against a block of added lines by content
 /// similarity instead of position.
 ///
-/// This mirrors `pair_diff_entries` in `rust/macidea-core/src/git.rs`: git-backed
-/// diffs are paired in Rust, Local History diffs here, and both need to agree or
-/// the same edit renders differently depending on where it came from.
-enum DiffPairing {
+/// Mirrors `pair_diff_entries` in `rust/macidea-core/src/editor/diff_engine.rs`
+/// so Git-backed diffs and Local History diffs render identical line pairings.
+package enum DiffPairing {
     /// Largest `removed.count * added.count` product we will align. Beyond this
     /// the quadratic table costs more than the pairing is worth.
-    static let maximumAlignmentCells = 4_096
+    package static let maximumAlignmentCells = 4_096
 
     /// Minimum Dice coefficient for two lines to read as a modification of each
     /// other rather than an unrelated delete plus insert.
-    static let minimumPairSimilarity: Double = 0.5
+    package static let minimumPairSimilarity: Double = 0.5
 
     /// Line length above which bigrams are accumulated into a hash table before
     /// sorting, keeping long minified lines linear-time while preserving exact
@@ -45,63 +44,44 @@ enum DiffPairing {
                 return
             }
             if trimmed.utf8.allSatisfy({ $0 < 0x80 }) {
-                let (counted, total) = Self.countedASCIIBigrams(for: trimmed)
+                let bytes = Array(trimmed.utf8)
+                let (counted, total) = Self.countedBigrams(elements: bytes) { first, second in
+                    (UInt16(first) << 8) | UInt16(second)
+                }
                 asciiBigrams = counted
                 unicodeBigrams = nil
                 totalBigrams = total
             } else {
-                let (counted, total) = Self.countedUnicodeBigrams(for: trimmed)
+                let chars = Array(trimmed)
+                let (counted, total) = Self.countedBigrams(elements: chars) { first, second in
+                    CharacterBigram(first: first, second: second)
+                }
                 asciiBigrams = nil
                 unicodeBigrams = counted
                 totalBigrams = total
             }
         }
 
-        private static func countedASCIIBigrams(for text: String) -> ([(UInt16, Int)], Int) {
-            let bytes = Array(text.utf8)
-            if bytes.count < 2 {
-                let b = UInt16(bytes[0])
-                return ([((b << 8) | b, 1)], 1)
+        private static func countedBigrams<Element, Bigram: Hashable & Comparable>(
+            elements: [Element],
+            makeBigram: (Element, Element) -> Bigram
+        ) -> ([(Bigram, Int)], Int) {
+            guard elements.count >= 2 else {
+                return ([(makeBigram(elements[0], elements[0]), 1)], 1)
             }
-            let total = bytes.count - 1
-            if bytes.count <= DiffPairing.hashCountThreshold {
-                var raw: [UInt16] = []
+            let total = elements.count - 1
+            if elements.count <= DiffPairing.hashCountThreshold {
+                var raw: [Bigram] = []
                 raw.reserveCapacity(total)
                 for idx in 0..<total {
-                    raw.append((UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1]))
+                    raw.append(makeBigram(elements[idx], elements[idx + 1]))
                 }
                 raw.sort()
                 return (compactSorted(raw), total)
             }
-            var counts: [UInt16: Int] = [:]
+            var counts: [Bigram: Int] = [:]
             for idx in 0..<total {
-                let bg = (UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1])
-                counts[bg, default: 0] += 1
-            }
-            var counted = Array(counts)
-            counted.sort { $0.0 < $1.0 }
-            return (counted, total)
-        }
-
-        private static func countedUnicodeBigrams(for text: String) -> ([(CharacterBigram, Int)], Int) {
-            let chars = Array(text)
-            guard chars.count >= 2 else {
-                return ([(CharacterBigram(first: chars[0], second: chars[0]), 1)], 1)
-            }
-            let total = chars.count - 1
-            if chars.count <= DiffPairing.hashCountThreshold {
-                var raw: [CharacterBigram] = []
-                raw.reserveCapacity(total)
-                for idx in 0..<total {
-                    raw.append(CharacterBigram(first: chars[idx], second: chars[idx + 1]))
-                }
-                raw.sort()
-                return (compactSorted(raw), total)
-            }
-            var counts: [CharacterBigram: Int] = [:]
-            for idx in 0..<total {
-                let bg = CharacterBigram(first: chars[idx], second: chars[idx + 1])
-                counts[bg, default: 0] += 1
+                counts[makeBigram(elements[idx], elements[idx + 1]), default: 0] += 1
             }
             var counted = Array(counts)
             counted.sort { $0.0 < $1.0 }
@@ -167,23 +147,19 @@ enum DiffPairing {
     }
 
     /// Character-bigram Dice coefficient over the trimmed lines, in [0, 1].
-    ///
-    /// Bigrams tolerate the reindentation and small edits that dominate real
-    /// diffs, where a prefix/suffix comparison scores a mid-line change at zero.
-    static func similarity(_ left: String, _ right: String) -> Double {
+    package static func similarity(_ left: String, _ right: String) -> Double {
         PreparedLine(left).similarity(to: PreparedLine(right))
     }
 
     /// Returns index pairs into `removed` and `added`. A pair with both sides set
     /// is a modification; one-sided pairs are a removal or an addition. The
     /// matching never crosses, so line numbers stay monotonic when rendered.
-    static func pairs(removed: [String], added: [String]) -> [(Int?, Int?)] {
+    package static func pairs(removed: [String], added: [String]) -> [(Int?, Int?)] {
         let rows = removed.count
         let columns = added.count
 
         // A lone removal against a lone addition has no competing alignment, so
-        // it reads as a modification however dissimilar the lines are. Applying
-        // the floor here would split every single-line edit in two.
+        // it reads as a modification however dissimilar the lines are.
         if rows == 1, columns == 1 { return [(0, 0)] }
 
         if rows == 0 || columns == 0 || rows * columns > maximumAlignmentCells {

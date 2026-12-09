@@ -90,8 +90,8 @@ enum GenericSyntaxHighlightingAdapter {
             fileExtension: fileExtension
         )
         let profileTag = profile.languageID
-        let scanStart = lineRange(containing: target.location, in: source).location
-        let requiredEnd = NSMaxRange(lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
+        let scanStart = SyntaxHighlightingLineScan.lineRange(containing: target.location, in: source).location
+        let requiredEnd = NSMaxRange(SyntaxHighlightingLineScan.lineRange(containing: max(target.location, NSMaxRange(target) - 1), in: source))
 
         let enrichment = LanguageSyntaxProfileRegistry.shared.enrichment(for: profile.languageID)
         let cachedBeforeTarget = cachedState(at: scanStart - 1, profileTag: profileTag, in: storage)
@@ -206,7 +206,7 @@ enum GenericSyntaxHighlightingAdapter {
         storage: NSTextStorage?,
         state: inout LexerState
     ) {
-        let contentRange = lineContentRange(in: source, lineRange: lineRange)
+        let contentRange = SyntaxHighlightingLineScan.lineContentRange(in: source, lineRange: lineRange)
         let limit = NSMaxRange(contentRange)
         var cursor = contentRange.location
         var awaitingFunctionName = false
@@ -999,22 +999,6 @@ enum GenericSyntaxHighlightingAdapter {
         guard lineRange.location >= requiredEnd else { return false }
         guard let cachedExitState else { return true }
         return cachedExitState == currentState
-    }
-
-    private static func lineRange(containing location: Int, in source: NSString) -> NSRange {
-        source.lineRange(
-            for: NSRange(location: min(max(0, location), max(0, source.length - 1)), length: 0)
-        )
-    }
-
-    private static func lineContentRange(in source: NSString, lineRange: NSRange) -> NSRange {
-        var end = NSMaxRange(lineRange)
-        while end > lineRange.location {
-            let character = source.character(at: end - 1)
-            guard character == 10 || character == 13 else { break }
-            end -= 1
-        }
-        return NSRange(location: lineRange.location, length: end - lineRange.location)
     }
 
     private static func matchesUnits(

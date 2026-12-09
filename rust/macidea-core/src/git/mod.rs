@@ -18,26 +18,22 @@ mod rebase_session;
 mod rewrite;
 mod setup;
 
-pub use fetch::{plan as fetch_plan, GitFetchOptions, GitFetchPlanRequest};
+pub use fetch::{plan as fetch_plan, GitFetchOptions};
 
 pub use setup::{
     configure_identity, initialize as initialize_repository, inspect as repository_setup,
-    GitConfigureIdentityRequest, GitSetupRequest,
 };
 
-pub use history::{
-    close_history_cursor, history, history_page, references, GitHistoryCursorCloseRequest,
-    GitHistoryPageRequest, GitHistoryRequest, GitReferencesRequest,
-};
+pub use history::{close_history_cursor, history, history_page, references};
 pub use patch_exchange::{
     apply_reviewed as apply_patch_reviewed, export as export_patch, preview as preview_patch,
-    PatchApplyRequest, PatchExportRequest, PatchPreviewRequest,
 };
 pub use rebase_session::{
     control as rebase_control, preview as rebase_preview, session as rebase_session,
-    start as rebase_start, GitRebaseControlRequest, GitRebasePreviewRequest,
-    GitRebaseSessionRequest, GitRebaseStartRequest,
+    start as rebase_start,
 };
+#[cfg(test)]
+pub use rebase_session::{GitRebaseControlRequest, GitRebaseSessionRequest, GitRebaseStartRequest};
 pub use rewrite::{
     history_rewrite_preview, GitHistoryRewriteExpectation, GitHistoryRewritePreviewRequest,
     GitHistoryRewriteResult,

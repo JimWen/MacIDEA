@@ -364,3 +364,116 @@ enum SyntaxHighlighter {
         return ceiling
     }
 }
+
+/// Shared line-scanning and attribute helpers used across declarative config
+/// syntax highlighting adapters (Config, Env, INI, Properties, TOML, YAML, Generic).
+enum SyntaxHighlightingLineScan {
+    static func lineRange(containing location: Int, in source: NSString) -> NSRange {
+        source.lineRange(
+            for: NSRange(location: min(max(0, location), max(0, source.length - 1)), length: 0)
+        )
+    }
+
+    static func lineContentRange(in source: NSString, lineRange: NSRange) -> NSRange {
+        var end = NSMaxRange(lineRange)
+        while end > lineRange.location {
+            let character = source.character(at: end - 1)
+            guard character == 10 || character == 13 else { break }
+            end -= 1
+        }
+        return NSRange(location: lineRange.location, length: end - lineRange.location)
+    }
+
+    static func trimmedRange(in source: NSString, range: NSRange) -> NSRange {
+        var start = range.location
+        var end = NSMaxRange(range)
+        while start < end, isWhitespace(source.character(at: start)) { start += 1 }
+        while end > start, isWhitespace(source.character(at: end - 1)) { end -= 1 }
+        return NSRange(location: start, length: end - start)
+    }
+
+    static func isWhitespace(_ character: unichar) -> Bool {
+        character == 32 || character == 9
+    }
+
+    static func addColor(
+        _ color: NSColor,
+        to storage: NSTextStorage,
+        range: NSRange,
+        limitedTo target: NSRange
+    ) {
+        let affectedRange = NSIntersectionRange(range, target)
+        guard affectedRange.length > 0 else { return }
+        storage.addAttribute(.foregroundColor, value: color, range: affectedRange)
+    }
+
+    static func apply(
+        _ expression: NSRegularExpression,
+        color: NSColor,
+        source: NSString,
+        storage: NSTextStorage,
+        range: NSRange,
+        excluding excludedRanges: [NSRange] = [],
+        target: NSRange
+    ) {
+        guard range.length > 0 else { return }
+        expression.enumerateMatches(in: source as String, range: range) { match, _, _ in
+            guard let match,
+                  !excludedRanges.contains(where: { NSIntersectionRange(match.range, $0).length > 0 }) else {
+                return
+            }
+            addColor(color, to: storage, range: match.range, limitedTo: target)
+        }
+    }
+
+    static func quotedStringRanges(
+        in source: NSString,
+        range: NSRange,
+        escapeInSingleQuotes: Bool
+    ) -> [NSRange] {
+        var ranges: [NSRange] = []
+        var cursor = range.location
+        while cursor < NSMaxRange(range) {
+            let quote = source.character(at: cursor)
+            guard quote == 34 || quote == 39 else {
+                cursor += 1
+                continue
+            }
+            let start = cursor
+            cursor += 1
+            while cursor < NSMaxRange(range) {
+                let character = source.character(at: cursor)
+                if character == 92,
+                   (escapeInSingleQuotes || quote == 34),
+                   cursor + 1 < NSMaxRange(range) {
+                    cursor += 2
+                    continue
+                }
+                cursor += 1
+                if character == quote { break }
+            }
+            ranges.append(NSRange(location: start, length: cursor - start))
+        }
+        return ranges
+    }
+
+    static func valueStart(in source: NSString, after separator: Int, limit: Int) -> Int {
+        var cursor = separator
+        if cursor < limit, source.character(at: cursor) == 61 || source.character(at: cursor) == 58 {
+            cursor += 1
+        }
+        while cursor < limit, isWhitespace(source.character(at: cursor)) { cursor += 1 }
+        if cursor < limit, source.character(at: cursor) == 61 || source.character(at: cursor) == 58 {
+            cursor += 1
+        }
+        while cursor < limit, isWhitespace(source.character(at: cursor)) { cursor += 1 }
+        return cursor
+    }
+
+    static func expression(
+        _ pattern: String,
+        options: NSRegularExpression.Options = []
+    ) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern, options: options)
+    }
+}
