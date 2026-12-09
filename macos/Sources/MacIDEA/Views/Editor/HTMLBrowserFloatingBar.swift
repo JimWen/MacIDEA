@@ -703,15 +703,22 @@ struct HTMLBrowserFloatingBar: View {
                 cursorCoordinator.containerHoverChanged(false)
             }
         }
-        .contextMenu {
-            Toggle(
-                LocalizedStringKey("Auto-reload HTML preview on edit"),
-                isOn: $settings.htmlPreviewLiveReloadEnabled
-            )
-            Divider()
-            Button(LocalizedStringKey("Hide floating browser popup")) {
-                settings.showHTMLBrowserPopupInEditor = false
-            }
+        .macideaContextMenu {
+            [
+                .action(
+                    L10n.string("Auto-reload HTML preview on edit"),
+                    systemImage: settings.htmlPreviewLiveReloadEnabled ? "checkmark" : nil
+                ) {
+                    settings.htmlPreviewLiveReloadEnabled.toggle()
+                },
+                .separator,
+                .action(
+                    L10n.string("Hide floating browser popup"),
+                    systemImage: "eye.slash"
+                ) {
+                    settings.showHTMLBrowserPopupInEditor = false
+                }
+            ]
         }
     }
 
