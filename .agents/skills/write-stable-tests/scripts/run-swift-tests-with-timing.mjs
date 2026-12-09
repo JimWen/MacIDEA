@@ -58,6 +58,14 @@ export function parseSwiftSuiteLine(line) {
   };
 }
 
+export function isSwiftTestRunStartLine(line) {
+  const plain = line.replace(/\u001B\[[0-9;]*m/g, "");
+  return (
+    /(?:^|\s)Test run started\.$/.test(plain) ||
+    /^Test Suite '.+' started at /.test(plain)
+  );
+}
+
 function parseArguments(arguments_) {
   const separator = arguments_.indexOf("--");
   if (separator < 0 || separator === arguments_.length - 1) {
@@ -67,6 +75,7 @@ function parseArguments(arguments_) {
     warnMs: 1000,
     maxMs: 15000,
     stallTimeoutMs: 120000,
+    buildStallTimeoutMs: 600000,
     suiteTimeoutMs: 600000,
     report: path.join(REPOSITORY_ROOT, ".artifacts/test-stability/macos-swift.json"),
     command: arguments_[separator + 1],
@@ -78,6 +87,8 @@ function parseArguments(arguments_) {
     else if (argument === "--max-ms") options.maxMs = positiveInteger(arguments_[++index], "--max-ms");
     else if (argument === "--stall-timeout-ms") {
       options.stallTimeoutMs = positiveInteger(arguments_[++index], "--stall-timeout-ms");
+    } else if (argument === "--build-stall-timeout-ms") {
+      options.buildStallTimeoutMs = positiveInteger(arguments_[++index], "--build-stall-timeout-ms");
     } else if (argument === "--suite-timeout-ms") {
       options.suiteTimeoutMs = positiveInteger(arguments_[++index], "--suite-timeout-ms");
     } else if (argument === "--report") options.report = path.resolve(arguments_[++index]);
@@ -94,7 +105,10 @@ export async function run(options, { runProcessImpl = runProcess } = {}) {
   const active = new Map();
   const records = [];
   let currentSuite = null;
+  let sawTestOutput = false;
   let stalled = false;
+  let stalledPhase = null;
+  let stalledTimeoutMs = null;
   let stallTimer = null;
   let terminateChild = () => {};
   let childPid = null;
@@ -107,7 +121,11 @@ export async function run(options, { runProcessImpl = runProcess } = {}) {
   // innocent test. Instead, per-test budgets are enforced after the run from
   // the durations swift-testing itself reports, and this stall watchdog only
   // guards against the runner producing no output at all.
+  // Before the first test run/suite/test line arrives, SwiftPM is compiling and
+  // linking test targets (which can stay silent >120s on slower Intel runners),
+  // so use the separate bounded buildStallTimeoutMs until test execution begins.
   const stallTimeoutMs = options.stallTimeoutMs ?? 120000;
+  const buildStallTimeoutMs = Math.max(stallTimeoutMs, options.buildStallTimeoutMs ?? stallTimeoutMs);
   // Best-effort thread-stack snapshot of the hung runner, taken before the
   // SIGTERM destroys the evidence of where it was stuck. The direct child is a
   // shell wrapper, so walk its descendant tree: the genuinely hung process
@@ -171,21 +189,28 @@ export async function run(options, { runProcessImpl = runProcess } = {}) {
   };
   const armStallTimer = () => {
     if (stallTimer) clearTimeout(stallTimer);
+    const activePhase = sawTestOutput ? "test" : "build";
+    const activeTimeoutMs = sawTestOutput ? stallTimeoutMs : buildStallTimeoutMs;
     stallTimer = setTimeout(() => {
       stalled = true;
+      stalledPhase = activePhase;
+      stalledTimeoutMs = activeTimeoutMs;
       captureStallSample();
       terminateChild();
-    }, stallTimeoutMs);
+    }, activeTimeoutMs);
   };
 
   const recordLine = (line, stream) => {
     lastOutputAt = new Date().toISOString();
     log.write(`${lastOutputAt} ${stream}: ${line}\n`);
-    armStallTimer();
     const suiteEvent = parseSwiftSuiteLine(line);
+    const event = parseSwiftTimingLine(line);
+    if (!sawTestOutput && (isSwiftTestRunStartLine(line) || suiteEvent || event)) {
+      sawTestOutput = true;
+    }
+    armStallTimer();
     if (suiteEvent?.event === "started") currentSuite = suiteEvent.name;
     else if (suiteEvent && suiteEvent.name === currentSuite) currentSuite = null;
-    const event = parseSwiftTimingLine(line);
     if (!event) return;
     lastTestEventAt = lastOutputAt;
     if (event.event === "started") {
@@ -259,16 +284,19 @@ export async function run(options, { runProcessImpl = runProcess } = {}) {
   }
   if (stalled) {
     const unfinishedNames = unfinished.map(([name]) => name);
+    const effectiveStallMs = stalledTimeoutMs ?? (stalledPhase === "build" ? buildStallTimeoutMs : stallTimeoutMs);
     records.push({
-      name: "Swift test runner stall",
+      name: stalledPhase === "build" ? "Swift test build stall" : "Swift test runner stall",
       suite: "Swift test runner",
       status: "timeout",
-      durationMs: stallTimeoutMs,
+      durationMs: effectiveStallMs,
       details:
-        `The Swift runner produced no output for ${stallTimeoutMs}ms. ` +
-        (unfinishedNames.length > 0
-          ? `Tests without a reported result: ${unfinishedNames.join(", ")}. `
-          : "Every parsed test had reported a result; the runner likely hung during teardown or exit. ") +
+        `The Swift runner produced no output for ${effectiveStallMs}ms` +
+        (stalledPhase === "build"
+          ? " during build before any test started. "
+          : unfinishedNames.length > 0
+            ? `. Tests without a reported result: ${unfinishedNames.join(", ")}. `
+            : ". Every parsed test had reported a result; the runner likely hung during teardown or exit. ") +
         `Last output at ${lastOutputAt ?? "never"}; last parsed test event at ${lastTestEventAt ?? "never"}.` +
         (stallSamplePath ? ` Thread-stack sample of the hung runner: ${stallSamplePath}.` : ""),
     });
@@ -295,12 +323,14 @@ export async function run(options, { runProcessImpl = runProcess } = {}) {
     warnMs: options.warnMs,
     maxMs: options.maxMs,
     stallTimeoutMs,
+    buildStallTimeoutMs,
     suiteTimeoutMs: options.suiteTimeoutMs,
     process: {
       exitCode: result.code,
       signal: result.signal,
       timedOut: result.timedOut,
       stalled,
+      stalledPhase,
       terminationConfirmed: result.terminationConfirmed,
       durationMs: Math.round(result.durationMs),
     },
@@ -317,11 +347,14 @@ export async function run(options, { runProcessImpl = runProcess } = {}) {
   if (result.timedOut) throw new Error(`Swift test suite exceeded ${options.suiteTimeoutMs}ms.`);
   if (stalled) {
     const unfinishedNames = unfinished.map(([name]) => name);
+    const effectiveStallMs = stalledTimeoutMs ?? (stalledPhase === "build" ? buildStallTimeoutMs : stallTimeoutMs);
     throw new Error(
-      `Swift test runner produced no output for ${stallTimeoutMs}ms` +
-        (unfinishedNames.length > 0
-          ? `; tests without a reported result: ${unfinishedNames.join(", ")}.`
-          : "; every parsed test had reported a result, so the runner likely hung during teardown or exit."),
+      `Swift test runner produced no output for ${effectiveStallMs}ms` +
+        (stalledPhase === "build"
+          ? " during build before any test started."
+          : unfinishedNames.length > 0
+            ? `; tests without a reported result: ${unfinishedNames.join(", ")}.`
+            : "; every parsed test had reported a result, so the runner likely hung during teardown or exit."),
     );
   }
   if (records.length === 0) throw new Error("The Swift runner did not report any individual test durations.");

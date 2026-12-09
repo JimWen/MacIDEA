@@ -386,6 +386,114 @@ try {
   rmSync(swiftTeardownStallRoot, { recursive: true, force: true });
 }
 
+// Slow macOS Intel compilation/linking silence before tests start must use
+// buildStallTimeoutMs rather than tripping the tighter test-execution watchdog,
+// while still switching to stallTimeoutMs once test execution begins.
+const swiftBuildSilenceRoot = mkdtempSync(
+  path.join(os.tmpdir(), "macidea-test-stability-swift-build-silence-"),
+);
+try {
+  const reportPath = path.join(swiftBuildSilenceRoot, "swift-build-silence.json");
+  await runSwiftTestsWithTiming(
+    {
+      warnMs: 50,
+      maxMs: 200,
+      stallTimeoutMs: 60,
+      buildStallTimeoutMs: 500,
+      suiteTimeoutMs: 5000,
+      report: reportPath,
+      command: "swift",
+      commandArguments: ["test"],
+    },
+    {
+      runProcessImpl: async ({ onStdoutLine, onSpawn }) => {
+        onSpawn({ terminate: async () => true });
+        onStdoutLine("[1312/1387] Compiling MacIDEAGitPerformanceTests GitGraphPerformanceBaselineTests.swift");
+        // Pause longer than stallTimeoutMs (60ms) during build, well under buildStallTimeoutMs (500ms).
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        onStdoutLine("◇ Test run started.");
+        onStdoutLine("◇ Test fastAfterSlowBuild() started.");
+        onStdoutLine("✔ Test fastAfterSlowBuild() passed after 0.002 seconds.");
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          terminationConfirmed: true,
+          durationMs: 160,
+          stdout: "",
+          stderr: "",
+        };
+      },
+    },
+  );
+  const buildSilenceReport = JSON.parse(readFileSync(reportPath, "utf8"));
+  assert.equal(buildSilenceReport.process.stalled, false);
+  assert.deepEqual(
+    buildSilenceReport.tests.map(({ name, status }) => ({ name, status })),
+    [{ name: "fastAfterSlowBuild()", status: "passed" }],
+  );
+} finally {
+  rmSync(swiftBuildSilenceRoot, { recursive: true, force: true });
+}
+
+// A genuine stall during build (before any test output) must report a build
+// stall instead of blaming teardown/exit.
+const swiftBuildStallRoot = mkdtempSync(
+  path.join(os.tmpdir(), "macidea-test-stability-swift-build-stall-"),
+);
+try {
+  const reportPath = path.join(swiftBuildStallRoot, "swift-build-stall.json");
+  await assert.rejects(
+    runSwiftTestsWithTiming(
+      {
+        warnMs: 50,
+        maxMs: 200,
+        stallTimeoutMs: 60,
+        buildStallTimeoutMs: 120,
+        suiteTimeoutMs: 5000,
+        report: reportPath,
+        command: "swift",
+        commandArguments: ["test"],
+      },
+      {
+        runProcessImpl: async ({ onStdoutLine, onSpawn }) => {
+          let resolveTerminated;
+          const terminated = new Promise((resolve) => {
+            resolveTerminated = resolve;
+          });
+          onSpawn({
+            terminate: async () => {
+              resolveTerminated();
+              return true;
+            },
+          });
+          onStdoutLine("[1308/1312] Linking MacIDEA");
+          await terminated;
+          return {
+            code: null,
+            signal: "SIGTERM",
+            timedOut: false,
+            terminationConfirmed: true,
+            durationMs: 150,
+            stdout: "",
+            stderr: "",
+          };
+        },
+      },
+    ),
+    /produced no output for 120ms during build before any test started/,
+  );
+  const buildStallReport = JSON.parse(readFileSync(reportPath, "utf8"));
+  assert.equal(buildStallReport.process.stalled, true);
+  assert.equal(buildStallReport.process.stalledPhase, "build");
+  assert.deepEqual(
+    buildStallReport.tests.map(({ name, status }) => ({ name, status })),
+    [{ name: "Swift test build stall", status: "timeout" }],
+  );
+} finally {
+  rmSync(swiftBuildStallRoot, { recursive: true, force: true });
+}
+
 // The per-test budget is enforced from the durations swift-testing reports: a
 // test that finishes over maxMs must fail the run even though the runner
 // exited cleanly and no watchdog fired.

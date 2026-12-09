@@ -15,14 +15,17 @@ const packageRoot = path.join(root, "swift fixture");
 const archive = path.join(root, "libmacidea_core.a");
 const tests = [];
 const started = performance.now();
-const deadline = started + 240_000;
+// Cold SwiftPM compilation of TestingMacros + RustProbeTests on 3-core
+// macos-15-intel runners can exceed 45s; keep every subprocess strictly bounded
+// while leaving enough headroom for Intel CI.
+const deadline = started + 420_000;
 const reportPath = path.join(repository, ".artifacts/test-stability/macos-rust-link.json");
 const log = [];
 
 async function run(command, args, { env = process.env, succeeds = true } = {}) {
   const remaining = deadline - performance.now();
-  assert(remaining > 0, "Native Rust link fixture exceeded its 240s suite deadline");
-  const result = await runProcess({ command, args, cwd: root, env, timeoutMs: Math.min(45_000, remaining) });
+  assert(remaining > 0, "Native Rust link fixture exceeded its 420s suite deadline");
+  const result = await runProcess({ command, args, cwd: root, env, timeoutMs: Math.min(180_000, remaining) });
   log.push(`${command} ${JSON.stringify(args)}\n${result.stdout}${result.stderr}`);
   assert(!result.timedOut && result.terminationConfirmed, `Native command timed out: ${command}`);
   if (succeeds) assert.equal(result.code, 0, result.stdout + result.stderr);
@@ -219,6 +222,6 @@ import RustProbe
   }
   await fs.mkdir(path.dirname(reportPath), { recursive: true });
   await fs.writeFile(reportPath.replace(/\.json$/, ".log"), log.join("\n"));
-  await fs.writeFile(reportPath, JSON.stringify({ schemaVersion: 1, runner: "macOS Rust linking", warnMs: 15_000, maxMs: 90_000, suite: { durationMs: performance.now() - started }, tests }, null, 2));
+  await fs.writeFile(reportPath, JSON.stringify({ schemaVersion: 1, runner: "macOS Rust linking", warnMs: 15_000, maxMs: 180_000, suite: { durationMs: performance.now() - started }, tests }, null, 2));
   writeTestReportArtifacts(reportPath);
 }

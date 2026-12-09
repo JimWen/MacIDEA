@@ -76,7 +76,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.plugins == 'true'
     runs-on: macos-15-intel
-    timeout-minutes: 50
+    timeout-minutes: 60
 
     steps:
       - name: Check out source
@@ -105,8 +105,8 @@ jobs:
           MACIDEA_RUST_CONFIGURATION=debug ./scripts/build-http-sidecar.sh
 
       - name: Run plugin-focused Swift tests
-        timeout-minutes: 30
-        run: ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh --report .artifacts/test-stability/macos-plugins.json --suite-timeout-seconds 1500 -- --filter '([Pp]lugin|HTTPPersistentSidecarTests|MacIDEAGoSupportModuleTests|MacIDEARustSupportModuleTests|MacIDEAPythonSupportModuleTests|MacIDEAWebSupportModuleTests|MacIDEALanguageExtensionSupportTests|ProjectToolModuleLifecycleTests)'
+        timeout-minutes: 40
+        run: ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh --report .artifacts/test-stability/macos-plugins.json --suite-timeout-seconds 2100 -- --filter '([Pp]lugin|HTTPPersistentSidecarTests|MacIDEAGoSupportModuleTests|MacIDEARustSupportModuleTests|MacIDEAPythonSupportModuleTests|MacIDEAWebSupportModuleTests|MacIDEALanguageExtensionSupportTests|ProjectToolModuleLifecycleTests)'
 
       - name: Build and verify official plugin packages
         timeout-minutes: 10
