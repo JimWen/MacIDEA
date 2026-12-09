@@ -166,7 +166,7 @@ jobs:
             --skip GitStatusObservationTests \
             --skip ProjectMetadataOperationsTests \
             --skip '(MacIDEADatabaseModuleTests|MacIDEATests\.MacIDEACoreLogicTests/database)' \
-            --skip '([Pp]lugin|MacIDEAGoSupportModuleTests|MacIDEARustSupportModuleTests|MacIDEAPythonSupportModuleTests|MacIDEAWebSupportModuleTests)' \
+            --skip '([Pp]lugin|HTTPPersistentSidecarTests|MacIDEAGoSupportModuleTests|MacIDEARustSupportModuleTests|MacIDEAPythonSupportModuleTests|MacIDEAWebSupportModuleTests)' \
             -Xlinker -force_load -Xlinker "$MACIDEA_TEST_RUST_LIBRARY"
 
       - name: Run Git performance baseline

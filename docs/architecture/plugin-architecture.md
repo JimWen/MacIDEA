@@ -243,10 +243,12 @@ flowchart TB
    swift build --triple arm64-apple-macosx --product MacIDEAOfficialPluginVerifier
    ./scripts/build-official-plugins.sh --triple arm64-apple-macosx --plugin-id <id>
    ```
-   插件以 `swiftc -emit-library` 单独编译（`-Xlinker -undefined dynamic_lookup`，符号在加载时
+   插件以 `swiftc -emit-library` 单独编译（Release 构建开启 `-O -whole-module-optimization`，`-Xlinker -undefined dynamic_lookup`，符号在加载时
    由宿主进程提供），随后 `codesign` 签名。产物为 `<pluginID>/plugin.json` + `<bundlePath>`，
    最终打包进 `Contents/Resources/OfficialPlugins/`。macOS 的 `Contents/PlugIns` 保留给标准
    code bundle，不要往里放包目录。
+   - **启动并行实时验签（v0.4.1）**：`MacPluginPackageStore` 缓存当前进程宿主 `SecStaticCode` 并行实时校验官方原生插件 bundle（零签名结果持久化缓存）；声明式 `sidecars.json` 在启动阶段校验 schema/路径 containment/可执行位，并在首次拉起 sidecar 时执行完整签名验证。
+   - **常驻插件 Sidecar 与零 TOCTOU PID 验签（v0.4.1 / ADR-9）**：`MacPluginSidecarService` 复用 `MacPersistentNDJSONSession` 驱动 `macidea-http-sidecar --serve` v2 常驻多路复用 worker（支持并发请求、精确按 `operationID` 取消与空闲自动回收），并在子进程 spawn 后立即对存活 PID 执行 `SecCodeCopyGuestWithAttributes` + `proc_pidpath` 实时验签，消除路径替换窗口。
 7. **测试**：必须覆盖禁用不构造工厂、激活导出声明的能力、活跃租约阻止休眠、休眠释放全部资源、
    停止后进程确实退出。`OfficialPluginCatalog` 只接受已具备这些测试的包。
 

@@ -266,17 +266,37 @@ Recorded on `2026-12-07T11:18:27Z` on the same Apple M6 (`12c / 16 GiB`, macOS 2
 
 ```sh
 ./scripts/bench-integration-baseline.mjs \
-  --compare .artifacts/performance/integration-baseline-v0.3.0.json \
+  --compare .artifacts/performance/integration-baseline-v0.4.1.json \
   --regression-threshold 15 \
   --fail-on-regression \
   --json .artifacts/performance/integration-current.json \
   --markdown .artifacts/performance/integration-diff.md
 ```
 
+By default, `bench-integration-baseline.mjs` now executes **Step 5b** (`scripts/bench-ffi-swift.sh`) alongside the Rust Core, Deep Git, `vdoc`, DB sidecar, and isolated `MacIDEA.app` launch suites, embedding Swift `-O` FFI v1/v2, Startup Security, and Swift E2E DB/HTTP `--serve` metrics directly into `report.swiftFfi` and regression gating (pass `--skip-swift-ffi` only when comparing against pre-v0.4.1 baselines or headless environments without `swiftc`).
+
+### Fast Standalone Swift `-O` FFI v2 / Security / Sidecar Regression Check (~15 s)
+
+```sh
+./scripts/bench-ffi-swift.sh \
+  .artifacts/performance/swift-ffi-current.json \
+  --compare .artifacts/performance/swift-ffi-baseline-v0.4.1.json \
+  --regression-threshold 15 \
+  --fail-on-regression
+```
+
+### Deterministic LOC Baseline Verification
+
+```sh
+python3 scripts/verify-loc-manifest.py \
+  --output .artifacts/performance/loc-current.json \
+  --baseline .artifacts/performance/loc-baseline-v0.4.1.json
+```
+
 Under `--fail-on-regression`, the harness fails closed (exit code `1`) if:
 - Any comparable metric regresses by more than `--regression-threshold` (with noise-floor guard),
 - Any baseline metric is missing from the current run (e.g., failed GUI launch or unavailable sidecar), or
-- Benchmark configurations are incompatible (`schemaVersion`, `tiers`, `largeFileMiB`, `iterations`, `gitIterations`, `skipIdeLaunch`, or `sampleSeconds`).
+- Benchmark configurations are incompatible (`schemaVersion`, `tiers`, `largeFileMiB`, `iterations`, `gitIterations`, `skipSwiftFfi`, `skipIdeLaunch`, or `sampleSeconds`; or `schema_version` / `fixture_sha256` for standalone `bench-ffi-swift.sh` comparisons).
 
 ### Offline Comparison of Two Saved Reports
 
@@ -287,8 +307,52 @@ Under `--fail-on-regression`, the harness fails closed (exit code `1`) if:
   --fail-on-regression
 ```
 
+Works seamlessly for both full `bench-integration-baseline.mjs` JSON reports and standalone `bench-ffi-swift.sh` JSON reports.
+
 Environment overrides (no hardcoded paths required):
 - `MACIDEA_BENCH_REPOS_DIR`: override path to real OSS repositories (`hugo`, `cargo`, `core`, etc.).
 - `MACIDEA_BENCH_APP`: override path to `MacIDEA.app`.
 - `MACIDEA_BENCH_CORE_LIB`: override path to `libmacidea_core.dylib` (or pass `--build-core` to build Release automatically; respects `MACIDEA_RUST_TARGET_DIR`).
 - `MACIDEA_BENCH_REFERENCE_IDE`: override path to a reference IDE bundle (e.g., `GoLand.app`).
+- `MACIDEA_DB_SIDECAR` / `MACIDEA_HTTP_SIDECAR`: override sidecar executables used by `bench-ffi-swift.sh`.
+
+---
+
+## 9. v0.4.1 Track 0–2 Swift `-O` FFI ABI v2, Startup Security, Persistent Sidecars & LOC Baseline
+
+Recorded on clean committed `HEAD` (`dirty=false`) comparing **Track 0 Baseline** (`34f84ace`, `libmacidea_core.a` SHA-256 `6118162397f9`) against **Post-Track 2** (`027a8197`, `libmacidea_core.a` SHA-256 `d5bb11958a08`) on Apple M6 (12 cores, 16 GiB RAM, `arm64`, macOS 27.0 `26A425`, identical `2.653 MiB` / 126,002-line fixture SHA-256 `7c0d70238ac6`, `N >= 100` nearest-rank percentiles):
+
+### 9.1 Swift `-O` FFI ABI v1 → v2, Startup Security & Persistent Sidecars (`--serve`)
+
+| Benchmark Metric (`scripts/bench-ffi-swift.sh`) | Track 0 Baseline p50 / p99 (ms) | Post-Track 2 p50 / p99 (ms) | Speedup (p50) | Regression Gate Key |
+| --- | ---: | ---: | ---: | --- |
+| **FFI `editor.lineEdit` → `v2.doc_line_edit` (Rope handle)** | `7.5359 / 8.9185` | **`0.0008 / 0.0009`** | **9,420×** | `swiftFfi.v2.docLineEdit.*` |
+| **FFI `editor.compute_diff` → `v2.doc_diff_against_base`** | `142.9198 / 149.8383` | **`0.0827 / 0.1148`** | **1,728×** | `swiftFfi.v2.docDiffAgainstBase.*` |
+| **FFI `editor.foldRegions` → `v2.doc_fold_regions_warm`** | `53.1919 / 61.2343` | **`0.1202 / 0.1355`** | **443×** | `swiftFfi.v2.docFoldRegionsWarm.*` |
+| **FFI `editor.lineEdit` → `v2.stateless_line_edit` (2.6 MiB)** | `7.5359 / 8.9185` | **`0.0430 / 0.0495`** | **175×** | `swiftFfi.v2.statelessLineEdit.*` |
+| **HTTP Sidecar Swift E2E (one-shot → `--serve` v2)** | `94.7203 / 100.0051` | **`0.1060 / 0.2670`** | **894×** (`867×` same-HEAD) | `swiftFfi.httpSidecar.serve.*` |
+| **DB Sidecar Swift E2E SQLite (one-shot → `--serve`)** | `83.8867 / 89.8017` | **`0.2363 / 0.3979`** | **355×** (`365×` same-HEAD) | `swiftFfi.dbSidecar.serve.*` |
+| **Startup Security Verify (seq 6 → parallel 5 cached host)** | `20.6355 / 22.0480` | **`2.7381 / 3.1813`** | **7.54×** | `swiftFfi.security.par5Bundles.*` |
+| **HTTP Sidecar Live Verify (reopen → cached host)** | `13.4221` (cached) | **`13.4221 / 14.0574`** | Lazy on first use | `swiftFfi.security.httpSidecarCachedHost.*` |
+| **FFI v1 Backward-Compat (`core.ping` / `vdoc_read_lines`)** | `0.0041` / `0.0464` | `0.0062` / `0.0430` | 0 regressions | `swiftFfi.v1.corePing.*`, `swiftFfi.vdocRead60.*` |
+
+### 9.2 Official Native Plugin Release Binary Size (`-O -whole-module-optimization`)
+
+| Official Native Plugin Binary (`arm64`) | Pre-Track 1 (Bytes) | Post-Track 1 `-O -wmo` (Bytes) | Delta |
+| --- | ---: | ---: | ---: |
+| `MacIDEAGoSupportPlugin` | 211,984 | 165,072 | **-22.1%** |
+| `MacIDEAHTTPSupportPlugin` | 626,752 | 476,304 | **-24.0%** |
+| `MacIDEAPythonSupportPlugin` | 177,520 | 148,896 | **-16.1%** |
+| `MacIDEARustSupportPlugin` | 207,456 | 173,824 | **-16.2%** |
+| `MacIDEAWebSupportPlugin` | 658,032 | 472,560 | **-28.2%** |
+| **Total (5 Native Official Plugins)** | **1,881,744** | **1,436,656** | **-23.7% (-445,088 B)** |
+
+### 9.3 Deterministic LOC Baseline (`scripts/verify-loc-manifest.py`)
+
+| Bucket Group | Track 0 (`34f84ace`) | Post-Track 2 (`027a8197`) | Net Delta | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **First-Party Production (`1p_prod`, A1–A13)** | 288,986 | 293,014 | `+4,028` (`+1.39%`) | Gross `-3,530` duplicated lines deleted (`macidea-db-common`, `DiffPairing`, `SyntaxHighlightingLineScan`, `dispatcher.rs`) vs `+7,558` additive ABI v2 + persistent sidecars + LSP push pump |
+| **First-Party Tests (`1p_tests`, T1–T3)** | 106,505 | 109,048 | `+2,543` (`+2.39%`) | ADR-8/9/10, Track 1, and LSP `waitEvents` deterministic suites |
+| **First-Party Scripts (`1p_scripts`, S1)** | 13,033 | 13,233 | `+200` (`+1.53%`) | Benchmark & LOC verification tooling |
+| **Shared Contracts & Fixtures (`C1–C2`)** | 13,656 | 13,791 | `+135` (`+0.99%`) | `abi-v2-layout.json` & FFI v2 header contracts |
+| **Repository Total (incl. Docs/Resources/Vendored)** | 489,523 | 496,437 | `+6,914` (`+1.41%`) | Deep `-35%～-50%` LOC reduction wave tracked in `docs/architecture/performance-optimization.md` §3.3 |

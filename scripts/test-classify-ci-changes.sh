@@ -129,6 +129,10 @@ modify_rust_code() { printf '%s\n' '//! Test module.' 'pub fn value() -> u8 { 2 
 modify_rust_test() { printf '%s\n' '#[test]' 'fn value_is_two() { assert_eq!(2, 2); }' > rust/macidea-core/tests/value.rs; }
 modify_rust_source_test() { printf '%s\n' '#[test]' 'fn source_test() { assert_eq!(2, 2); }' > rust/macidea-core/src/lsp/tests.rs; }
 modify_database_rust() { printf '%s\n' 'fn main() { println!("updated"); }' > rust/macidea-db-sidecar/src/main.rs; }
+modify_database_common_rust() {
+    mkdir -p rust/macidea-db-common/src
+    printf '%s\n' 'pub const PROTOCOL: u32 = 1;' > rust/macidea-db-common/src/lib.rs
+}
 modify_database_docker() { printf '%s\n' 'services:' '  mariadb: {}' > infra/docker/database-validation/compose.yaml; }
 modify_macos_package_verifier() { printf '%s\n' '#!/bin/zsh' 'print -- updated-package' > scripts/verify-macos-package.sh; }
 modify_localization_packaging() { printf '%s\n' '#!/bin/zsh' 'print -- localizations' > scripts/package-macos-localizations.sh; }
@@ -145,6 +149,8 @@ modify_plugin_test() { printf '%s\n' 'struct UpdatedGoSupportTests {}' > Plugins
 modify_plugin_host_source() { printf '%s\n' 'struct UpdatedPluginManager {}' > macos/Sources/MacIDEA/Platform/MacOS/Plugins/MacPluginManager.swift; }
 modify_plugin_host_test() { printf '%s\n' 'struct UpdatedPluginManagerTests {}' > macos/Tests/MacIDEATests/PluginManagerTests.swift; }
 modify_http_plugin_test() { printf '%s\n' 'struct HTTPClientPluginTests {}' > macos/Tests/MacIDEATests/HTTPClientPluginTests.swift; }
+modify_http_persistent_sidecar_test() { printf '%s\n' 'struct HTTPPersistentSidecarTests {}' > macos/Tests/MacIDEATests/HTTPPersistentSidecarTests.swift; }
+modify_rust_core_v2_test() { printf '%s\n' 'struct RustCoreFFIV2Tests {}' > macos/Tests/MacIDEATests/RustCoreFFIV2Tests.swift; }
 modify_http_sidecar_rust() {
     mkdir -p rust/macidea-http-sidecar/src
     printf '%s\n' 'fn main() {}' > rust/macidea-http-sidecar/src/main.rs
@@ -198,6 +204,9 @@ assert_classification rust-source-test \
 assert_classification database-rust \
     "$(classification false false false false true true false false)" \
     modify_database_rust
+assert_classification database-common-rust \
+    "$(classification false false false false true true false false)" \
+    modify_database_common_rust
 assert_classification database-docker \
     "$(classification false false false false true false false false)" \
     modify_database_docker
@@ -252,6 +261,9 @@ assert_classification plugin-host-test \
 assert_classification http-plugin-test \
     "$(classification false true false false false false false false)" \
     modify_http_plugin_test
+assert_classification http-persistent-sidecar-test \
+    "$(classification false true false false false false false false)" \
+    modify_http_persistent_sidecar_test
 assert_classification http-sidecar-rust \
     "$(classification false true false false false true false false)" \
     modify_http_sidecar_rust
@@ -269,7 +281,7 @@ for contract in ProjectMetadataContracts.swift ProjectMetadataModels.swift Proje
         "$(classification true true true true false true false false)" \
         modify_project_metadata_contract "$contract"
 done
-for bridge in RustCoreBridge.swift RustProjectMetadataOperations.swift; do
+for bridge in RustCoreBridge.swift RustCoreV2Bridge.swift RustProjectMetadataOperations.swift; do
     assert_classification "metadata-bridge-$bridge" \
         "$(classification true false false true false true false false)" \
         modify_project_metadata_bridge "$bridge"
@@ -277,6 +289,9 @@ done
 assert_classification project-metadata-test \
     "$(classification true false false true false false false false)" \
     modify_project_metadata_test
+assert_classification rust-core-v2-test \
+    "$(classification true false false true false false false false)" \
+    modify_rust_core_v2_test
 for graph in Package.swift Package.resolved; do
     assert_classification "swift-package-$graph" \
         "$(classification true true true true false true false false true)" \

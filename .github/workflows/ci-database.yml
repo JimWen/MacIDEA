@@ -144,7 +144,8 @@ jobs:
 
       - name: Check formatting and test database crates
         run: |
-          cargo fmt --manifest-path rust/Cargo.toml -p macidea-db-sidecar -p macidea-db-mcp -- --check
+          cargo fmt --manifest-path rust/Cargo.toml -p macidea-db-common -p macidea-db-sidecar -p macidea-db-mcp -- --check
+          cargo test --manifest-path rust/Cargo.toml -p macidea-db-common
           cargo test --manifest-path rust/Cargo.toml -p macidea-db-sidecar
           cargo test --manifest-path rust/Cargo.toml -p macidea-db-mcp
 

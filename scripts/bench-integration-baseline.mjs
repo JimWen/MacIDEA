@@ -12,8 +12,9 @@
  *   4. Deep Git history (1,000-commit deterministic fixture) paged & filtered queries
  *   5. Large-file virtualized document engine (`macidea_vdoc_*` mmap/memchr/rope)
  *   6. Database sidecar (`macidea-db-sidecar`) SQLite one-shot vs persistent `--serve` NDJSON
- *   7. Real isolated MacIDEA.app cold & warm GUI launch (CPU, Physical Footprint, RSS, signposts)
- *   8. Regression comparison mode (`--compare` / `--compare-only`) with configurable thresholds
+ *   7. Swift `-O` FFI ABI v1/v2, Startup Security & Persistent DB/HTTP Sidecar (`--serve`) suite
+ *   8. Real isolated MacIDEA.app cold & warm GUI launch (CPU, Physical Footprint, RSS, signposts)
+ *   9. Regression comparison mode (`--compare` / `--compare-only`) with configurable thresholds
  *
  * Zero npm dependencies; requires Node.js >= 18 and macOS standard tools (`python3`, `git`, `du`).
  */
@@ -102,6 +103,7 @@ Options:
   --git-iterations <n>           Iterations per Git command benchmark (default: 3)
   --large-file-mib <n>           Virtualized large-file fixture size in MiB (default: 24)
   --sample-seconds <n>           Post-ready settle sampling duration for IDE launch (default: 3)
+  --skip-swift-ffi               Skip Swift -O FFI ABI v1/v2, Security & DB/HTTP --serve suite
   --skip-ide-launch              Skip launching MacIDEA.app GUI process (headless CI mode)
   --include-reference-ide        Include installed reference IDE comparison (e.g. GoLand.app)
   --reference-ide <path>         Path to reference IDE .app (env: MACIDEA_BENCH_REFERENCE_IDE)
@@ -127,6 +129,7 @@ function parseArgs(argv) {
     gitIterations: 3,
     largeFileMiB: 24,
     sampleSeconds: 3,
+    skipSwiftFfi: false,
     skipIdeLaunch: false,
     includeReferenceIde: Boolean(process.env.MACIDEA_BENCH_REFERENCE_IDE),
     referenceIdePath: process.env.MACIDEA_BENCH_REFERENCE_IDE || null,
@@ -222,6 +225,8 @@ function parseArgs(argv) {
       }
       options.sampleSeconds = value;
       i += 1;
+    } else if (arg === "--skip-swift-ffi") {
+      options.skipSwiftFfi = true;
     } else if (arg === "--skip-ide-launch") {
       options.skipIdeLaunch = true;
     } else if (arg === "--include-reference-ide") {
@@ -784,6 +789,146 @@ function resolveDbSidecar(appPath, repoContext) {
     if (existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+function resolveHttpSidecar(appPath, repoContext) {
+  const candidates = [];
+  if (appPath) {
+    candidates.push(
+      path.join(
+        appPath,
+        "Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar",
+      ),
+    );
+  }
+  const triple = rustHostTriple();
+  const customTargetDir = process.env.MACIDEA_RUST_TARGET_DIR || null;
+  if (customTargetDir) {
+    candidates.push(
+      path.join(customTargetDir, triple, "release/macidea-http-sidecar"),
+      path.join(customTargetDir, "release/macidea-http-sidecar"),
+      path.join(customTargetDir, "debug/macidea-http-sidecar"),
+    );
+  }
+  for (const root of Array.from(new Set([repoContext.repoRoot, repoContext.gitCommonRoot]))) {
+    candidates.push(
+      path.join(root, "rust/target/macos", triple, "release/macidea-http-sidecar"),
+      path.join(root, "rust/target", triple, "release/macidea-http-sidecar"),
+      path.join(root, "rust/target/release/macidea-http-sidecar"),
+      path.join(root, "rust/target/debug/macidea-http-sidecar"),
+    );
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function stripSwiftFfiSamples(node) {
+  if (Array.isArray(node)) {
+    return node.map(stripSwiftFfiSamples);
+  }
+  if (node && typeof node === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "samples_ms") continue;
+      out[k] = stripSwiftFfiSamples(v);
+    }
+    return out;
+  }
+  return node;
+}
+
+async function runSwiftFfiBenchmark({
+  repoContext,
+  appPath,
+  dbSidecarPath,
+  httpSidecarPath,
+  explicitCoreLibPath,
+  tempDir,
+  timeoutMs = 240_000,
+}) {
+  const scriptPath = path.join(repoContext.repoRoot, "scripts/bench-ffi-swift.sh");
+  if (!existsSync(scriptPath)) {
+    return { skipped: true, reason: "scripts/bench-ffi-swift.sh not found" };
+  }
+  const outPath = path.join(tempDir, "swift-ffi-bench.json");
+  const args = [scriptPath, outPath];
+  if (appPath && existsSync(appPath)) {
+    args.push("--app", appPath);
+  }
+  // When --core-lib is explicitly pinned, match its exact sibling static archive
+  // rather than silently measuring a different or stale archive.
+  if (explicitCoreLibPath) {
+    const siblingArchive = path.join(path.dirname(explicitCoreLibPath), "libmacidea_core.a");
+    if (!existsSync(siblingArchive)) {
+      return {
+        skipped: true,
+        reason: `--core-lib pinned to ${explicitCoreLibPath} without sibling libmacidea_core.a`,
+      };
+    }
+    args.push("--rust-archive", siblingArchive, "--no-build-core");
+  } else if (process.env.MACIDEA_BENCH_SKIP_BUILD_CORE === "1") {
+    args.push("--no-build-core");
+  }
+  const env = { ...process.env };
+  if (dbSidecarPath) env.MACIDEA_DB_SIDECAR = dbSidecarPath;
+  if (httpSidecarPath) env.MACIDEA_HTTP_SIDECAR = httpSidecarPath;
+
+  const child = spawn("/bin/zsh", args, {
+    cwd: repoContext.repoRoot,
+    env,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const knownPids = captureInitialPidMap(child.pid);
+  const childEntry = { child, knownPids, pgid: child.pid ?? null };
+  ACTIVE_CHILDREN.add(childEntry);
+
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  let timedOut = false;
+  child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+  child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
+
+  let timer = null;
+  try {
+    const exitResult = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve({ code: null, signal: "TIMEOUT" });
+      }, timeoutMs);
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+
+    if (timedOut) {
+      if (child.pid) {
+        await terminateProcessTreeAsync(child, 3000, knownPids, child.pid);
+      }
+      throw new Error(`bench-ffi-swift.sh timed out after ${timeoutMs}ms`);
+    }
+
+    if (child.pid) {
+      await terminateProcessTreeAsync(child, 1000, knownPids, child.pid);
+    }
+
+    if (exitResult.code !== 0 || !existsSync(outPath)) {
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8");
+      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
+      const detail = (stderrText || stdoutText).trim().split("\n").slice(-6).join(" | ");
+      throw new Error(`bench-ffi-swift.sh failed (exit=${exitResult.code}, signal=${exitResult.signal}): ${detail}`);
+    }
+    return stripSwiftFfiSamples(JSON.parse(readFileSync(outPath, "utf8")));
+  } catch (err) {
+    if (child.pid) {
+      await terminateProcessTreeAsync(child, 3000, knownPids, child.pid);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    ACTIVE_CHILDREN.delete(childEntry);
+  }
 }
 
 function collectHostFingerprint(repoContext, appPath, coreLibPath) {
@@ -2948,6 +3093,69 @@ async function observeReferenceIde(refIdePath, samplerScriptPath, options, sampl
 // Regression Comparison Engine
 // ============================================================================
 
+function isStandaloneSwiftFfiReport(report) {
+  return Boolean(report && typeof report === "object" && report.ffi_swift_static && !report.benchmark);
+}
+
+function extractSwiftFfiMetrics(swiftFfi, add) {
+  if (!swiftFfi || swiftFfi.skipped) return;
+  const cases = swiftFfi.ffi_swift_static?.cases || {};
+  const addCase = (caseName, keyPrefix, label, floorP50, floorP99) => {
+    const c = cases[caseName];
+    if (!c) return;
+    add(`swiftFfi.${keyPrefix}.p50Ms`, "latency", `Swift-O ${label} p50`, "ms", c.total_swift_ms?.p50_ms, floorP50);
+    add(`swiftFfi.${keyPrefix}.p99Ms`, "latency", `Swift-O ${label} p99`, "ms", c.total_swift_ms?.p99_ms, floorP99);
+  };
+  addCase("core.ping", "v1.corePing", "FFI v1 core.ping", 0.05, 0.1);
+  addCase("editor.lineEdit", "v1.lineEdit", "FFI v1 editor.lineEdit (2.6 MiB)", 0.5, 1.0);
+  addCase("editor.foldRegions", "v1.foldRegions", "FFI v1 editor.foldRegions (2.6 MiB)", 2.0, 4.0);
+  addCase("editor.compute_diff", "v1.computeDiff", "FFI v1 editor.compute_diff (2.6 MiB)", 5.0, 10.0);
+  addCase("macidea_vdoc_read_lines_60lines", "vdocRead60", "FFI vdoc read_lines (60 lines)", 0.05, 0.1);
+  addCase("v2.stateless_line_edit", "v2.statelessLineEdit", "FFI v2 stateless_line_edit (2.6 MiB)", 0.05, 0.1);
+  addCase("v2.doc_line_edit", "v2.docLineEdit", "FFI v2 doc_line_edit (Rope handle)", 0.02, 0.05);
+  addCase("v2.doc_fold_regions_warm", "v2.docFoldRegionsWarm", "FFI v2 doc_fold_regions (warm handle)", 0.05, 0.1);
+  addCase("v2.doc_diff_against_base", "v2.docDiffAgainstBase", "FFI v2 doc_diff_against_base (handle)", 0.05, 0.1);
+
+  const sec = swiftFfi.security_framework_swift;
+  if (sec) {
+    add(
+      "swiftFfi.security.par5Bundles.p50Ms",
+      "latency",
+      "Security startup parallel 5-bundle verify p50",
+      "ms",
+      sec.par_5bundles_cached_host_lazy_sidecar_ms?.p50_ms,
+      2.0,
+    );
+    add(
+      "swiftFfi.security.par5Bundles.p99Ms",
+      "latency",
+      "Security startup parallel 5-bundle verify p99",
+      "ms",
+      sec.par_5bundles_cached_host_lazy_sidecar_ms?.p99_ms,
+      5.0,
+    );
+    add(
+      "swiftFfi.security.httpSidecarCachedHost.p50Ms",
+      "latency",
+      "Security HTTP sidecar verify (cached host) p50",
+      "ms",
+      sec.http_sidecar_cached_host_ms?.p50_ms,
+      1.0,
+    );
+  }
+
+  const db = swiftFfi.db_sidecar_swift_e2e;
+  if (db?.serve_supported && db.serve_ms) {
+    add("swiftFfi.dbSidecar.serve.p50Ms", "latency", "Swift E2E DB sidecar --serve p50", "ms", db.serve_ms.p50_ms, 0.15);
+    add("swiftFfi.dbSidecar.serve.p99Ms", "latency", "Swift E2E DB sidecar --serve p99", "ms", db.serve_ms.p99_ms, 0.3);
+  }
+  const http = swiftFfi.http_sidecar_swift_e2e;
+  if (http?.serve_supported && http.serve_ms) {
+    add("swiftFfi.httpSidecar.serve.p50Ms", "latency", "Swift E2E HTTP sidecar --serve p50", "ms", http.serve_ms.p50_ms, 0.15);
+    add("swiftFfi.httpSidecar.serve.p99Ms", "latency", "Swift E2E HTTP sidecar --serve p99", "ms", http.serve_ms.p99_ms, 0.3);
+  }
+}
+
 function extractComparableMetrics(report) {
   const metrics = new Map();
   const add = (key, category, label, unit, value, minAbsDelta) => {
@@ -2955,6 +3163,11 @@ function extractComparableMetrics(report) {
       metrics.set(key, { key, category, label, unit, value, minAbsDelta });
     }
   };
+
+  if (isStandaloneSwiftFfiReport(report)) {
+    extractSwiftFfiMetrics(report, add);
+    return metrics;
+  }
 
   // Disk & bundle footprint
   add("disk.macidea.totalMiB", "disk", "MacIDEA.app Total Bundle", "MiB", report.diskFootprint?.macidea?.totalDiskMiB, 1.0);
@@ -3017,6 +3230,11 @@ function extractComparableMetrics(report) {
     add("dbSidecar.serve.physMiB", "memory", "macidea-db-sidecar --serve phys footprint", "MiB", db.serveNdjson?.physFootprintMiB, 1.0);
   }
 
+  // Swift -O FFI ABI v1/v2, Startup Security & Persistent Sidecars (--serve)
+  if (report.swiftFfi && !report.swiftFfi.skipped) {
+    extractSwiftFfiMetrics(report.swiftFfi, add);
+  }
+
   // GUI launches
   for (const launch of report.ideLaunch?.macideaRuns || []) {
     if (!launch.ok) continue;
@@ -3033,6 +3251,26 @@ function extractComparableMetrics(report) {
 function validateComparisonCompatibility(currentReport, baselineReport) {
   const incompatibleReasons = [];
   const warnings = [];
+
+  const currStandalone = isStandaloneSwiftFfiReport(currentReport);
+  const baseStandalone = isStandaloneSwiftFfiReport(baselineReport);
+  if (currStandalone || baseStandalone) {
+    if (currStandalone !== baseStandalone) {
+      incompatibleReasons.push("cannot compare standalone bench-ffi-swift.sh report against full integration baseline report");
+      return { incompatibleReasons, warnings };
+    }
+    if (currentReport.schema_version !== baselineReport.schema_version) {
+      incompatibleReasons.push(
+        `schema_version mismatch: current=${currentReport.schema_version} vs baseline=${baselineReport.schema_version}`,
+      );
+    }
+    const currFix = currentReport.ffi_swift_static?.fixture_sha256 || null;
+    const baseFix = baselineReport.ffi_swift_static?.fixture_sha256 || null;
+    if (currFix && baseFix && currFix !== baseFix) {
+      incompatibleReasons.push(`ffi fixture_sha256 mismatch: current=${currFix.slice(0, 12)} vs baseline=${baseFix.slice(0, 12)}`);
+    }
+    return { incompatibleReasons, warnings };
+  }
 
   if (currentReport.schemaVersion !== baselineReport.schemaVersion) {
     incompatibleReasons.push(
@@ -3065,6 +3303,16 @@ function validateComparisonCompatibility(currentReport, baselineReport) {
   ) {
     incompatibleReasons.push(
       `skipIdeLaunch mismatch: current=${currCfg.skipIdeLaunch} vs baseline=${baseCfg.skipIdeLaunch}`,
+    );
+  }
+
+  if (
+    currCfg.skipSwiftFfi !== undefined &&
+    baseCfg.skipSwiftFfi !== undefined &&
+    currCfg.skipSwiftFfi !== baseCfg.skipSwiftFfi
+  ) {
+    incompatibleReasons.push(
+      `skipSwiftFfi mismatch: current=${currCfg.skipSwiftFfi} vs baseline=${baseCfg.skipSwiftFfi}`,
     );
   }
 
@@ -3201,8 +3449,10 @@ function compareReports(currentReport, baselineReport, thresholdPct) {
 
   return {
     thresholdPct,
-    baselineRecordedAtUtc: baselineReport.host?.recordedAtUtc || null,
-    baselineGitHead: baselineReport.host?.repository?.headShort || null,
+    baselineRecordedAtUtc: baselineReport.host?.recordedAtUtc || baselineReport.generated_at_utc || null,
+    baselineGitHead:
+      baselineReport.host?.repository?.headShort ||
+      (baselineReport.repo_head_sha ? baselineReport.repo_head_sha.slice(0, 8) : null),
     compatible: incompatibleReasons.length === 0,
     incompatibleConfigReasons: incompatibleReasons,
     configWarnings: warnings,
@@ -3229,8 +3479,156 @@ function fmt(v, suffix = "") {
   return `${v}${suffix}`;
 }
 
+function renderComparisonBlock(lines, comparison) {
+  if (!comparison) return;
+  const c = comparison;
+  lines.push("## Regression Comparison Summary");
+  lines.push("");
+  lines.push(
+    `- **Threshold**: > **+${c.thresholdPct}%** (with noise floor guard) against baseline \`${c.baselineGitHead || "unknown"}\` (${c.baselineRecordedAtUtc || "unknown"})`,
+  );
+  lines.push(
+    `- **Compared metrics**: ${c.comparedCount} · **Missing baseline metrics**: ${c.missingCount ?? 0} · **Regressions**: ${c.regressionCount} · **Improvements**: ${c.improvementCount}`,
+  );
+  if (c.incompatibleConfigReasons?.length > 0) {
+    lines.push(`- **Config Compatibility**: **INCOMPATIBLE** (${c.incompatibleConfigReasons.join("; ")})`);
+  }
+  if (c.configWarnings?.length > 0) {
+    lines.push(`- **Config Warnings**: ${c.configWarnings.join("; ")}`);
+  }
+  lines.push("");
+  if (c.missingFromCurrent?.length > 0) {
+    lines.push("### Missing Baseline Coverage (Fail-Closed)");
+    lines.push("");
+    lines.push("| Metric Key | Label | Baseline |");
+    lines.push("| --- | --- | ---: |");
+    for (const m of c.missingFromCurrent) {
+      lines.push(`| \`${m.key}\` | ${m.label} | ${m.baseline} ${m.unit} |`);
+    }
+    lines.push("");
+  }
+  if (c.regressions.length > 0) {
+    lines.push("### Flagged Regressions");
+    lines.push("");
+    lines.push("| Metric | Baseline | Current | Delta | Delta % |");
+    lines.push("| --- | ---: | ---: | ---: | ---: |");
+    for (const r of c.regressions) {
+      const pctDisplay = r.deltaPct === null ? `**from ${r.baseline}**` : `**+${r.deltaPct}%**`;
+      lines.push(`| ${r.label} | ${r.baseline} ${r.unit} | ${r.current} ${r.unit} | +${r.delta} ${r.unit} | ${pctDisplay} |`);
+    }
+    lines.push("");
+  }
+  if (c.improvements.length > 0) {
+    lines.push("### Notable Improvements");
+    lines.push("");
+    lines.push("| Metric | Baseline | Current | Delta | Delta % |");
+    lines.push("| --- | ---: | ---: | ---: | ---: |");
+    for (const r of c.improvements) {
+      const pctDisplay = r.deltaPct === null ? `from ${r.baseline}` : `${r.deltaPct}%`;
+      lines.push(`| ${r.label} | ${r.baseline} ${r.unit} | ${r.current} ${r.unit} | ${r.delta} ${r.unit} | ${pctDisplay} |`);
+    }
+    lines.push("");
+  }
+}
+
+function renderSwiftFfiSection(lines, swiftFfi, headingPrefix = "## 6.") {
+  lines.push(`${headingPrefix} Swift \`-O\` FFI ABI v1/v2, Startup Security & Persistent Sidecars`);
+  lines.push("");
+  if (!swiftFfi) {
+    lines.push("> [!NOTE] Swift `-O` FFI / sidecar benchmark not recorded.");
+    lines.push("");
+    return;
+  }
+  if (swiftFfi.skipped) {
+    lines.push(`> [!NOTE] Swift \`-O\` FFI / sidecar benchmark skipped (${swiftFfi.reason || "disabled"}).`);
+    lines.push("");
+    return;
+  }
+  const ffi = swiftFfi.ffi_swift_static;
+  if (ffi?.cases) {
+    lines.push(
+      `Fixture: **${fmt(ffi.fixture_mib)} MiB** (${fmt(ffi.fixture_lines)} lines, SHA-256 \`${(ffi.fixture_sha256 || "").slice(0, 12)}\`) · \`libmacidea_core.a\` SHA-256 \`${(swiftFfi.rust_archive_sha256 || "").slice(0, 12)}\``,
+    );
+    lines.push("");
+    lines.push("| FFI Case | p50 (ms) | p95 (ms) | p99 (ms) | Req / Resp Bytes | N |");
+    lines.push("| --- | ---: | ---: | ---: | ---: | ---: |");
+    const order = [
+      "core.ping",
+      "editor.lineEdit",
+      "v2.stateless_line_edit",
+      "v2.doc_line_edit",
+      "editor.foldRegions",
+      "v2.doc_fold_regions_warm",
+      "editor.compute_diff",
+      "v2.doc_diff_against_base",
+      "macidea_vdoc_read_lines_60lines",
+    ];
+    for (const name of order) {
+      const c = ffi.cases[name];
+      if (!c) continue;
+      const t = c.total_swift_ms || {};
+      lines.push(
+        `| \`${name}\` | ${fmt(t.p50_ms)} | ${fmt(t.p95_ms)} | ${fmt(t.p99_ms)} | ${fmt(c.req_bytes ?? 0)} / ${fmt(c.resp_bytes ?? 0)} | ${fmt(t.n)} |`,
+      );
+    }
+    lines.push("");
+  }
+  const sec = swiftFfi.security_framework_swift;
+  if (sec) {
+    lines.push("| Startup Security & Sidecar Verification | p50 (ms) | p95 (ms) | p99 (ms) | N |");
+    lines.push("| --- | ---: | ---: | ---: | ---: |");
+    const secRows = [
+      ["Sequential 6-target (reopen host)", sec.seq_6targets_with_host_reopen_ms],
+      ["Parallel 6-target (cached host)", sec.par_6targets_cached_host_ms],
+      ["Parallel 5-bundle startup (cached host, lazy sidecar)", sec.par_5bundles_cached_host_lazy_sidecar_ms],
+      ["HTTP sidecar verify (cached host)", sec.http_sidecar_cached_host_ms],
+    ];
+    for (const [label, s] of secRows) {
+      if (!s) continue;
+      lines.push(`| ${label} | ${fmt(s.p50_ms)} | ${fmt(s.p95_ms)} | ${fmt(s.p99_ms)} | ${fmt(s.n)} |`);
+    }
+    lines.push("");
+  }
+  const db = swiftFfi.db_sidecar_swift_e2e;
+  const http = swiftFfi.http_sidecar_swift_e2e;
+  if (db || http) {
+    lines.push("| Persistent Sidecar (Swift E2E) | One-shot p50 / p99 (ms) | `--serve` p50 / p99 (ms) | Speedup (p50) |");
+    lines.push("| --- | ---: | ---: | ---: |");
+    for (const [label, entry] of [
+      ["`macidea-db-sidecar` (SQLite)", db],
+      ["`macidea-http-sidecar` (HTTP v2)", http],
+    ]) {
+      if (!entry) continue;
+      const oneP50 = entry.oneshot_ms?.p50_ms;
+      const oneP99 = entry.oneshot_ms?.p99_ms;
+      const srvP50 = entry.serve_ms?.p50_ms;
+      const srvP99 = entry.serve_ms?.p99_ms;
+      const speedup =
+        typeof oneP50 === "number" && typeof srvP50 === "number" && srvP50 > 0
+          ? `**${round(oneP50 / srvP50, 1)}x**`
+          : "—";
+      lines.push(
+        `| ${label} | ${fmt(oneP50)} / ${fmt(oneP99)} | ${fmt(srvP50)} / ${fmt(srvP99)} | ${speedup} |`,
+      );
+    }
+    lines.push("");
+  }
+}
+
 function renderMarkdownReport(report) {
   const lines = [];
+  if (isStandaloneSwiftFfiReport(report)) {
+    lines.push("# MacIDEA Swift `-O` FFI v2, Security & Persistent Sidecar Baseline");
+    lines.push("");
+    lines.push(
+      `> **Recorded (UTC)**: \`${report.generated_at_utc || "unknown"}\` · **HEAD**: \`${(report.repo_head_sha || "unknown").slice(0, 8)}\` (dirty=\`${report.repo_worktree_dirty}\`) · **Schema**: \`${report.schema_version}\``,
+    );
+    lines.push("");
+    renderComparisonBlock(lines, report.comparison);
+    renderSwiftFfiSection(lines, report, "## 1.");
+    return `${lines.join("\n")}\n`;
+  }
+
   const h = report.host;
   lines.push("# MacIDEA Integration & System-Resource Benchmark Baseline");
   lines.push("");
@@ -3251,56 +3649,7 @@ function renderMarkdownReport(report) {
   lines.push("");
 
   // Regression comparison block first when present!
-  if (report.comparison) {
-    const c = report.comparison;
-    lines.push("## Regression Comparison Summary");
-    lines.push("");
-    lines.push(
-      `- **Threshold**: > **+${c.thresholdPct}%** (with noise floor guard) against baseline \`${c.baselineGitHead || "unknown"}\` (${c.baselineRecordedAtUtc || "unknown"})`,
-    );
-    lines.push(
-      `- **Compared metrics**: ${c.comparedCount} · **Missing baseline metrics**: ${c.missingCount ?? 0} · **Regressions**: ${c.regressionCount} · **Improvements**: ${c.improvementCount}`,
-    );
-    if (c.incompatibleConfigReasons?.length > 0) {
-      lines.push(`- **Config Compatibility**: **INCOMPATIBLE** (${c.incompatibleConfigReasons.join("; ")})`);
-    }
-    if (c.configWarnings?.length > 0) {
-      lines.push(`- **Config Warnings**: ${c.configWarnings.join("; ")}`);
-    }
-    lines.push("");
-    if (c.missingFromCurrent?.length > 0) {
-      lines.push("### Missing Baseline Coverage (Fail-Closed)");
-      lines.push("");
-      lines.push("| Metric Key | Label | Baseline |");
-      lines.push("| --- | --- | ---: |");
-      for (const m of c.missingFromCurrent) {
-        lines.push(`| \`${m.key}\` | ${m.label} | ${m.baseline} ${m.unit} |`);
-      }
-      lines.push("");
-    }
-    if (c.regressions.length > 0) {
-      lines.push("### Flagged Regressions");
-      lines.push("");
-      lines.push("| Metric | Baseline | Current | Delta | Delta % |");
-      lines.push("| --- | ---: | ---: | ---: | ---: |");
-      for (const r of c.regressions) {
-        const pctDisplay = r.deltaPct === null ? `**from ${r.baseline}**` : `**+${r.deltaPct}%**`;
-        lines.push(`| ${r.label} | ${r.baseline} ${r.unit} | ${r.current} ${r.unit} | +${r.delta} ${r.unit} | ${pctDisplay} |`);
-      }
-      lines.push("");
-    }
-    if (c.improvements.length > 0) {
-      lines.push("### Notable Improvements");
-      lines.push("");
-      lines.push("| Metric | Baseline | Current | Delta | Delta % |");
-      lines.push("| --- | ---: | ---: | ---: | ---: |");
-      for (const r of c.improvements) {
-        const pctDisplay = r.deltaPct === null ? `from ${r.baseline}` : `${r.deltaPct}%`;
-        lines.push(`| ${r.label} | ${r.baseline} ${r.unit} | ${r.current} ${r.unit} | ${r.delta} ${r.unit} | ${pctDisplay} |`);
-      }
-      lines.push("");
-    }
-  }
+  renderComparisonBlock(lines, report.comparison);
 
   // 1. Disk & Bundle Footprint
   lines.push("## 1. Disk & Bundle Footprint");
@@ -3509,6 +3858,11 @@ function renderMarkdownReport(report) {
     lines.push("");
   }
 
+  // 6. Swift -O FFI ABI v1/v2, Startup Security & Persistent Sidecars
+  if (report.swiftFfi) {
+    renderSwiftFfiSection(lines, report.swiftFfi, "## 6.");
+  }
+
   return `${lines.join("\n")}\n`;
 }
 
@@ -3569,6 +3923,7 @@ async function main() {
   const reposDir = resolveReposDir(options, repoContext);
   const refIdePath = resolveReferenceIde(options);
   const dbSidecarPath = resolveDbSidecar(appPath, repoContext);
+  const httpSidecarPath = resolveHttpSidecar(appPath, repoContext);
 
   const tempDir = mkdtempSync(path.join(os.tmpdir(), "macidea-integration-bench-"));
   registerCleanup(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -3800,6 +4155,23 @@ async function main() {
     console.error("[bench] Step 5/6: Skipping macidea-db-sidecar benchmark (binary not found).");
   }
 
+  // 5b. Swift -O FFI ABI v1/v2, Startup Security & Persistent Sidecars (--serve)
+  let swiftFfi = null;
+  if (options.skipSwiftFfi) {
+    swiftFfi = { skipped: true, reason: "--skip-swift-ffi flag set" };
+    console.error("[bench] Step 5b/6: Skipping Swift -O FFI v2 / sidecar suite (--skip-swift-ffi).");
+  } else {
+    console.error("[bench] Step 5b/6: Running Swift -O FFI ABI v1/v2, Security & DB/HTTP --serve suite...");
+    swiftFfi = await runSwiftFfiBenchmark({
+      repoContext,
+      appPath,
+      dbSidecarPath,
+      httpSidecarPath,
+      explicitCoreLibPath: options.coreLibPath,
+      tempDir,
+    });
+  }
+
   // 6. Real App Launch & Reference IDE Observation
   const ideLaunch = {
     skipped: false,
@@ -3886,6 +4258,7 @@ async function main() {
       gitIterations: options.gitIterations,
       largeFileMiB: options.largeFileMiB,
       sampleSeconds: options.sampleSeconds,
+      skipSwiftFfi: options.skipSwiftFfi,
       skipIdeLaunch: options.skipIdeLaunch,
       includeReferenceIde: options.includeReferenceIde,
       regressionThresholdPct: options.regressionThresholdPct,
@@ -3897,6 +4270,7 @@ async function main() {
     deepGit,
     largeFileVdoc,
     databaseSidecar,
+    swiftFfi,
     ideLaunch,
     comparison: null,
   };

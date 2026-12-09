@@ -1,6 +1,6 @@
 # MacIDEA 性能优化、老代码审查闭环与演进方案
 
-> **最后同步**：2026-12-07（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换、分层 `.gitignore` + 零拷贝异步持久化搜索索引、单进程 `git.status`、SIMD `vdoc` 查找与集成/资源回归基准闭环）
+> **最后同步**：2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
 > **核心目标**：保持 **轻量、高性能、原生 macOS 界面（AppKit / `NSTextView` + Rust Core）**，零热路径 O(N²)、零 `@MainActor` 阻塞 I/O、零空闲轮询唤醒、零静默数据丢失。
 > **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)（可重复集成与 CPU/内存/磁盘基准）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
 
@@ -18,6 +18,7 @@
 | **Go / Rust / Python 语法与语义高亮** | 单趟词法 + `gopls` 语义层 | 单趟词法（Go/Rust/Python + JSON/YAML/XML/TOML）+ `gopls` `ui.semanticTokens: true` + `LanguageSyntaxProfileRegistry.revision` O(1) 增量失效 | `main` |
 | **AI Agent 流式渲染** | 长回复流式重绘开销 | 原生 SwiftUI 分块 Markdown 渲染（零 `WKWebView`、`Equatable` 块缓存、`isClosed` 缓存门控）+ 40ms 首尾合并流式 delta（结构事件/审批/完成同步冲刷） | Waves 3 & AI Agent |
 | **2026-12-07 v0.4.0 全量集成基准与回归闭环** | 5-crate Rust + 全量 Swift + 19 插件 + 集成/资源基准 + Codex CLI 全闭环 | Rust 计时测试 **635/635**（`macidea-core` 586 / `macidea-db-sidecar` 31 / `macidea-db-mcp` 6 / `macidea-git-host` 6 / `macidea-http-sidecar` 6），macOS Swift 全量套件 **1,859/1,860**（221 suites；唯一既有失败为 macOS 27.0 beta `hdiutil` >10s 超时），**19/19** 官方插件（5 原生含 `WebSupport.bundle` + 14 声明式），全部 13 项静态/边界/合约/本地化/构建安全门禁全通过；集成基准较 v0.3.0：`git.status` p50 **-55%～-80%**（小/中仓与 1000 提交深仓），`hugo` 冷索引 **-30.2%** / 热重开 **-32.2%**、`cargo` 热重开 **-25.3%**、`core` 热重开 **-36.8%**，`vdoc_find(CI)` **-43.8%**，实机 `MacIDEA.app [large-hugo-warm]` 启动+稳态 CPU **-24.1%**（`88.47 MiB` 物理内存 vs GoLand `3,215.31 MiB` 约 **1/36**，安装包 `146.66 MiB` vs `3,439.38 MiB` 约 **1/23.5**） | `main`（`8e961209`，2026-12-07） |
+| **2026-12-09 v0.4.1 Track 0→2 极限优化与基线回归** | Swift `-O` FFI v2 + 并行实时验签 + DB/HTTP `--serve` + LSP 推送泵 + 确定性 LOC 账本 | 干净 HEAD（`34f84ace` → `027a8197`，`dirty=false`）实测：**FFI v2 有状态行编辑 `9,420×`**（`7.5359 → 0.0008 ms`）、**增量 Diff `1,728×`**（`142.9198 → 0.0827 ms`）、**温折叠 `443×`**（`53.1919 → 0.1202 ms`）、**无状态行编辑 `175×`**（`7.5359 → 0.0430 ms`）；**HTTP Sidecar `--serve` `894×`**（`94.7203 → 0.1060 ms`）；**DB Sidecar `--serve` `355×`**（`83.8867 → 0.2363 ms`）；**插件启动并行实时验签 `7.54×`**（`20.6355 → 2.7381 ms`）；**5 个原生插件体积 `-23.7%`**（`1.88 → 1.44 MB`）；LSP 事件环切换为背压 `lsp.waitEvents`（零 10–50 ms 轮询）；并纳入 `bench-integration-baseline.mjs` 回归门禁 | `main`（`34f84ace..027a8197`，2026-12-09） |
 
 ---
 
@@ -68,13 +69,38 @@
   - **全仓 Codex CLI 安全与生命周期加固（`3107122c`）**：`files.rs` 原子临时文件写入、`ModuleRuntime` 代次守卫防陈旧激活竞态、DB sidecar/MCP 进程组与超时加固、HTTP 响应体与并发上限保护。
   - **可重复集成与系统资源回归基准（`scripts/bench-integration-baseline.mjs`）**：覆盖小/中/大 Go/Rust/Python/TS 真实与确定性仓库 + 1,000 提交深仓 + 24 MiB 虚拟大文件 + DB sidecar + 隔离 `MacIDEA.app` 冷/热启动与 GoLand 2026.2.3 只读对照，通过 `proc_pid_rusage` 采集延迟、CPU、`ri_phys_footprint`/RSS 与磁盘占用（详见 [integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)）。
 
-### 3.2 后续可选深度优化队列（Todo）
+- **v0.4.1 Track 0 → Track 1 → Track 2 性能极限突破与 Codex CLI 逐阶段审查闭环（2026-12-09，`34f84ace..027a8197`）**：
+  - **Track 0（测量与门禁底座，`34f84ace`）**：建立 `scripts/bench-ffi-swift.sh` + `scripts/bench-ffi-swift-driver.swift`（Swift `-O` 静态链接 `libmacidea_core.a`，`N ≥ 100` 真实 `p50/p95/p99` + SHA-256 指纹）与确定性分桶代码量校验脚本 `scripts/verify-loc-manifest.py`；并在本轮完整接入 `scripts/bench-integration-baseline.mjs` 回归比较引擎（支持整体基线和 `--compare-only` 独立对比）。
+  - **Track 1（零风险构建与启动/热路径优化，`e4226536`）**：官方原生插件 Release 编译启用 `-O -whole-module-optimization`（5 个插件总 Mach-O 体积 `1,881,744 → 1,436,656 B`，**-23.7%**）；启动验签改为缓存宿主 `SecStaticCode` + 并发实时校验 5 个 bundle + sidecar 延迟至首次启动校验（**`20.6355 → 2.7381 ms`，`7.54×`**，零签名结果持久化缓存）；`refreshCodeVision` 支持任务取消防回写；`appmodel.relay` 在微任务内合并高频重绘通知。
+  - **Track 2 / ADR-8（数据库常驻 `--serve` + `macidea-db-common`，`074e7bc0`）**：抽取共享 crate `rust/macidea-db-common/`（去重 `-608` 行）；新增可复用 `MacPersistentNDJSONSession` 并将 `DatabaseSidecarService` 接入 `--serve` 常驻 NDJSON 通道（支持请求取消、崩溃退避与关闭竞态串行化），Swift 端到端 SQLite 查询 **`83.8867 → 0.2363 ms`（`355×`）**。
+  - **Track 2 / ADR-9（HTTP 常驻 `--serve` v2 + 零 TOCTOU PID 验签，`5d8c5d7c`）**：`macidea-http-sidecar` 支持 v2 `--serve` 常驻多路复用 worker（单连接并发请求、精确按 `operationID` 取消、空闲超时自动回收）；`MacPluginSidecarService` 启动后立即对存活子进程 PID 执行 `SecCodeCopyGuestWithAttributes` + `proc_pidpath` 校验，消除路径替换 TOCTOU 窗口，Swift 端到端请求 **`94.7203 → 0.1060 ms`（`894×` vs Track 0 / `867×` 同 HEAD）**。
+  - **Track 2 / ADR-10（增量二进制 FFI ABI v2 + 版本化 Rope 句柄，`5c6486ec`）**：新增 `rust/macidea-core/include/macidea_core_v2.h`、`shared/fixtures/ffi/abi-v2-layout.json`、`doc_handle.rs`、`ffi_v2.rs` 与 `RustCoreV2Bridge.swift`（严格向后兼容 v1 JSON ABI，带 `abi_major == 2` + 能力位掩码门控、单句柄 20 MiB / 全局 256 MiB 上限与 `deinit` RAII 释放）；`RustCoreBridge.editorLineEdit` 已默认走 v2 无状态二进制路径（**`175×`**）；有状态 Rope 句柄实现 **`v2.doc_line_edit` `9,420×`**、**`v2.doc_diff_against_base` `1,728×`**、**`v2.doc_fold_regions_warm` `443×`**。
+  - **Track 2 结构去重与 LSP 背压推送泵（`5f43bbaf` / `027a8197`）**：拆分 `rust/macidea-core/src/runtime/dispatcher.rs`（`DispatchContext` 覆盖 123 命令分支）、统一 `MacIDEACoreContracts/Diff/DiffPairing.swift` 与共享 `SyntaxHighlightingLineScan`（净减 `-1,753` 行）；`LanguageServerRuntimeSession` 从 10–50 ms `lsp.pollEvents` 轮询切换为单在途批次、需求驱动的背压 `lsp.waitEvents`（`Condvar` 唤醒，支持 `cancelOperationID` 有界停止与非取消错误显式透传，实机 `gopls` 集成测试 `0.374s` 全通过且零残留子进程）。
+
+### 3.2 Codex CLI 逐阶段独立审查结果汇总（Track 1 → Track 2）
+
+每个阶段提交前均独立执行 `codex review --uncommitted -c model="codex-auto-review"`，并反复迭代至 **0 P0 / 0 P1** 才合入 `main`：
+
+| 阶段 / 提交 | Codex CLI 审查发现与关键拦截项 | 落地修复与终审状态 |
+| --- | --- | --- |
+| **Track 1（`e4226536`）** | 核查启动验签安全性与 `refreshCodeVision` 取消竞态 | 保持零签名缓存、保留 sidecar 路径穿越/软链校验、补齐并发扫描与取消单测 → **0 P0 / 0 P1** |
+| **ADR-8（`074e7bc0`）** | 拦截 `shutdown()` 与 `startPersistentDatabaseSession()` 并发启动竞态；确认毒化/取消连接回收 | 增加 `draining`/`terminated` 终态门控与 `shutdownRacingSessionStartup` 确定性测试 → **0 P0 / 0 P1** |
+| **ADR-9（`5d8c5d7c`）** | 拦截 HTTP sidecar 启动路径 TOCTOU 与在途 `Task.cancel()` 丢失边界 | 切换为 spawn 后实时 PID `SecCodeCopyGuestWithAttributes` 验签 + 取消令牌跨提交传递 + 真实回环阻塞取消单测 → **0 P0 / 0 P1** |
+| **ADR-10（`5c6486ec`）** | R1 检出 2 个 `[P1]` + 1 个 `[P2]`：Swift 递归 `withUnsafeBufferPointer` 栈风险、缺少 ABI 主版本/能力位校验、文档句柄总内存缺上限 | 改为扁平连续 `[UInt8]` 缓冲、补齐 `abi_major == 2` + 能力位门控、施加 `20 MiB / 256 MiB` 严格内存预算并优化增量 Diff（`42.89 → 0.0827 ms`）与无状态行编辑（`2.04 → 0.0430 ms`） → **R2 0 P0 / 0 P1** |
+| **结构去重（`5f43bbaf`）** | 核查 123 分支 `DispatchContext` 路由与 Diff/高亮共享抽象，修复 12 处未使用重导出告警 | 仅测试可见符号加 `#[cfg(test)]`，全 6 crate 零 warning → **Codex 无可操作缺陷** |
+| **LSP `waitEvents`（`027a8197`）** | R1 检出 `[P1]` 无界 `AsyncStream.makeStream()` 缓冲风险；R2 检出 `[P2]` 非取消等待错误被折叠为 `.sessionEnded` | 改为需求驱动单在途 `withTaskCancellationHandler` + `withCheckedContinuation` 独立原生等待队列，显式透传 `.failed(LanguageServerRuntimeFailure)` 并补突发背压与失败透传单测 → **0 P0 / 0 P1** |
+
+> **代码量账本（实事求是，Track 0 `34f84ace` → `027a8197`）**：
+> 第一方生产代码从 `288,986` 行变为 `293,014` 行（**净 `+4,028` 行 / `+1.39%`**，由 **删除 `-3,530` 行重复代码** 与 **新增 `+7,558` 行增量 FFI v2 + 常驻 sidecar + LSP 推送泵** 抵消构成）；测试代码 `+2,543` 行（`106,505 → 109,048`）。本轮优先交付了百倍至九千倍级热路径性能与架构底座，深度 `-35%～-50%` 代码库减重列入下一阶段独立波次推进（见 §3.3）。
+
+### 3.3 后续演进清单（Todo）
 
 | 优先级 | 方向 | 目标与说明 |
 | --- | --- | --- |
-| **P2** | **Swift DB 客户端接入 `--serve` 常驻会话** | 将 macOS `DatabaseService` 接入已落地的 `macidea-db-sidecar --serve` 常驻 NDJSON 通道（基准已证实 37.4× 提速，`0.247 ms` p50 / `2.44 MiB` 物理内存） |
-| **P2** | **主二进制体积裁剪** | 移除不再面向 Java 生态打包的 `tree-sitter-java` 与未用语法转储，进一步压低 `Contents/MacOS/MacIDEA`（当前 `105.16 MiB`） |
-| **P3** | **字节缓冲 FFI 与超大 Diff 视图虚拟化** | 为高频大文本桥接提供长度前缀字节缓冲 C ABI，并按需为超大型双栏 Diff 引入 AppKit 虚拟化列表 |
+| **P1** | **将 `RustCoreV2DocumentHandle` 有状态句柄接入编辑器与 Diff 视图** | 当前 `editorLineEdit` 已默认走无状态 FFI v2（`175×`）；下一步由 `EditorDocument` 持有 `RustCoreV2DocumentHandle` 并在 `CodeEditorView` / `DiffReviewView` / 折叠刷新链路直接调用有状态 v2 接口，在真实 UI 编辑与 Diff 中释放端到端 `443×–9,420×` 收益 |
+| **P1** | **代码库深度减重与巨型文件收敛（目标 1P 生产代码 -35%～-50%）** | 在保持 100% 功能与测试通过前提下，按波次治理体量最大的核心文件：`CodeEditorView.swift`（10,935 行）、`macidea-db-sidecar/main.rs`（6,446 行）、`GitFeatureModel.swift`（3,863 行）、`RustCoreBridge.swift`（3,771 行）等；待上层全部迁移至 FFI v2 后有序下线冗余 JSON v1 桥接胶水，并通过 `scripts/verify-loc-manifest.py` 逐波次实证验收 |
+| **P2** | **主二进制体积裁剪** | 移除不再面向 Java 生态打包的 `tree-sitter-java` 与未用 `syntect` 语法转储，进一步压低 `Contents/MacOS/MacIDEA` 体积 |
+| **P3** | **超大型双栏 Diff 视图 AppKit 虚拟化与测试环境跟进** | 按需为超大型双栏 Diff 引入 AppKit 虚拟化列表；并在 macOS 27.0 beta 稳定后复验 `StableRollbackTests` 的 `hdiutil` 夹具耗时 |
 
 ---
 

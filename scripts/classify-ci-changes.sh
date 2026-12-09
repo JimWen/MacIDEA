@@ -134,7 +134,7 @@ while IFS=$'\t' read -r status first_path _; do
         plugins/mac/*|macos/tests/macideaofficialpluginverifier/*)
             plugins=true
             ;;
-        macos/tests/macideatests/httpclientplugintests.swift|macos/tests/macideatests/nativepluginloadertests.swift|macos/tests/macideatests/pluginmanagementpresentationtests.swift|macos/tests/macideatests/pluginmanagertests.swift|macos/tests/macideatests/pluginpackagestoretests.swift)
+        macos/tests/macideatests/httpclientplugintests.swift|macos/tests/macideatests/httppersistentsidecartests.swift|macos/tests/macideatests/nativepluginloadertests.swift|macos/tests/macideatests/pluginmanagementpresentationtests.swift|macos/tests/macideatests/pluginmanagertests.swift|macos/tests/macideatests/pluginpackagestoretests.swift)
             plugins=true
             ;;
         macos/sources/macidea/macideaapp.swift|macos/sources/macidea/application/features/pluginmanagement.swift|macos/sources/macidea/core/language/pluginlanguageprovidercatalogsource.swift|macos/sources/macidea/models/appmodel/appmodel+pluginmanagement.swift|macos/sources/macidea/platform/macos/plugins/*|macos/sources/macidea/views/app/pluginmanagementview.swift|macos/sources/macidea/views/workbench/workbenchmoduleuicomposition.swift|macos/sources/macideaapplicationkernel/plugins/*|macos/sources/macideamoduleapi/catalog/bundledlanguageplugincatalog.swift|macos/sources/macideamoduleapi/plugins/*)
@@ -228,12 +228,12 @@ while IFS=$'\t' read -r status first_path _; do
             swift=true
             macos_release=true
             ;;
-        macos/sources/macidea/core/rust/rustcorebridge.swift|macos/sources/macidea/core/rust/rustprojectmetadataoperations.swift)
+        macos/sources/macidea/core/rust/rustcorebridge.swift|macos/sources/macidea/core/rust/rustcorev2bridge.swift|macos/sources/macidea/core/rust/rustprojectmetadataoperations.swift)
             swift=true
             rust_core=true
             macos_release=true
             ;;
-        macos/tests/macideatests/projectmetadataoperationstests.swift)
+        macos/tests/macideatests/projectmetadataoperationstests.swift|macos/tests/macideatests/rustcoreffiv2tests.swift)
             swift=true
             rust_core=true
             ;;
@@ -293,7 +293,7 @@ while IFS=$'\t' read -r status first_path _; do
             rust_database=true
             macos_release=true
             ;;
-        rust/macidea-db-mcp/*|rust/macidea-db-sidecar/*)
+        rust/macidea-db-common/*|rust/macidea-db-mcp/*|rust/macidea-db-sidecar/*)
             rust_database=true
             # Database helpers are shipped as macOS executables, so Linux crate
             # tests are not sufficient to validate their production target.
@@ -329,9 +329,14 @@ while IFS=$'\t' read -r status first_path _; do
             swift=true
             macos_release=true
             ;;
-        scripts/measure-macos-performance-baseline.sh)
-            # The baseline harness assembles a macOS release app, without changing
-            # shared Core behavior or the isolated database/plugin test lanes.
+        scripts/measure-macos-performance-baseline.sh|scripts/verify-loc-manifest.py)
+            # Standalone macOS packaging baseline and LOC manifest verifiers do
+            # not change shared Core behavior or isolated database/plugin lanes.
+            macos_release=true
+            ;;
+        scripts/bench-integration-baseline.mjs|scripts/bench-ffi-swift.sh|scripts/bench-ffi-swift-driver.swift)
+            swift=true
+            rust_core=true
             macos_release=true
             ;;
         scripts/verify-official-plugins.sh|scripts/build-official-plugins.sh)
