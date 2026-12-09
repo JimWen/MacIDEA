@@ -30,6 +30,7 @@ struct VirtualizedCodeView: View {
                 handle: handle,
                 lineCount: lineCount,
                 fontSize: CGFloat(settings.editorFontSize),
+                showLineNumbers: settings.editorShowLineNumbers,
                 colorTheme: settings.colorTheme,
                 editorColorSchemeID: settings.editorColorSchemeID,
                 themeRevision: settings.themeRevision,
@@ -216,6 +217,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
     let handle: UInt64
     let lineCount: Int
     let fontSize: CGFloat
+    let showLineNumbers: Bool
     let colorTheme: AppColorTheme
     let editorColorSchemeID: String
     let themeRevision: UInt64
@@ -234,6 +236,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             handle: handle,
             lineCount: lineCount,
             fontSize: fontSize,
+            showLineNumbers: showLineNumbers,
             colorTheme: colorTheme,
             editorColorSchemeID: editorColorSchemeID
         )
@@ -255,8 +258,10 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
             handle: handle,
             lineCount: lineCount,
             fontSize: fontSize,
+            showLineNumbers: showLineNumbers,
             colorTheme: colorTheme,
             editorColorSchemeID: editorColorSchemeID,
+            themeRevision: themeRevision,
             highlightMatch: highlightMatch,
             highlightQueryLength: highlightQueryLength
         )
@@ -277,8 +282,10 @@ private final class VirtualizedDocumentNSView: NSView {
     private var handle: UInt64
     private var lineCount: Int
     private var fontSize: CGFloat
+    private var showLineNumbers: Bool
     private var colorTheme: AppColorTheme
     private var editorColorSchemeID: String
+    private var themeRevision: UInt64 = 0
     private var highlightMatch: VirtualizedDocumentBridge.FindMatch?
     private var highlightQueryLength: Int = 0
     private var selectedLineRange: ClosedRange<Int>?
@@ -300,12 +307,14 @@ private final class VirtualizedDocumentNSView: NSView {
         handle: UInt64,
         lineCount: Int,
         fontSize: CGFloat,
+        showLineNumbers: Bool,
         colorTheme: AppColorTheme,
         editorColorSchemeID: String
     ) {
         self.handle = handle
         self.lineCount = max(1, lineCount)
         self.fontSize = fontSize
+        self.showLineNumbers = showLineNumbers
         self.colorTheme = colorTheme
         self.editorColorSchemeID = editorColorSchemeID
         super.init(frame: .zero)
@@ -321,10 +330,11 @@ private final class VirtualizedDocumentNSView: NSView {
     }
 
     private var lineHeight: CGFloat {
-        ceil(fontSize * 1.48)
+        ceil(fontSize * max(1.15, MacIDEATheme.editorLineHeightMultiple * 1.22))
     }
 
     private var gutterWidth: CGFloat {
+        guard showLineNumbers else { return 12 }
         let digits = max(4, String(lineCount).count)
         return CGFloat(digits) * (fontSize * 0.65) + 26
     }
@@ -333,8 +343,10 @@ private final class VirtualizedDocumentNSView: NSView {
         handle: UInt64,
         lineCount: Int,
         fontSize: CGFloat,
+        showLineNumbers: Bool,
         colorTheme: AppColorTheme,
         editorColorSchemeID: String,
+        themeRevision: UInt64,
         highlightMatch: VirtualizedDocumentBridge.FindMatch?,
         highlightQueryLength: Int
     ) {
@@ -348,9 +360,14 @@ private final class VirtualizedDocumentNSView: NSView {
             selectedLineRange = nil
             needsReset = true
         }
-        if self.lineCount != max(1, lineCount) || self.fontSize != fontSize {
+        if self.lineCount != max(1, lineCount)
+            || self.fontSize != fontSize
+            || self.showLineNumbers != showLineNumbers
+            || self.themeRevision != themeRevision {
             self.lineCount = max(1, lineCount)
             self.fontSize = fontSize
+            self.showLineNumbers = showLineNumbers
+            self.themeRevision = themeRevision
             needsReset = true
         }
         self.colorTheme = colorTheme
@@ -523,16 +540,17 @@ private final class VirtualizedDocumentNSView: NSView {
         let lastLine = min(lineCount - 1, Int(ceil(dirtyRect.maxY / lh)))
         guard firstLine <= lastLine else { return }
 
-        let codeFont = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        let gutterFont = NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 1), weight: .regular)
+        let codeFont = MacIDEATheme.editorFont(size: fontSize, weight: .regular)
+        let gutterFont = MacIDEATheme.editorFont(size: max(10, fontSize - 1), weight: .regular)
         let rightAlign = NSMutableParagraphStyle()
         rightAlign.alignment = .right
         let codeAttrs: [NSAttributedString.Key: Any] = [
             .font: codeFont,
+            .ligature: MacIDEATheme.editorLigatureAttribute,
             .foregroundColor: palette.text
         ]
         let truncatedAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: max(10, fontSize - 1.5), weight: .medium),
+            .font: MacIDEATheme.editorFont(size: max(10, fontSize - 1.5), weight: .medium),
             .foregroundColor: NSColor.systemOrange
         ]
         let gutterAttrs: [NSAttributedString.Key: Any] = [
@@ -556,11 +574,13 @@ private final class VirtualizedDocumentNSView: NSView {
                 rowRect.fill()
             }
 
-            let lineNumberStr = "\(line + 1)" as NSString
-            lineNumberStr.draw(
-                in: NSRect(x: 4, y: y + baselinePad, width: gWidth - 14, height: lh),
-                withAttributes: gutterAttrs
-            )
+            if showLineNumbers {
+                let lineNumberStr = "\(line + 1)" as NSString
+                lineNumberStr.draw(
+                    in: NSRect(x: 4, y: y + baselinePad, width: gWidth - 14, height: lh),
+                    withAttributes: gutterAttrs
+                )
+            }
 
             guard let item = cachedLineItem(at: line) else { continue }
             if let match = highlightMatch, Int(match.line) == line {

@@ -844,6 +844,32 @@ extension AppModel {
         )
     }
 
+    /// Applies deterministic save-time whitespace and final-newline normalization
+    /// configured in Settings → Editor → General / Tools → Actions on Save.
+    func normalizeDocumentBeforeSave(_ document: EditorDocument) {
+        guard settings.editorStripTrailingSpacesOnSave != .none || settings.editorEnsureFinalNewlineOnSave,
+              !document.isReadOnly,
+              !document.hasMutationLease,
+              !document.documentTier.isLargeFileMode else { return }
+        let original = document.text
+        let normalized = EditorSaveNormalizer.normalize(
+            original,
+            stripTrailingSpaces: settings.editorStripTrailingSpacesOnSave,
+            ensureFinalNewline: settings.editorEnsureFinalNewlineOnSave,
+            defaultLineSeparator: settings.editorDefaultLineSeparator
+        )
+        guard !normalized.utf8.elementsEqual(original.utf8) else { return }
+        document.text = normalized
+    }
+
+    func currentEditorEncodingPolicy() -> (defaultEncoding: EditorFileEncoding, effectiveNewFileEncoding: EditorFileEncoding) {
+        let effectiveNew: EditorFileEncoding =
+            (settings.editorDefaultEncoding == .utf8 && settings.editorUTF8BOMPolicy == .withBOM)
+            ? .utf8BOM
+            : settings.editorDefaultEncoding
+        return (settings.editorDefaultEncoding, effectiveNew)
+    }
+
     private func captureLanguageEditContextForDocument(
         _ document: EditorDocument,
         root: URL,

@@ -75,10 +75,18 @@ final class MarkdownPreviewAssetSchemeHandler: NSObject, WKURLSchemeHandler, @un
     private var taskStates: [ObjectIdentifier: Bool] = [:]
 
     func update(documentURL: URL, workspaceURL: URL?) {
+        let canonicalDocument = documentURL.resolvingSymlinksInPath().standardizedFileURL
+        let effectiveRoot: URL
+        if let workspaceRoot = workspaceURL?.resolvingSymlinksInPath().standardizedFileURL {
+            let prefix = workspaceRoot.path.hasSuffix("/") ? workspaceRoot.path : workspaceRoot.path + "/"
+            effectiveRoot = canonicalDocument.path.hasPrefix(prefix)
+                ? workspaceRoot
+                : canonicalDocument.deletingLastPathComponent()
+        } else {
+            effectiveRoot = canonicalDocument.deletingLastPathComponent()
+        }
         lock.withLock {
-            scope = workspaceURL.map {
-                Scope(documentURL: documentURL.standardizedFileURL, workspaceURL: $0.standardizedFileURL)
-            }
+            scope = Scope(documentURL: canonicalDocument, workspaceURL: effectiveRoot)
         }
     }
 

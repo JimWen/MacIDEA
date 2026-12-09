@@ -322,7 +322,7 @@ struct ProjectSidebarView: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 39)
+        .frame(height: MacIDEATheme.Metrics.toolWindowHeaderHeight)
     }
 
     private func toggleDirectory(_ node: FileNode, isCurrentlyExpanded: Bool) {

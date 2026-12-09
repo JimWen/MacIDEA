@@ -9,6 +9,7 @@ struct TerminalFontPicker: NSViewRepresentable {
     let fonts: [TerminalFontChoice]
     let includesDefault: Bool
     let label: String
+    var defaultTitleKey: String = "Default terminal font"
 
     struct Entry: Equatable {
         let id: String?
@@ -31,9 +32,7 @@ struct TerminalFontPicker: NSViewRepresentable {
 
     func updateNSView(_ view: FontComboBox, context: Context) {
         let coordinator = context.coordinator
-        let bundle = Bundle.main.path(forResource: locale.identifier, ofType: "lproj")
-            .flatMap(Bundle.init(path:)) ?? .main
-        let defaultTitle = bundle.localizedString(forKey: "Default terminal font", value: nil, table: nil)
+        let defaultTitle = MacIDEASettingsLocalization.localizedString(defaultTitleKey, localeID: locale.identifier)
         let duplicates = Dictionary(grouping: fonts, by: \.displayName)
         var entries = fonts.map { font in
             Entry(id: font.id, title: (duplicates[font.displayName]?.count ?? 0) > 1
@@ -65,7 +64,7 @@ struct TerminalFontPicker: NSViewRepresentable {
         }
         coordinator.selectedID = selection
         coordinator.updating = false
-        let localizedLabel = bundle.localizedString(forKey: label, value: label, table: nil)
+        let localizedLabel = MacIDEASettingsLocalization.localizedString(label, localeID: locale.identifier)
         view.placeholderString = localizedLabel
         view.setAccessibilityLabel(localizedLabel)
     }

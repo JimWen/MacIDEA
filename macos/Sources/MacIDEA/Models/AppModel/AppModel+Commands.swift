@@ -77,7 +77,7 @@ extension AppModel {
             switch command {
             case .newProject, .openProject, .openFile, .cloneRepository, .settings,
                  .about, .languageSettings, .appearanceSettings, .checkUpdates: enabled = true
-            case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure,
+            case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure, .todo,
                  .database, .plugins, .hideAllToolWindows, .resetLayout,
                  .toggleSoftWrap, .zoomIn, .zoomOut, .resetZoom, .toggleLanguageIntelligenceMode:
                 enabled = workspace
@@ -157,6 +157,7 @@ extension AppModel {
         if isDockedToolOpen(.structure, defaultZone: .leftTop) { result.selected.insert(.structure) }
         if isDockedToolOpen(.commit, defaultZone: .leftTop) { result.selected.insert(.commit) }
         if isDockedToolOpen(.find, defaultZone: .leftTop) { result.selected.insert(.find) }
+        if isDockedToolOpen(.todo, defaultZone: .leftTop) { result.selected.insert(.todo) }
         if isDockedToolOpen(.database, defaultZone: .leftTop) { result.selected.insert(.database) }
         if isDockedToolOpen(.git, defaultZone: .bottomLeft) { result.selected.insert(.git) }
         if isDockedToolOpen(.terminal, defaultZone: terminalDefaultDockZone) { result.selected.insert(.terminal) }
@@ -200,7 +201,7 @@ extension AppModel {
             if let url = activeDocument?.url {
                 scheduleMenuCommand(request, canBegin: canBegin) { model in await model.reloadFileFromDisk(url) }
             }
-        case .project, .structure, .commit, .find, .database, .terminal, .run, .debug, .tests, .problems,
+        case .project, .structure, .commit, .find, .todo, .database, .terminal, .run, .debug, .tests, .problems,
              .aiAgent, .httpClient, .goTools, .cargoTools, .plugins, .hideAllToolWindows, .toggleSoftWrap, .toggleBlame,
              .selectInProjectView, .nextError, .previousError, .previousEditorTab, .nextEditorTab,
              .toggleLanguageIntelligenceMode,

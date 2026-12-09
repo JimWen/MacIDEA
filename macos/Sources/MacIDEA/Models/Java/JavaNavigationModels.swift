@@ -81,6 +81,7 @@ enum JavaFoldKind: String, Hashable {
 }
 
 struct JavaFoldRegion: Identifiable, Hashable {
+    let id: String
     let kind: JavaFoldKind
     let startLine: Int
     let endLine: Int
@@ -94,14 +95,13 @@ struct JavaFoldRegion: Identifiable, Hashable {
         hiddenRange: NSRange,
         summary: String? = nil
     ) {
+        self.id = "\(kind.rawValue):\(startLine):\(endLine)"
         self.kind = kind
         self.startLine = startLine
         self.endLine = endLine
         self.hiddenRange = hiddenRange
         self.summary = summary
     }
-
-    var id: String { "\(kind.rawValue):\(startLine):\(endLine)" }
 }
 
 typealias JavaImplementationDirection = JavaNavigationDirection

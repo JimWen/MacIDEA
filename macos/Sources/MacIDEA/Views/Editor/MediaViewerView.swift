@@ -8,6 +8,7 @@ struct MediaViewerView: View {
     var imageData: Data? = nil
     var imageRevision: Int = 0
     var showsFileActions = true
+    var onClosePreview: (() -> Void)? = nil
     private let imageContentPadding: CGFloat = 24
     @State private var imageScale: CGFloat?
     @State private var imageFitScale: CGFloat = 1
@@ -228,6 +229,14 @@ struct MediaViewerView: View {
                 }
                 .macideaIconButton()
                 .help("Close")
+            } else if let onClosePreview {
+                Button(action: onClosePreview) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .macideaIconButton()
+                .help("Close Preview")
+                .accessibilityLabel("Close Preview")
             }
         }
         .padding(.horizontal, 12)

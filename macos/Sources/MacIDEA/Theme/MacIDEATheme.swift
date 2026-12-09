@@ -656,11 +656,34 @@ enum MacIDEATheme {
 
     static var uiFont: Font { uiFont(size: 14) }
     static var smallFont: Font { uiFont(size: 12) }
-    static let codeFont = Font.custom("JetBrainsMono-Regular", size: 13)
-    static let editorLineHeightMultiple: CGFloat = 1.2
+    static var codeFont: Font { editorSwiftUIFont(size: 13) }
+    static var editorLineHeightMultiple: CGFloat {
+        CGFloat(AppThemeRuntime.shared.editorLineHeightMultiple)
+    }
+    static var editorLigaturesEnabled: Bool {
+        AppThemeRuntime.shared.editorFontLigatures
+    }
+    static var editorLigatureAttribute: Int {
+        editorLigaturesEnabled ? 1 : 0
+    }
     static let editorBaselineLift: CGFloat = 1.5
 
-    static func editorFont(size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+    static func editorFont(
+        size: CGFloat,
+        weight: NSFont.Weight = .regular,
+        fontNameOverride: String? = nil
+    ) -> NSFont {
+        let configuredName = (fontNameOverride ?? AppThemeRuntime.shared.editorFontFamily)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let configuredName, !configuredName.isEmpty {
+            if let base = NSFont(name: configuredName, size: size) {
+                if weight.rawValue >= NSFont.Weight.semibold.rawValue {
+                    let bold = NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)
+                    return bold
+                }
+                return base
+            }
+        }
         let postScriptName = weight.rawValue >= NSFont.Weight.semibold.rawValue
             ? "JetBrainsMono-Bold"
             : "JetBrainsMono-Regular"
@@ -668,9 +691,18 @@ enum MacIDEATheme {
             ?? .monospacedSystemFont(ofSize: size, weight: weight)
     }
 
+    static func editorSwiftUIFont(size: CGFloat, fontNameOverride: String? = nil) -> Font {
+        let resolved = editorFont(size: size, weight: .regular, fontNameOverride: fontNameOverride)
+        return Font(resolved)
+    }
+
     static var editorParagraphStyle: NSParagraphStyle {
+        editorParagraphStyle(lineHeightMultiple: editorLineHeightMultiple)
+    }
+
+    static func editorParagraphStyle(lineHeightMultiple: CGFloat) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
-        style.lineHeightMultiple = editorLineHeightMultiple
+        style.lineHeightMultiple = lineHeightMultiple
         return style
     }
 
@@ -704,6 +736,12 @@ enum MacIDEATheme {
         static let toolbarIconSize: CGFloat = 14
         static var toolbarButtonSize: CGFloat { isCompact ? 24 : 28 }
         static var toolbarHeight: CGFloat { isCompact ? 34 : 40 }
+        static var topBarControlHeight: CGFloat { isCompact ? 26 : 32 }
+        static var railWidth: CGFloat { isCompact ? 34 : 40 }
+        static var railButtonSize: CGFloat { isCompact ? 24 : 30 }
+        static var railSpacing: CGFloat { isCompact ? 6 : 10 }
+        static var railEdgeInset: CGFloat { isCompact ? 3 : 5 }
+        static var islandsPaneInset: CGFloat { isCompact ? 4 : 6 }
         static var toolWindowHeaderHeight: CGFloat { isCompact ? 32 : 40 }
         static var statusBarHeight: CGFloat { isCompact ? 24 : 28 }
         static let cornerRadius: CGFloat = 5
@@ -717,7 +755,7 @@ enum MacIDEATheme {
 
     /// Commit tool-window values shared by the Changes sidebar and editor.
     enum Commit {
-        static let toolbarHeight: CGFloat = 37
+        static var toolbarHeight: CGFloat { Metrics.isCompact ? 31 : 37 }
         static let listMinimumHeight: CGFloat = 120
         static let areaMinimumHeight: CGFloat = 124
         static let panelPadding: CGFloat = 10

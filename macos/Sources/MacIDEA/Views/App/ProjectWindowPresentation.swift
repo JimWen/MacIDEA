@@ -5,11 +5,18 @@ import SwiftUI
 /// Session ownership remains unchanged when AppKit merges or detaches tabs.
 @MainActor
 final class ProjectWindowPresentation: ObservableObject {
+    struct AttachmentResult: Equatable {
+        let previousLayout: MacIDEAWindowLayout?
+        let joinedParentTabGroup: Bool
+        let wasClosed: Bool
+    }
+
     @MainActor
     private final class WindowReference {
         weak var window: NSWindow?
         weak var observedGroup: NSWindowTabGroup?
         var groupObservation: NSKeyValueObservation?
+        var appliedLayout: MacIDEAWindowLayout?
         private weak var newTabButton: NSControl?
         private var windowUpdateObserver: NSObjectProtocol?
 
@@ -73,8 +80,14 @@ final class ProjectWindowPresentation: ObservableObject {
 
     init(manager: ProjectWindowManager) {
         self.manager = manager
+        manager.isWindowPresented = { [weak self] id in
+            self?.windows[id]?.window != nil
+        }
         manager.focusWindow = { [weak self] id in
-            self?.windows[id]?.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            guard let window = self?.windows[id]?.window else { return }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
         }
         manager.closeWindow = { [weak self] id in
             self?.windows[id]?.window?.performClose(nil)
@@ -85,14 +98,16 @@ final class ProjectWindowPresentation: ObservableObject {
         (windows[manager.activeWindowID]?.window?.tabbedWindows?.count ?? 0) > 1
     }
 
-    func attach(_ window: NSWindow, id: UUID, layout: MacIDEAWindowLayout) {
+    @discardableResult
+    func attach(_ window: NSWindow, id: UUID, layout: MacIDEAWindowLayout) -> AttachmentResult {
         guard manager.existingSessions(for: id) != nil else {
             // A delayed scene can arrive after its bounded presentation request
             // was cancelled. It must not resurrect an orphaned project window.
             window.close()
-            return
+            return AttachmentResult(previousLayout: nil, joinedParentTabGroup: false, wasClosed: true)
         }
         let isNew = windows[id]?.window !== window
+        let previousLayout = isNew ? nil : windows[id]?.appliedLayout
         if isNew { windows[id] = WindowReference(window) }
         let identifier = layout == .workspace ? "macidea-project" : "macidea-\(id)"
         let mode: NSWindow.TabbingMode = layout == .workspace ? .automatic : .disallowed
@@ -100,15 +115,31 @@ final class ProjectWindowPresentation: ObservableObject {
         // tracking, even when SwiftUI is only refreshing background state.
         if window.tabbingIdentifier != identifier { window.tabbingIdentifier = identifier }
         if window.tabbingMode != mode { window.tabbingMode = mode }
+        var joinedParentTabGroup = false
         if isNew, let parentID = manager.takeTabParent(for: id),
            let parent = windows[parentID]?.window {
+            if !parent.styleMask.contains(.fullScreen) {
+                window.setFrame(parent.frame, display: false)
+            }
             parent.addTabbedWindow(window, ordered: .above)
             window.makeKeyAndOrderFront(nil)
+            joinedParentTabGroup = true
         }
+        if isNew, manager.consumePendingFocus(for: id) {
+            NSApp.activate(ignoringOtherApps: true)
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
+        windows[id]?.appliedLayout = layout
         if window.isKeyWindow { manager.activate(id) }
         onCommandWindowAttached?(window, id)
         observeTabGroups()
         if isNew { objectWillChange.send() }
+        return AttachmentResult(
+            previousLayout: previousLayout,
+            joinedParentTabGroup: joinedParentTabGroup,
+            wasClosed: false
+        )
     }
 
     func activate(_ id: UUID) {
@@ -222,6 +253,7 @@ private struct ProjectWindowContent: View {
             .onAppear {
                 windows.presentWindow = { id in
                     openWindow(id: MacIDEAWindowID.workspace, value: id)
+                    NSApp.activate(ignoringOtherApps: true)
                 }
             }
     }

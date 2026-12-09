@@ -8,6 +8,7 @@ import SwiftUI
 struct ProjectLanguageSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
+    @ObservedObject private var localizationCenter = MacIDEALocalizationCenter.shared
     let category: SettingsCategory
     let editConfigurations: () -> Void
 
@@ -18,7 +19,6 @@ struct ProjectLanguageSettingsView: View {
     @State private var isRefreshingEnv = false
     @State private var showLSPSetupDetails = false
 
-    private var usesChinese: Bool { settings.language == .simplifiedChinese }
     private var command: String { category.runtimeCommand ?? "" }
     private var providerID: String { category.languageProviderID ?? "" }
 
@@ -55,21 +55,21 @@ struct ProjectLanguageSettingsView: View {
         !candidates.isEmpty || !(executableDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
-    private var toolchainSectionTitle: String {
+    private var toolchainSectionTitle: LocalizedStringKey {
         switch category {
-        case .go: usesChinese ? "Go SDK (GOROOT)" : "Go SDK (GOROOT)"
-        case .rust: usesChinese ? "Rust 工具链 (Toolchain)" : "Rust Toolchain"
-        case .python: usesChinese ? "Python 解释器" : "Python Interpreter"
-        default: usesChinese ? "项目工具链" : "Project Toolchain"
+        case .go: "Go SDK (GOROOT)"
+        case .rust: "Rust Toolchain"
+        case .python: "Python Interpreter"
+        default: "Project Toolchain"
         }
     }
 
-    private var executablePlaceholder: String {
+    private var executablePlaceholder: LocalizedStringKey {
         switch category {
-        case .go: usesChinese ? "自动检测 Go 可执行文件" : "Auto-detect Go SDK"
-        case .rust: usesChinese ? "自动检测 Cargo / Rustup" : "Auto-detect Cargo"
-        case .python: usesChinese ? "自动检测 .venv 或系统 Python" : "Auto-detect .venv or system Python"
-        default: usesChinese ? "自动检测" : "Auto-detect"
+        case .go: "Auto-detect Go SDK"
+        case .rust: "Auto-detect Cargo"
+        case .python: "Auto-detect .venv or system Python"
+        default: "Auto-detect"
         }
     }
 
@@ -83,17 +83,23 @@ struct ProjectLanguageSettingsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            headerSection
+        let _ = localizationCenter.revision
+        MacIDEASettingsPageContainer(
+            title: LocalizedStringKey(category.displayTitle),
+            parentTitle: "Languages & Frameworks"
+        ) {
+            headerTrailingControls
+        } content: {
+            Text("Project-aware SDK, environment, library paths, and dependencies saved in .macidea/runtime.json and shared across Run, Debug, Terminal, and Precision LSP.")
+                .font(MacIDEATheme.smallFont)
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+
             toolchainSection
             environmentPathsSection
             dependenciesSection
             lspAndRunSection
         }
-        .padding(16)
-        .frame(maxWidth: 780, alignment: .leading)
-        .foregroundStyle(MacIDEATheme.primaryText)
-        .background(MacIDEATheme.settingsSurface)
         .task(id: "\(model.id)-\(providerID)") {
             loadDrafts()
             await model.prepareLanguageSettings()
@@ -101,58 +107,51 @@ struct ProjectLanguageSettingsView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - Header Trailing Controls
 
-    private var headerSection: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text("\(category.rawValue) · \(model.projectName)")
-                        .font(.system(size: 15, weight: .semibold))
-                    if let badge = activeVersionBadge {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(MacIDEATheme.success)
-                                .frame(width: 6, height: 6)
-                            Text(badge)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(MacIDEATheme.secondaryText)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(MacIDEATheme.raised))
-                    } else if !isToolchainDetected {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(MacIDEATheme.warning)
-                                .frame(width: 6, height: 6)
-                            Text(usesChinese ? "未检测到工具链" : "Toolchain not found")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MacIDEATheme.warning)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(MacIDEATheme.warning.opacity(0.12)))
-                    }
+    private var headerTrailingControls: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: model.projectName)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .lineLimit(1)
+
+            if let badge = activeVersionBadge {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(MacIDEATheme.success)
+                        .frame(width: 6, height: 6)
+                    Text(verbatim: badge)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(MacIDEATheme.secondaryText)
                 }
-                Text(usesChinese
-                    ? "当前项目感知到的语言环境、库路径与依赖配置。修改将保存在项目的 .macidea/runtime.json 中，供 Run、Debug、终端与精确 LSP 共用。"
-                    : "Project-aware SDK, environment, library paths, and dependencies saved in .macidea/runtime.json and shared across Run, Debug, Terminal, and Precision LSP.")
-                    .font(MacIDEATheme.smallFont)
-                    .foregroundStyle(MacIDEATheme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(MacIDEATheme.raised))
+            } else if !isToolchainDetected {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(MacIDEATheme.warning)
+                        .frame(width: 6, height: 6)
+                    Text("Toolchain not found")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MacIDEATheme.warning)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(MacIDEATheme.warning.opacity(0.12)))
             }
-            Spacer(minLength: 8)
+
             Button {
                 Task { await refreshEnvironmentSnapshot() }
             } label: {
                 if isRefreshingEnv {
                     ProgressView().controlSize(.small)
                 } else {
-                    Label(usesChinese ? "刷新检测" : "Refresh", systemImage: "arrow.clockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
             }
-            .buttonStyle(MacIDEASecondaryButtonStyle())
+            .buttonStyle(MacIDEASecondaryButtonStyle(horizontalPadding: 12, height: 26, fontSize: 12))
             .disabled(isRefreshingEnv)
         }
     }
@@ -160,83 +159,86 @@ struct ProjectLanguageSettingsView: View {
     // MARK: - Section 1: SDK / Toolchain / Interpreter
 
     private var toolchainSection: some View {
-        card(toolchainSectionTitle) {
-            HStack(spacing: 8) {
-                TextField(executablePlaceholder, text: $executableDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-                    .onSubmit(saveExecutable)
-                    .accessibilityLabel("Project executable")
-                Button {
-                    if let url = model.chooseProjectExecutable(language: category.rawValue) {
-                        executableDraft = url.path
-                        saveExecutable()
-                    }
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .macideaIconButton()
-                .help(usesChinese ? "选择可执行文件" : "Choose executable")
+        MacIDEASettingsSection(toolchainSectionTitle) {
+            MacIDEASettingsFormRow("Executable") {
+                HStack(spacing: 8) {
+                    TextField(executablePlaceholder, text: $executableDraft)
+                        .macideaSettingsTextField()
+                        .font(.system(size: 12, design: .monospaced))
+                        .onSubmit(saveExecutable)
+                        .accessibilityLabel("Project executable")
 
-                if !candidates.isEmpty {
-                    Menu(usesChinese ? "已检测环境" : "Detected") {
-                        ForEach(candidates) { candidate in
-                            Button {
-                                executableDraft = candidate.executableURL.path
-                                saveExecutable()
-                            } label: {
-                                Text("\(candidate.source.displayName): \(candidate.executableURL.path)")
+                    Button {
+                        if let url = model.chooseProjectExecutable(language: category.rawValue) {
+                            executableDraft = url.path
+                            saveExecutable()
+                        }
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .macideaIconButton()
+                    .help("Choose executable")
+
+                    if !candidates.isEmpty {
+                        Menu("Detected") {
+                            ForEach(candidates) { candidate in
+                                Button {
+                                    executableDraft = candidate.executableURL.path
+                                    saveExecutable()
+                                } label: {
+                                    Text(verbatim: "\(candidate.source.displayName): \(candidate.executableURL.path)")
+                                }
                             }
                         }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .macideaPointer()
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                }
 
-                Button(usesChinese ? "应用" : "Apply", action: saveExecutable)
-                    .buttonStyle(MacIDEAPrimaryButtonStyle(
-                        backgroundColor: MacIDEATheme.settingsPrimaryAction,
-                        restingOpacity: 1
-                    ))
-                Button(usesChinese ? "自动检测" : "Auto-detect") {
-                    executableDraft = ""
-                    saveExecutable()
+                    Button("Apply", action: saveExecutable)
+                        .buttonStyle(MacIDEAPrimaryButtonStyle(
+                            backgroundColor: MacIDEATheme.settingsPrimaryAction,
+                            restingOpacity: 1
+                        ))
+                    Button("Auto-detect") {
+                        executableDraft = ""
+                        saveExecutable()
+                    }
+                    .buttonStyle(MacIDEASecondaryButtonStyle())
                 }
-                .buttonStyle(MacIDEASecondaryButtonStyle())
             }
 
             if let candidate = candidates.first {
-                HStack(spacing: 6) {
-                    Text(usesChinese ? "当前生效：" : "Effective:")
-                        .font(MacIDEATheme.smallFont)
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                    Text(candidate.executableURL.path)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(MacIDEATheme.primaryText)
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    Text(candidate.source.displayName)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(MacIDEATheme.raised))
+                MacIDEASettingsFormRow("Effective") {
+                    HStack(spacing: 8) {
+                        Text(verbatim: candidate.executableURL.path)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(verbatim: candidate.source.displayName)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(MacIDEATheme.raised))
+                    }
                 }
             } else {
-                Text(model.runtimeFeature.toolGuidance(command).message)
+                Text(verbatim: model.runtimeFeature.toolGuidance(command).message)
                     .font(MacIDEATheme.smallFont)
                     .foregroundStyle(MacIDEATheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if let errorMessage {
-                Text(errorMessage)
+                Text(verbatim: errorMessage)
                     .foregroundStyle(MacIDEATheme.error)
                     .font(MacIDEATheme.smallFont)
             } else if let statusMessage {
-                Text(statusMessage)
+                Text(verbatim: statusMessage)
                     .foregroundStyle(MacIDEATheme.accent)
                     .font(MacIDEATheme.smallFont)
             }
@@ -246,7 +248,7 @@ struct ProjectLanguageSettingsView: View {
     // MARK: - Section 2: Environment & Library Paths
 
     private var environmentPathsSection: some View {
-        card(usesChinese ? "环境变量与库路径" : "Environment & Library Paths") {
+        MacIDEASettingsSection("Environment & Library Paths") {
             switch category {
             case .go:
                 goEnvironmentBody
@@ -260,13 +262,13 @@ struct ProjectLanguageSettingsView: View {
 
             HStack(spacing: 8) {
                 Spacer()
-                Button(usesChinese ? "恢复自动检测" : "Reset Overrides") {
+                Button("Reset Overrides") {
                     resetEnvironmentOverrides()
                 }
                 .buttonStyle(MacIDEASecondaryButtonStyle())
                 .disabled(!hasAnyEnvOverride)
 
-                Button(usesChinese ? "保存环境配置" : "Save Environment") {
+                Button("Save Environment") {
                     saveEnvironmentOverrides()
                 }
                 .buttonStyle(MacIDEAPrimaryButtonStyle(
@@ -280,9 +282,10 @@ struct ProjectLanguageSettingsView: View {
     @ViewBuilder
     private var goEnvironmentBody: some View {
         readOnlyPathRow(
-            label: "GOROOT",
+            verbatimLabel: "GOROOT",
+            isMonospaced: true,
             value: goSnapshot?.goRoot,
-            missingText: usesChinese ? "未检测到 GOROOT" : "GOROOT not detected"
+            missingKey: "GOROOT not detected"
         )
         editableEnvRow(
             key: "GOPATH",
@@ -301,7 +304,7 @@ struct ProjectLanguageSettingsView: View {
         )
         editableEnvRow(
             key: "GOPRIVATE",
-            placeholder: goSnapshot?.goPrivate ?? (usesChinese ? "例如 git.corp.com/*" : "e.g. git.corp.com/*"),
+            placeholder: goSnapshot?.goPrivate ?? MacIDEASettingsLocalization.localizedString("e.g. git.corp.com/*"),
             supportsDirectoryPicker: false
         )
     }
@@ -309,16 +312,15 @@ struct ProjectLanguageSettingsView: View {
     @ViewBuilder
     private var rustEnvironmentBody: some View {
         readOnlyPathRow(
-            label: "Sysroot",
+            verbatimLabel: "Sysroot",
+            isMonospaced: false,
             value: rustSnapshot?.sysrootPath,
-            missingText: usesChinese ? "未检测到 rustc sysroot" : "rustc sysroot not detected"
+            missingKey: "rustc sysroot not detected"
         )
-        readOnlyPathRow(
-            label: usesChinese ? "标准库 (rust-src)" : "Standard Library",
+        readOnlyLocalizedPathRow(
+            label: "Standard Library",
             value: rustSnapshot?.stdLibURL?.path,
-            missingText: usesChinese
-                ? "未安装 rust-src（可运行 rustup component add rust-src 以在外部库中浏览标准库源码）"
-                : "rust-src not installed (run `rustup component add rust-src` to browse stdlib source)"
+            missingKey: "rust-src not installed (run `rustup component add rust-src` to browse stdlib source)"
         )
         editableEnvRow(
             key: "CARGO_HOME",
@@ -332,43 +334,53 @@ struct ProjectLanguageSettingsView: View {
         )
         editableEnvRow(
             key: "RUSTFLAGS",
-            placeholder: usesChinese ? "可选附加编译参数" : "Optional compiler flags",
+            placeholder: MacIDEASettingsLocalization.localizedString("Optional compiler flags"),
             supportsDirectoryPicker: false
         )
     }
 
     @ViewBuilder
     private var pythonEnvironmentBody: some View {
+        if pythonSnapshot?.isVirtualEnvironment == true {
+            readOnlyLocalizedPathRow(
+                label: "Virtual Env (prefix)",
+                value: pythonSnapshot?.prefixPath,
+                missingKey: "Python prefix not detected"
+            )
+        } else {
+            readOnlyPathRow(
+                verbatimLabel: "sys.prefix",
+                isMonospaced: true,
+                value: pythonSnapshot?.prefixPath,
+                missingKey: "Python prefix not detected"
+            )
+        }
         readOnlyPathRow(
-            label: pythonSnapshot?.isVirtualEnvironment == true
-                ? (usesChinese ? "虚拟环境 (prefix)" : "Virtual Env (prefix)")
-                : "sys.prefix",
-            value: pythonSnapshot?.prefixPath,
-            missingText: usesChinese ? "未检测到 Python 环境" : "Python prefix not detected"
-        )
-        readOnlyPathRow(
-            label: "stdlib",
+            verbatimLabel: "stdlib",
+            isMonospaced: true,
             value: pythonSnapshot?.stdLibURL?.path,
-            missingText: usesChinese ? "未检测到标准库路径" : "stdlib path not detected"
+            missingKey: "stdlib path not detected"
         )
         if let sitePackages = pythonSnapshot?.sitePackagesURLs, !sitePackages.isEmpty {
             ForEach(Array(sitePackages.enumerated()), id: \.offset) { index, url in
                 readOnlyPathRow(
-                    label: index == 0 ? "site-packages" : "site-packages #\(index + 1)",
+                    verbatimLabel: index == 0 ? "site-packages" : "site-packages #\(index + 1)",
+                    isMonospaced: true,
                     value: url.path,
-                    missingText: ""
+                    missingKey: ""
                 )
             }
         } else {
             readOnlyPathRow(
-                label: "site-packages",
+                verbatimLabel: "site-packages",
+                isMonospaced: true,
                 value: nil,
-                missingText: usesChinese ? "未检测到 site-packages 目录" : "site-packages directory not detected"
+                missingKey: "site-packages directory not detected"
             )
         }
         editableEnvRow(
             key: "PYTHONPATH",
-            placeholder: pythonSnapshot?.pythonPath ?? (usesChinese ? "额外模块搜索路径（以 : 分隔）" : "Extra module search paths (: separated)"),
+            placeholder: pythonSnapshot?.pythonPath ?? MacIDEASettingsLocalization.localizedString("Extra module search paths (: separated)"),
             supportsDirectoryPicker: true
         )
     }
@@ -379,32 +391,28 @@ struct ProjectLanguageSettingsView: View {
         let deps = activeDependencies
         let manifestURL = activeManifestURL
 
-        return card(usesChinese ? "项目依赖与外部库" : "Dependencies & External Libraries") {
+        return MacIDEASettingsSection(
+            "Dependencies & External Libraries",
+            subtitle: "Browse the full read-only SDK and dependency source tree under External Libraries in the Project sidebar."
+        ) {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(dependencySummaryTitle)
-                        .font(.system(size: 12.5, weight: .medium))
-                    Text(usesChinese
-                        ? "完整依赖树与只读源码浏览已同步至左侧 Project 侧边栏底部的「外部库 (External Libraries)」。"
-                        : "Browse the full read-only SDK and dependency source tree under External Libraries in the Project sidebar.")
-                        .font(MacIDEATheme.smallFont)
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                }
+                Text(verbatim: dependencySummaryTitle)
+                    .font(.system(size: 12.5, weight: .medium))
                 Spacer(minLength: 8)
                 if let manifestURL {
-                    Button(usesChinese ? "打开 \(manifestURL.lastPathComponent)" : "Open \(manifestURL.lastPathComponent)") {
+                    Button(MacIDEASettingsLocalization.format("Open %@", manifestURL.lastPathComponent)) {
                         model.openFile(manifestURL)
                     }
                     .buttonStyle(MacIDEASecondaryButtonStyle())
                 }
                 if category == .go && model.isGoAvailable {
-                    Button(usesChinese ? "打开 Go Tools" : "Open Go Tools") {
+                    Button("Open Go Tools") {
                         model.isGoVisible = true
                         if model.goProjectFeatureIfActive?.snapshot == nil { model.refreshGoProject() }
                     }
                     .buttonStyle(MacIDEASecondaryButtonStyle())
                 } else if category == .rust && model.isCargoAvailable {
-                    Button(usesChinese ? "打开 Cargo" : "Open Cargo") {
+                    Button("Open Cargo") {
                         model.isCargoVisible = true
                         if model.cargoProjectFeatureIfActive?.snapshot == nil { model.refreshCargoProject() }
                     }
@@ -420,7 +428,7 @@ struct ProjectLanguageSettingsView: View {
                             Image(systemName: dep.isDirect ? "shippingbox" : "shippingbox.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(dep.isDirect ? MacIDEATheme.accent : MacIDEATheme.tertiaryText)
-                            Text(dep.name)
+                            Text(verbatim: dep.name)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .lineLimit(1)
                             if !dep.isDirect {
@@ -432,7 +440,7 @@ struct ProjectLanguageSettingsView: View {
                                     .background(Capsule().fill(MacIDEATheme.raised))
                             }
                             Spacer(minLength: 6)
-                            Text(dep.displaySubtitle)
+                            Text(verbatim: dep.displaySubtitle)
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(MacIDEATheme.secondaryText)
                                 .lineLimit(1)
@@ -444,25 +452,29 @@ struct ProjectLanguageSettingsView: View {
                                         .font(.system(size: 11))
                                 }
                                 .macideaIconButton()
-                                .help(usesChinese ? "在 Finder 中显示缓存源码" : "Reveal cached source in Finder")
+                                .help("Reveal cached source in Finder")
                             }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         if index < preview.count - 1 {
-                            Divider()
+                            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
                         }
                     }
                 }
-                .background(RoundedRectangle(cornerRadius: 6).fill(MacIDEATheme.inputBackground.opacity(0.6)))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(MacIDEATheme.divider, lineWidth: 1))
+                .macideaRoundedControlBackground(MacIDEATheme.inputBackground.opacity(0.6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                        .stroke(MacIDEATheme.divider, lineWidth: 1)
+                }
 
                 if deps.count > 8 {
-                    Text(usesChinese
-                        ? "还有 \(deps.count - 8) 个依赖，请在左侧 Project → External Libraries 中展开查看源码。"
-                        : "\(deps.count - 8) more dependencies available under Project → External Libraries.")
-                        .font(MacIDEATheme.smallFont)
-                        .foregroundStyle(MacIDEATheme.secondaryText)
+                    Text(verbatim: MacIDEASettingsLocalization.format(
+                        "%d more dependencies available under Project → External Libraries.",
+                        deps.count - 8
+                    ))
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
                 }
             }
         }
@@ -471,19 +483,22 @@ struct ProjectLanguageSettingsView: View {
     // MARK: - Section 4: Precision LSP & Run Configurations
 
     private var lspAndRunSection: some View {
-        card(usesChinese ? "精确 LSP 与运行配置" : "Precision LSP & Run Configurations") {
+        MacIDEASettingsSection("Precision LSP & Run Configurations") {
             HStack(spacing: 10) {
                 MacIDEASettingsCheckbox(
                     isOn: Binding(
                         get: { !model.isLanguageServerDisabledInCurrentWorkspace(providerID: providerID) },
                         set: { model.setLanguageServerEnabled($0, providerID: providerID) }
                     ),
-                    title: LocalizedStringKey(usesChinese
-                        ? "在精确 LSP 模式下启用 \(category.rawValue) 语言服务器"
-                        : "Enable \(category.rawValue) language server in Precision LSP mode")
+                    title: LocalizedStringKey(
+                        MacIDEASettingsLocalization.format(
+                            "Enable %@ language server in Precision LSP mode",
+                            category.rawValue
+                        )
+                    )
                 )
                 Spacer(minLength: 8)
-                Button(usesChinese ? "编辑运行配置…" : "Edit Configurations…", action: editConfigurations)
+                Button("Edit Configurations…", action: editConfigurations)
                     .buttonStyle(MacIDEASecondaryButtonStyle())
             }
 
@@ -492,25 +507,21 @@ struct ProjectLanguageSettingsView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(MacIDEATheme.accent)
                 Text(model.isLightweightIntelligenceMode
-                    ? (usesChinese
-                        ? "当前窗口处于轻量模式（零 LSP 进程）。点击右侧按钮可按需开启精确 LSP。"
-                        : "This window is in Lightweight Mode (zero LSP processes). Enable Precision LSP on demand when needed.")
-                    : (usesChinese
-                        ? "当前窗口已启用精确 LSP 模式。"
-                        : "Precision LSP mode is active for this window."))
+                     ? LocalizedStringKey("This window is in Lightweight Mode (zero LSP processes). Enable Precision LSP on demand when needed.")
+                     : LocalizedStringKey("Precision LSP mode is active for this window."))
                     .font(MacIDEATheme.smallFont)
                     .foregroundStyle(MacIDEATheme.secondaryText)
                 Spacer(minLength: 8)
                 Button(model.isLightweightIntelligenceMode
-                    ? (usesChinese ? "开启精确 LSP" : "Enable Precision LSP")
-                    : (usesChinese ? "切回轻量模式" : "Switch to Lightweight")) {
+                       ? LocalizedStringKey("Enable Precision LSP")
+                       : LocalizedStringKey("Switch to Lightweight")) {
                     model.toggleSessionLanguageIntelligenceMode()
                 }
                 .buttonStyle(MacIDEASecondaryButtonStyle())
             }
 
             DisclosureGroup(
-                usesChinese ? "语言服务器可执行文件与安装" : "Language Server Executable & Installation",
+                "Language Server Executable & Installation",
                 isExpanded: $showLSPSetupDetails
             ) {
                 if let tools = model.languageServerToolsIfActive {
@@ -524,16 +535,19 @@ struct ProjectLanguageSettingsView: View {
                         configurationChanged: model.languageServerToolConfigurationDidChange,
                         isEmbedded: true
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(MacIDEATheme.divider, lineWidth: 1))
+                    .macideaRoundedControlBackground(MacIDEATheme.settingsSurface)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                            .stroke(MacIDEATheme.divider, lineWidth: 1)
+                    }
                     .padding(.top, 8)
                 } else {
-                    ProgressView(usesChinese ? "正在加载语言服务设置…" : "Loading language settings…")
+                    ProgressView("Loading language settings…")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                 }
             }
-            .font(.system(size: 12, weight: .medium))
+            .font(.system(size: 12.5, weight: .medium))
         }
     }
 
@@ -564,19 +578,15 @@ struct ProjectLanguageSettingsView: View {
             let directive = goSnapshot?.goDirective.map { " · go \($0)" } ?? ""
             let direct = goSnapshot?.directDependencies.count ?? 0
             let total = goSnapshot?.dependencies.count ?? 0
-            return usesChinese
-                ? "\(mod)\(directive)（直接依赖 \(direct) / 总计 \(total)）"
-                : "\(mod)\(directive) (\(direct) direct / \(total) total)"
+            return MacIDEASettingsLocalization.format("%@%@ (%d direct / %d total)", mod, directive, direct, total)
         case .rust:
             let crate = rustSnapshot?.crateName ?? "Cargo.toml"
             let count = rustSnapshot?.dependencies.count ?? 0
-            return usesChinese ? "\(crate)（\(count) 个依赖 crate）" : "\(crate) (\(count) dependencies)"
+            return MacIDEASettingsLocalization.format("%@ (%d dependencies)", crate, count)
         case .python:
             let count = pythonSnapshot?.dependencies.count ?? 0
             let spCount = pythonSnapshot?.sitePackagesURLs.count ?? 0
-            return usesChinese
-                ? "声明依赖 \(count) 项 · \(spCount) 个 site-packages 目录"
-                : "\(count) declared dependencies · \(spCount) site-packages locations"
+            return MacIDEASettingsLocalization.format("%d declared dependencies · %d site-packages locations", count, spCount)
         default:
             return ""
         }
@@ -588,35 +598,32 @@ struct ProjectLanguageSettingsView: View {
         }
     }
 
-    private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
-            }
-            content()
+    private func readOnlyPathRow(
+        verbatimLabel: String,
+        isMonospaced: Bool,
+        value: String?,
+        missingKey: LocalizedStringKey
+    ) -> some View {
+        MacIDEASettingsFormRow(verbatimLabel: verbatimLabel, isMonospaced: isMonospaced) {
+            readOnlyPathValue(value: value, missingKey: missingKey)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.cornerRadius)
-                .fill(MacIDEATheme.settingsSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.cornerRadius)
-                .stroke(MacIDEATheme.divider, lineWidth: 1)
-        )
     }
 
-    private func readOnlyPathRow(label: String, value: String?, missingText: String) -> some View {
+    private func readOnlyLocalizedPathRow(
+        label: LocalizedStringKey,
+        value: String?,
+        missingKey: LocalizedStringKey
+    ) -> some View {
+        MacIDEASettingsFormRow(label) {
+            readOnlyPathValue(value: value, missingKey: missingKey)
+        }
+    }
+
+    @ViewBuilder
+    private func readOnlyPathValue(value: String?, missingKey: LocalizedStringKey) -> some View {
         HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(MacIDEATheme.secondaryText)
-                .frame(width: 130, alignment: .trailing)
             if let value, !value.isEmpty {
-                Text(value)
+                Text(verbatim: value)
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(MacIDEATheme.primaryText)
                     .lineLimit(1)
@@ -631,7 +638,7 @@ struct ProjectLanguageSettingsView: View {
                         .font(.system(size: 11))
                 }
                 .macideaIconButton()
-                .help(usesChinese ? "复制路径" : "Copy path")
+                .help("Copy path")
                 Button {
                     model.revealProjectItemInFinder(URL(fileURLWithPath: value))
                 } label: {
@@ -639,16 +646,14 @@ struct ProjectLanguageSettingsView: View {
                         .font(.system(size: 11))
                 }
                 .macideaIconButton()
-                .help(usesChinese ? "在 Finder 中显示" : "Reveal in Finder")
+                .help("Reveal in Finder")
             } else {
-                Text(missingText)
+                Text(missingKey)
                     .font(MacIDEATheme.smallFont)
                     .foregroundStyle(MacIDEATheme.tertiaryText)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
             }
         }
-        .frame(minHeight: 24)
     }
 
     private func editableEnvRow(
@@ -656,32 +661,30 @@ struct ProjectLanguageSettingsView: View {
         placeholder: String,
         supportsDirectoryPicker: Bool
     ) -> some View {
-        HStack(spacing: 8) {
-            Text(key)
+        MacIDEASettingsFormRow(verbatimLabel: key, isMonospaced: true) {
+            HStack(spacing: 8) {
+                TextField(placeholder, text: Binding(
+                    get: { envDrafts[key] ?? "" },
+                    set: { envDrafts[key] = $0 }
+                ))
+                .macideaSettingsTextField()
                 .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(MacIDEATheme.secondaryText)
-                .frame(width: 130, alignment: .trailing)
-            TextField(placeholder, text: Binding(
-                get: { envDrafts[key] ?? "" },
-                set: { envDrafts[key] = $0 }
-            ))
-            .textFieldStyle(.roundedBorder)
-            .font(.system(size: 12, design: .monospaced))
-            .onSubmit(saveEnvironmentOverrides)
+                .onSubmit(saveEnvironmentOverrides)
 
-            if supportsDirectoryPicker {
-                Button {
-                    if let dir = model.chooseProjectDirectory(title: usesChinese ? "选择 \(key) 目录" : "Choose \(key) Directory") {
-                        envDrafts[key] = dir.path
+                if supportsDirectoryPicker {
+                    Button {
+                        let promptTitle = MacIDEASettingsLocalization.format("Choose %@ Directory", key)
+                        if let dir = model.chooseProjectDirectory(title: promptTitle) {
+                            envDrafts[key] = dir.path
+                        }
+                    } label: {
+                        Image(systemName: "folder")
                     }
-                } label: {
-                    Image(systemName: "folder")
+                    .macideaIconButton()
+                    .help("Choose directory")
                 }
-                .macideaIconButton()
-                .help(usesChinese ? "选择目录" : "Choose directory")
             }
         }
-        .frame(minHeight: 26)
     }
 
     private func loadDrafts() {
@@ -701,7 +704,7 @@ struct ProjectLanguageSettingsView: View {
             if command == "go" { model.goToolchainDidChange() }
             executableDraft = model.runtimeFeature.customExecutablePath(for: command) ?? ""
             errorMessage = nil
-            statusMessage = usesChinese ? "已保存项目工具链设置。" : "Saved project toolchain setting."
+            statusMessage = MacIDEASettingsLocalization.localizedString("Saved project toolchain setting.")
             Task { await refreshEnvironmentSnapshot() }
         } catch {
             errorMessage = error.localizedDescription
@@ -716,7 +719,7 @@ struct ProjectLanguageSettingsView: View {
             }
             if category == .go { model.goToolchainDidChange() }
             errorMessage = nil
-            statusMessage = usesChinese ? "已保存项目环境变量配置。" : "Saved project environment overrides."
+            statusMessage = MacIDEASettingsLocalization.localizedString("Saved project environment overrides.")
             Task { await refreshEnvironmentSnapshot() }
         } catch {
             errorMessage = error.localizedDescription
@@ -732,7 +735,7 @@ struct ProjectLanguageSettingsView: View {
             }
             if category == .go { model.goToolchainDidChange() }
             errorMessage = nil
-            statusMessage = usesChinese ? "已恢复为自动检测环境。" : "Reset environment overrides to auto-detect."
+            statusMessage = MacIDEASettingsLocalization.localizedString("Reset environment overrides to auto-detect.")
             Task { await refreshEnvironmentSnapshot() }
         } catch {
             errorMessage = error.localizedDescription

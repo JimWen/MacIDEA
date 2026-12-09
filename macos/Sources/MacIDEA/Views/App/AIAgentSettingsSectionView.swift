@@ -1,247 +1,267 @@
 import MacIDEACoreContracts
 import SwiftUI
 
-/// T3-Code-aligned AI Agent configuration section inside Settings → AI & Commit.
+/// T3-Code-aligned AI Agent & MCP configuration sections inside Settings → Tools → AI Agent & MCP.
 struct AIAgentSettingsSectionView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var settings: AppSettings
+    var onOpenAIProviders: (() -> Void)? = nil
     @State private var newMCPName = ""
     @State private var newMCPTransport: AIAgentMCPTransport = .stdio
     @State private var newMCPCommandOrURL = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionGroup("AI Agent Harness") {
-                Text("Run Antigravity CLI (ACP), Codex CLI, Claude Code CLI, or a Direct HTTP API provider directly in MacIDEA's right sidebar with multi-thread history, diff review, checkpoints, and isolated Git worktrees.")
-                    .font(MacIDEATheme.smallFont)
-                    .foregroundStyle(MacIDEATheme.secondaryText)
+        VStack(alignment: .leading, spacing: MacIDEASettingsLayout.sectionSpacing) {
+            MacIDEASettingsSection(
+                "AI Agent Harness",
+                subtitle: "Run Antigravity CLI (ACP), Codex CLI, Claude Code CLI, or a Direct HTTP API provider directly in MacIDEA's right sidebar with multi-thread history, diff review, checkpoints, and isolated Git worktrees."
+            ) {
+                Group {
+                    MacIDEASettingsFormRow("Default backend") {
+                        MacIDEASettingsSelect(
+                            selection: $settings.aiAgent.defaultBackend,
+                            options: AIAgentBackendKind.allCases,
+                            width: 240,
+                            accessibilityLabel: "Default backend",
+                            title: \AIAgentBackendKind.title
+                        )
+                    }
 
-                settingsRow("Default backend") {
-                    MacIDEASettingsSelect(
-                        selection: $settings.aiAgent.defaultBackend,
-                        options: AIAgentBackendKind.allCases,
-                        width: 220,
-                        accessibilityLabel: "Default backend",
-                        title: \AIAgentBackendKind.title
-                    )
-                }
-
-                settingsRow("Permission mode") {
-                    MacIDEASettingsSelect(
-                        selection: $settings.aiAgent.defaultPermissionMode,
-                        options: AIAgentPermissionMode.allCases,
-                        width: 220,
-                        accessibilityLabel: "Permission mode",
-                        title: \AIAgentPermissionMode.title
-                    )
-                }
-
-                Text(settings.aiAgent.defaultPermissionMode.summary)
-                    .font(MacIDEATheme.smallFont)
-                    .foregroundStyle(
-                        settings.aiAgent.defaultPermissionMode == .fullAuto
+                    MacIDEASettingsFormRow(
+                        "Permission mode",
+                        helpText: LocalizedStringKey(settings.aiAgent.defaultPermissionMode.summary),
+                        helpColor: settings.aiAgent.defaultPermissionMode == .fullAuto
                             ? MacIDEATheme.warning
                             : MacIDEATheme.secondaryText
-                    )
-                    .padding(.leading, 182)
-
-                settingsRow("Reasoning effort") {
-                    MacIDEASettingsSelect(
-                        selection: $settings.aiAgent.defaultReasoningEffort,
-                        options: AIAgentReasoningEffort.allCases,
-                        width: 220,
-                        accessibilityLabel: "Agent reasoning effort",
-                        title: \AIAgentReasoningEffort.title
-                    )
-                }
-
-                settingsRow("Antigravity CLI path") {
-                    HStack(spacing: 6) {
-                        TextField("Auto-detect (`agy` on PATH / ~/.local/bin)", text: $settings.aiAgent.antigravityCLIPath)
-                            .macideaSettingsTextField()
-                        Button("Choose…") {
-                            if let url = model.platformUI.chooseFile(title: "Choose Antigravity CLI (agy)", prompt: "Choose") {
-                                settings.aiAgent.antigravityCLIPath = url.path
-                            }
-                        }
-                        .buttonStyle(MacIDEASecondaryButtonStyle())
-                    }
-                }
-
-                settingsRow("Default Antigravity model") {
-                    HStack(spacing: 6) {
-                        TextField("e.g. gemini-4-neon (blank uses agy default)", text: $settings.aiAgent.defaultAntigravityModel)
-                            .macideaSettingsTextField()
-                        modelFamilyPickerMenu(
-                            backend: .antigravityCLI,
-                            selection: $settings.aiAgent.defaultAntigravityModel
+                    ) {
+                        MacIDEASettingsSelect(
+                            selection: $settings.aiAgent.defaultPermissionMode,
+                            options: AIAgentPermissionMode.allCases,
+                            width: 240,
+                            accessibilityLabel: "Permission mode",
+                            title: \AIAgentPermissionMode.title
                         )
                     }
-                }
 
-                settingsRow("Codex CLI path") {
-                    HStack(spacing: 6) {
-                        TextField("Auto-detect (`codex` on PATH)", text: $settings.aiAgent.codexCLIPath)
-                            .macideaSettingsTextField()
-                        Button("Choose…") {
-                            if let url = model.platformUI.chooseFile(title: "Choose Codex CLI", prompt: "Choose") {
-                                settings.aiAgent.codexCLIPath = url.path
-                            }
-                        }
-                        .buttonStyle(MacIDEASecondaryButtonStyle())
-                    }
-                }
-
-                settingsRow("Default Codex model") {
-                    HStack(spacing: 6) {
-                        TextField("Leave blank to use ~/.codex/config.toml default", text: $settings.aiAgent.defaultCodexModel)
-                            .macideaSettingsTextField()
-                        modelFamilyPickerMenu(
-                            backend: .codexCLI,
-                            selection: $settings.aiAgent.defaultCodexModel
+                    MacIDEASettingsFormRow("Reasoning effort") {
+                        MacIDEASettingsSelect(
+                            selection: $settings.aiAgent.defaultReasoningEffort,
+                            options: AIAgentReasoningEffort.allCases,
+                            width: 240,
+                            accessibilityLabel: "Agent reasoning effort",
+                            title: \AIAgentReasoningEffort.title
                         )
                     }
-                }
 
-                settingsRow("Claude CLI path") {
-                    HStack(spacing: 6) {
-                        TextField("Auto-detect (`claude` on PATH)", text: $settings.aiAgent.claudeCLIPath)
-                            .macideaSettingsTextField()
-                        Button("Choose…") {
-                            if let url = model.platformUI.chooseFile(title: "Choose Claude CLI", prompt: "Choose") {
-                                settings.aiAgent.claudeCLIPath = url.path
-                            }
-                        }
-                        .buttonStyle(MacIDEASecondaryButtonStyle())
-                    }
-                }
-
-                settingsRow("Default Claude model") {
-                    HStack(spacing: 6) {
-                        TextField("e.g. sonnet, opus (blank uses Claude default)", text: $settings.aiAgent.defaultClaudeModel)
-                            .macideaSettingsTextField()
-                        modelFamilyPickerMenu(
-                            backend: .claudeCLI,
-                            selection: $settings.aiAgent.defaultClaudeModel
-                        )
-                    }
-                }
-
-                if let activeProvider = settings.commitMessageAI.activeProvider {
-                    HStack(spacing: 8) {
-                        Image(systemName: "network")
-                            .foregroundStyle(MacIDEATheme.accent)
-                        Text("Direct API profile:")
-                            .font(MacIDEATheme.smallFont)
-                            .foregroundStyle(MacIDEATheme.secondaryText)
-                        Text("\(activeProvider.name) · \(activeProvider.model)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(MacIDEATheme.primaryText)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(MacIDEATheme.inputBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                } else {
-                    Text("Configure an AI provider profile below to enable Direct API streaming mode and AI commit message generation.")
-                        .font(MacIDEATheme.smallFont)
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                }
-
-                if let feature = model.aiAgentFeatureIfActive, !feature.detectedCLIs.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(feature.detectedCLIs) { item in
-                            HStack(spacing: 8) {
-                                Image(systemName: item.isAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(item.isAvailable ? MacIDEATheme.success : MacIDEATheme.warning)
-                                Text(item.backend.title)
-                                    .font(.system(size: 12, weight: .medium))
-                                Text(item.statusDetail)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(MacIDEATheme.secondaryText)
-                                    .lineLimit(1)
-                                Spacer()
-                                if let path = item.executablePath {
-                                    Text(path)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(MacIDEATheme.tertiaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                    MacIDEASettingsFormRow("Antigravity CLI path") {
+                        HStack(spacing: 8) {
+                            TextField("Auto-detect (`agy` on PATH / ~/.local/bin)", text: $settings.aiAgent.antigravityCLIPath)
+                                .macideaSettingsTextField()
+                            Button("Choose…") {
+                                if let url = model.platformUI.chooseFile(title: "Choose Antigravity CLI (agy)", prompt: "Choose") {
+                                    settings.aiAgent.antigravityCLIPath = url.path
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(MacIDEATheme.inputBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .buttonStyle(MacIDEASecondaryButtonStyle())
+                        }
+                    }
+
+                    MacIDEASettingsFormRow("Default Antigravity model") {
+                        HStack(spacing: 8) {
+                            TextField("e.g. gemini-4-neon (blank uses agy default)", text: $settings.aiAgent.defaultAntigravityModel)
+                                .macideaSettingsTextField()
+                            modelFamilyPickerMenu(
+                                backend: .antigravityCLI,
+                                selection: $settings.aiAgent.defaultAntigravityModel
+                            )
+                        }
+                    }
+
+                    MacIDEASettingsFormRow("Codex CLI path") {
+                        HStack(spacing: 8) {
+                            TextField("Auto-detect (`codex` on PATH)", text: $settings.aiAgent.codexCLIPath)
+                                .macideaSettingsTextField()
+                            Button("Choose…") {
+                                if let url = model.platformUI.chooseFile(title: "Choose Codex CLI", prompt: "Choose") {
+                                    settings.aiAgent.codexCLIPath = url.path
+                                }
+                            }
+                            .buttonStyle(MacIDEASecondaryButtonStyle())
+                        }
+                    }
+
+                    MacIDEASettingsFormRow("Default Codex model") {
+                        HStack(spacing: 8) {
+                            TextField("Leave blank to use ~/.codex/config.toml default", text: $settings.aiAgent.defaultCodexModel)
+                                .macideaSettingsTextField()
+                            modelFamilyPickerMenu(
+                                backend: .codexCLI,
+                                selection: $settings.aiAgent.defaultCodexModel
+                            )
+                        }
+                    }
+
+                    MacIDEASettingsFormRow("Claude CLI path") {
+                        HStack(spacing: 8) {
+                            TextField("Auto-detect (`claude` on PATH)", text: $settings.aiAgent.claudeCLIPath)
+                                .macideaSettingsTextField()
+                            Button("Choose…") {
+                                if let url = model.platformUI.chooseFile(title: "Choose Claude CLI", prompt: "Choose") {
+                                    settings.aiAgent.claudeCLIPath = url.path
+                                }
+                            }
+                            .buttonStyle(MacIDEASecondaryButtonStyle())
+                        }
+                    }
+
+                    MacIDEASettingsFormRow("Default Claude model") {
+                        HStack(spacing: 8) {
+                            TextField("e.g. sonnet, opus (blank uses Claude default)", text: $settings.aiAgent.defaultClaudeModel)
+                                .macideaSettingsTextField()
+                            modelFamilyPickerMenu(
+                                backend: .claudeCLI,
+                                selection: $settings.aiAgent.defaultClaudeModel
+                            )
                         }
                     }
                 }
 
-                HStack(spacing: 8) {
-                    Button {
-                        Task {
-                            if let feature = await model.activateAIAgentModule() {
-                                await feature.refreshCLIDetection()
+                Group {
+                    if let activeProvider = settings.commitMessageAI.activeProvider {
+                        HStack(spacing: 8) {
+                            Image(systemName: "network")
+                                .foregroundStyle(MacIDEATheme.accent)
+                            Text("Direct API profile:")
+                                .font(MacIDEATheme.smallFont)
+                                .foregroundStyle(MacIDEATheme.secondaryText)
+                            Text(verbatim: "\(activeProvider.name) · \(activeProvider.model)")
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(MacIDEATheme.primaryText)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            if let onOpenAIProviders {
+                                Button("Configure…", action: onOpenAIProviders)
+                                    .buttonStyle(.link)
+                                    .font(MacIDEATheme.smallFont)
+                                    .macideaPointer()
                             }
                         }
-                    } label: {
-                        Label("Detect Agent CLIs", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(MacIDEASecondaryButtonStyle())
-
-                    if model.isAIAgentAvailable {
-                        Button("Open AI Agent Panel") {
-                            if !model.isAIAgentVisible {
-                                model.toggleAIAgent()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .macideaRoundedControlBackground(MacIDEATheme.inputBackground)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                                .stroke(MacIDEATheme.divider, lineWidth: 1)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Text("Configure an AI provider profile under Tools › AI Providers & Commit to enable Direct API streaming mode and AI commit message generation.")
+                                .font(MacIDEATheme.smallFont)
+                                .foregroundStyle(MacIDEATheme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            if let onOpenAIProviders {
+                                Button("Configure…", action: onOpenAIProviders)
+                                    .buttonStyle(.link)
+                                    .font(MacIDEATheme.smallFont)
+                                    .macideaPointer()
                             }
+                        }
+                    }
+
+                    if let feature = model.aiAgentFeatureIfActive, !feature.detectedCLIs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(feature.detectedCLIs) { item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.isAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(item.isAvailable ? MacIDEATheme.success : MacIDEATheme.warning)
+                                    Text(item.backend.title)
+                                        .font(.system(size: 12, weight: .medium))
+                                    Text(verbatim: item.statusDetail)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(MacIDEATheme.secondaryText)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    if let path = item.executablePath {
+                                        Text(verbatim: path)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(MacIDEATheme.tertiaryText)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .macideaRoundedControlBackground(MacIDEATheme.inputBackground)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                                        .stroke(MacIDEATheme.divider, lineWidth: 1)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task {
+                                if let feature = await model.activateAIAgentModule() {
+                                    await feature.refreshCLIDetection()
+                                }
+                            }
+                        } label: {
+                            Label("Detect Agent CLIs", systemImage: "arrow.clockwise")
                         }
                         .buttonStyle(MacIDEASecondaryButtonStyle())
+
+                        if model.isAIAgentAvailable {
+                            Button("Open AI Agent Panel") {
+                                if !model.isAIAgentVisible {
+                                    model.toggleAIAgent()
+                                }
+                            }
+                            .buttonStyle(MacIDEASecondaryButtonStyle())
+                        }
+                    }
+
+                    MacIDEASettingsCheckbox(
+                        isOn: $settings.aiAgent.preferIsolatedWorktree,
+                        title: "Prefer isolated Git worktrees for new agent tasks"
+                    )
+                    MacIDEASettingsCheckbox(
+                        isOn: $settings.aiAgent.autoOpenDiffOnChanges,
+                        title: "Automatically open Diff Review when a turn modifies files"
+                    )
+                    MacIDEASettingsCheckbox(
+                        isOn: $settings.aiAgent.includeActiveFileContextByDefault,
+                        title: "Suggest attaching active editor file/selection in composer"
+                    )
+
+                    MacIDEASettingsFormRow("Custom agent instructions") {
+                        TextEditor(text: $settings.aiAgent.customSystemInstructions)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(height: 68)
+                            .padding(5)
+                            .macideaRoundedControlBackground(MacIDEATheme.inputBackground)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                                    .stroke(MacIDEATheme.inputBorder, lineWidth: 1)
+                            }
                     }
                 }
-
-                Divider().padding(.vertical, 2)
-
-                MacIDEASettingsCheckbox(
-                    isOn: $settings.aiAgent.preferIsolatedWorktree,
-                    title: "Prefer isolated Git worktrees for new agent tasks"
-                )
-                MacIDEASettingsCheckbox(
-                    isOn: $settings.aiAgent.autoOpenDiffOnChanges,
-                    title: "Automatically open Diff Review when a turn modifies files"
-                )
-                MacIDEASettingsCheckbox(
-                    isOn: $settings.aiAgent.includeActiveFileContextByDefault,
-                    title: "Suggest attaching active editor file/selection in composer"
-                )
-
-                Text("Custom agent instructions")
-                    .font(.system(size: 11.5, weight: .medium))
-                TextEditor(text: $settings.aiAgent.customSystemInstructions)
-                    .font(.system(size: 12, design: .monospaced))
-                    .frame(height: 68)
-                    .padding(5)
-                    .macideaRoundedControlBackground(MacIDEATheme.inputBackground)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
-                            .stroke(MacIDEATheme.inputBorder, lineWidth: 1)
-                    }
             }
 
-            sectionGroup("Inline AI & Ghost Text") {
-                Text("Use ⌘K in any editable buffer for streaming inline diff edits backed by transactional Undo/Redo. Inline Ghost Text is opt-in (off by default) for zero idle network or CPU overhead.")
-                    .font(MacIDEATheme.smallFont)
-                    .foregroundStyle(MacIDEATheme.secondaryText)
-
+            MacIDEASettingsSection(
+                "Inline AI & Ghost Text",
+                subtitle: "Use ⌘K in any editable buffer for streaming inline diff edits backed by transactional Undo/Redo. Inline Ghost Text is opt-in (off by default) for zero idle network or CPU overhead."
+            ) {
                 MacIDEASettingsCheckbox(
                     isOn: $settings.aiAgent.inlineGhostTextEnabled,
                     title: "Enable opt-in non-blocking inline Ghost Text suggestions (Tab accepts, Esc dismisses)"
                 )
 
                 if settings.aiAgent.inlineGhostTextEnabled {
-                    settingsRow("Ghost Text debounce") {
-                        HStack(spacing: 8) {
+                    MacIDEASettingsFormRow("Ghost Text debounce") {
+                        HStack(spacing: 10) {
                             Slider(
                                 value: Binding(
                                     get: { Double(settings.aiAgent.inlineGhostTextDebounceMs) },
@@ -254,13 +274,14 @@ struct AIAgentSettingsSectionView: View {
                             Text(verbatim: "\(settings.aiAgent.inlineGhostTextDebounceMs) ms")
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundStyle(MacIDEATheme.secondaryText)
+                                .monospacedDigit()
                                 .frame(width: 56, alignment: .trailing)
                         }
                     }
                 }
             }
 
-            sectionGroup("MCP Server & External MCP Clients") {
+            MacIDEASettingsSection("MCP Server & External MCP Clients") {
                 MacIDEASettingsCheckbox(
                     isOn: $settings.aiAgent.ideMCPServerEnabled,
                     title: "Expose loopback read-only IDE MCP Server (127.0.0.1 + 256-bit Bearer nonce)"
@@ -283,13 +304,17 @@ struct AIAgentSettingsSectionView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(MacIDEATheme.inputBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .macideaRoundedControlBackground(MacIDEATheme.inputBackground)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                            .stroke(MacIDEATheme.divider, lineWidth: 1)
+                    }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Configured external MCP servers")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MacIDEATheme.secondaryText)
 
                     if settings.aiAgent.mcpServers.isEmpty {
                         Text("No external MCP servers configured.")
@@ -327,21 +352,24 @@ struct AIAgentSettingsSectionView: View {
                                 .macideaPointer()
                                 .help("Remove MCP server")
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(MacIDEATheme.inputBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .macideaRoundedControlBackground(MacIDEATheme.inputBackground)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                                    .stroke(MacIDEATheme.divider, lineWidth: 1)
+                            }
                         }
                     }
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         TextField("Server name", text: $newMCPName)
                             .macideaSettingsTextField()
-                            .frame(width: 120)
+                            .frame(width: 128)
                         MacIDEASettingsSelect(
                             selection: $newMCPTransport,
                             options: AIAgentMCPTransport.allCases,
-                            width: 96,
+                            width: 108,
                             accessibilityLabel: "MCP transport",
                             title: \AIAgentMCPTransport.title
                         )
@@ -406,21 +434,6 @@ struct AIAgentSettingsSectionView: View {
         newMCPCommandOrURL = ""
     }
 
-    private func sectionGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(LocalizedStringKey(title))
-                    .font(.system(size: 13, weight: .medium))
-                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
-            }
-            content()
-        }
-        .font(.system(size: 13))
-        .foregroundStyle(MacIDEATheme.primaryText)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func autoProbeCLIsIfNeeded() async {
         guard model.isAIAgentAvailable else { return }
         if let feature = model.aiAgentFeatureIfActive {
@@ -458,10 +471,10 @@ struct AIAgentSettingsSectionView: View {
             }
         } label: {
             Text("Presets")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(MacIDEATheme.primaryText)
-                .padding(.horizontal, 10)
-                .frame(height: 28)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
                 .background(MacIDEATheme.raised.opacity(0.75))
                 .clipShape(RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius))
                 .overlay {
@@ -472,15 +485,5 @@ struct AIAgentSettingsSectionView: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .macideaPointer()
-    }
-
-    private func settingsRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 12) {
-            Text(LocalizedStringKey(title))
-                .frame(width: 170, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
-        }
-        .frame(minHeight: 28)
     }
 }

@@ -5,79 +5,111 @@ struct TerminalInteractionSettingsView: View {
     @ObservedObject var settings: AppSettings
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            section("History") {
-                row("Scrollback lines") {
-                    Stepper(value: $settings.terminalDisplayConfiguration.scrollback,
-                            in: TerminalDisplayConfiguration.scrollbackRange, step: 500) {
-                        TextField("Terminal history lines", value: $settings.terminalDisplayConfiguration.scrollback, format: .number)
-                            .textFieldStyle(.roundedBorder).frame(width: 100)
-                            .accessibilityLabel("Terminal history lines")
-                    }.fixedSize()
-                }
-                hint("Reducing history removes older lines and clears the selection. Zero keeps no history.")
-            }
-            section("Cursor") {
-                row("Cursor shape") {
-                    MacIDEASettingsSelect(selection: $settings.terminalDisplayConfiguration.cursorShape,
-                                        options: TerminalDisplayConfiguration.CursorShape.allCases, width: 180,
-                                        accessibilityLabel: "Terminal cursor shape", title: \.title)
-                }
-                MacIDEASettingsCheckbox(isOn: $settings.terminalDisplayConfiguration.cursorBlink, title: "Blink cursor")
-                hint("Terminal applications can override the cursor style while running.")
-            }
-            section("Input and scrolling") {
-                MacIDEASettingsCheckbox(isOn: $settings.terminalDisplayConfiguration.optionAsMeta, title: "Use Option as Meta")
-                row("Scroll sensitivity") {
-                    Stepper(value: $settings.terminalDisplayConfiguration.scrollSensitivity,
-                            in: TerminalDisplayConfiguration.scrollSensitivityRange, step: 0.05) {
-                        TextField("Terminal scroll sensitivity", value: $settings.terminalDisplayConfiguration.scrollSensitivity,
-                                  format: .number.precision(.fractionLength(0...2)))
-                            .textFieldStyle(.roundedBorder).frame(width: 100)
-                            .accessibilityLabel("Terminal scroll sensitivity")
-                    }.fixedSize()
+        VStack(alignment: .leading, spacing: MacIDEASettingsLayout.sectionSpacing) {
+            MacIDEASettingsSection("History") {
+                MacIDEASettingsFormRow(
+                    "Scrollback lines",
+                    helpText: "Reducing history removes older lines and clears the selection. Zero keeps no history."
+                ) {
+                    MacIDEASettingsStepper(
+                        value: $settings.terminalDisplayConfiguration.scrollback,
+                        in: TerminalDisplayConfiguration.scrollbackRange,
+                        step: 500,
+                        width: 156,
+                        accessibilityLabel: "Terminal history lines",
+                        title: { "\($0)" }
+                    )
                 }
             }
-            section("Selection and links") {
-                MacIDEASettingsCheckbox(isOn: $settings.terminalDisplayConfiguration.copyOnSelect, title: "Copy on selection")
-                MacIDEASettingsCheckbox(isOn: $settings.terminalDisplayConfiguration.keepSelectionOnCopy, title: "Keep selection after manual copy")
-                hint("Copy on selection keeps the selection. Applications that capture the mouse handle their own clicks.")
-                row("Detect links") {
-                    MacIDEASettingsSelect(selection: $settings.terminalDisplayConfiguration.linkDetection,
-                                        options: TerminalDisplayConfiguration.LinkDetection.allCases, width: 220,
-                                        accessibilityLabel: "Terminal link detection", title: \.title)
+
+            MacIDEASettingsSection("Cursor") {
+                MacIDEASettingsFormRow(
+                    "Cursor shape",
+                    helpText: "Terminal applications can override the cursor style while running."
+                ) {
+                    MacIDEASettingsSelect(
+                        selection: $settings.terminalDisplayConfiguration.cursorShape,
+                        options: TerminalDisplayConfiguration.CursorShape.allCases,
+                        width: 180,
+                        accessibilityLabel: "Terminal cursor shape",
+                        title: \.title
+                    )
                 }
-                row("Open links with") {
-                    MacIDEASettingsSelect(selection: $settings.terminalDisplayConfiguration.linkModifier,
-                                        options: TerminalDisplayConfiguration.LinkModifier.allCases, width: 220,
-                                        accessibilityLabel: "Terminal link modifier", title: \.title)
-                        .disabled(settings.terminalDisplayConfiguration.linkDetection == .disabled)
+
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.terminalDisplayConfiguration.cursorBlink,
+                    title: "Blink cursor"
+                )
+            }
+
+            MacIDEASettingsSection("Input and scrolling") {
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.terminalDisplayConfiguration.optionAsMeta,
+                    title: "Use Option as Meta"
+                )
+
+                MacIDEASettingsFormRow("Scroll sensitivity") {
+                    MacIDEASettingsStepper(
+                        value: scrollSensitivityBinding,
+                        in: TerminalDisplayConfiguration.scrollSensitivityRange,
+                        step: 0.05,
+                        width: 136,
+                        accessibilityLabel: "Terminal scroll sensitivity",
+                        title: { String(format: "%.2f", $0) }
+                    )
                 }
-                hint("Drag or double-click to select link text. Command-click opens immediately.")
+            }
+
+            MacIDEASettingsSection("Selection and links") {
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.terminalDisplayConfiguration.copyOnSelect,
+                    title: "Copy on selection"
+                )
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.terminalDisplayConfiguration.keepSelectionOnCopy,
+                    title: "Keep selection after manual copy"
+                )
+                Text("Copy on selection keeps the selection. Applications that capture the mouse handle their own clicks.")
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+
+                MacIDEASettingsFormRow("Detect links") {
+                    MacIDEASettingsSelect(
+                        selection: $settings.terminalDisplayConfiguration.linkDetection,
+                        options: TerminalDisplayConfiguration.LinkDetection.allCases,
+                        width: 240,
+                        accessibilityLabel: "Terminal link detection",
+                        title: \.title
+                    )
+                }
+
+                MacIDEASettingsFormRow(
+                    "Open links with",
+                    helpText: "Drag or double-click to select link text. Command-click opens immediately."
+                ) {
+                    MacIDEASettingsSelect(
+                        selection: $settings.terminalDisplayConfiguration.linkModifier,
+                        options: TerminalDisplayConfiguration.LinkModifier.allCases,
+                        width: 240,
+                        accessibilityLabel: "Terminal link modifier",
+                        title: \.title
+                    )
+                    .disabled(settings.terminalDisplayConfiguration.linkDetection == .disabled)
+                }
             }
         }
     }
 
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(LocalizedStringKey(title)).fontWeight(.medium)
-                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
+    private var scrollSensitivityBinding: Binding<Double> {
+        Binding(
+            get: { settings.terminalDisplayConfiguration.scrollSensitivity },
+            set: { newValue in
+                let rounded = (newValue * 100).rounded() / 100
+                let clamped = min(max(rounded, TerminalDisplayConfiguration.scrollSensitivityRange.lowerBound),
+                                  TerminalDisplayConfiguration.scrollSensitivityRange.upperBound)
+                settings.terminalDisplayConfiguration.scrollSensitivity = clamped
             }
-            content()
-        }
-    }
-
-    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 12) {
-            Text(LocalizedStringKey(title)).frame(width: 145, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
-        }.frame(minHeight: 30)
-    }
-
-    private func hint(_ text: String) -> some View {
-        Text(LocalizedStringKey(text)).font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+        )
     }
 }
 

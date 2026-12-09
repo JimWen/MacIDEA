@@ -60,8 +60,17 @@ final class MacIDEALocalizationCenter: ObservableObject {
 
     func refreshFromRuntime() {
         let runtime = MacIDEALocalizationRuntime.shared
-        activeLocaleID = runtime.activeLocaleID
-        availableLanguages = runtime.availableLanguages()
-        revision = runtime.revision
+        let nextLocaleID = runtime.activeLocaleID
+        let nextLanguages = runtime.availableLanguages()
+        let nextRevision = runtime.revision
+        if activeLocaleID != nextLocaleID {
+            activeLocaleID = nextLocaleID
+        }
+        if availableLanguages != nextLanguages {
+            availableLanguages = nextLanguages
+        }
+        if revision != nextRevision {
+            revision = nextRevision
+        }
     }
 }

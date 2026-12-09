@@ -168,30 +168,12 @@ struct EditorAreaView: View {
     @ViewBuilder
     private var externalConflictBanner: some View {
         if model.activeEditorTerminalSession == nil,
-           let document = model.activeDocument,
-           document.hasExternalConflict {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(MacIDEATheme.warning)
-                Text(LocalizedStringKey(document.externalFileMissing ? "This file was deleted outside MacIDEA. Your editor content is preserved." : "This file changed outside MacIDEA while you had unsaved edits."))
-                    .font(.system(size: 11.5, weight: .medium))
-                Spacer()
-                Button(LocalizedStringKey(document.externalFileMissing ? "Allow Recreating File" : "Keep Editor")) { model.keepEditorVersion(of: document) }
-                    .buttonStyle(.bordered)
-                    .macideaPointer()
-                    .controlSize(.small)
-                Button("Load Disk Version") { model.loadExternalVersion(of: document) }
-                    .disabled(document.externalFileMissing)
-                    .buttonStyle(.borderedProminent)
-                    .macideaPointer()
-                    .tint(MacIDEATheme.warning)
-                    .controlSize(.small)
-            }
-            .foregroundStyle(MacIDEATheme.primaryText)
-            .padding(.horizontal, 12)
-            .frame(height: 42)
-            .background(Color.orange.opacity(0.10))
-            Rectangle().fill(MacIDEATheme.warning.opacity(0.35)).frame(height: 1)
+           let document = model.activeDocument {
+            EditorExternalConflictBanner(
+                document: document,
+                onKeepEditor: { model.keepEditorVersion(of: document) },
+                onLoadDisk: { model.loadExternalVersion(of: document) }
+            )
         }
     }
 
@@ -247,7 +229,10 @@ struct EditorAreaView: View {
             EditorOpenTabsMenu(selectedTab: selectedTab)
             if let document = model.activeDocument,
                model.activeEditorTerminalSession == nil,
-               (isMarkdownFile(document) || isSVGFile(document) || (isHTMLFile(document) && model.isWebPreviewEnabled)),
+               EditorDocumentPreviewCapability.previewKind(
+                   for: document.url,
+                   isWebPreviewEnabled: model.isWebPreviewEnabled
+               ) != nil,
                splitDocumentID == nil {
                 documentPreviewModePicker
             }
@@ -1119,33 +1104,24 @@ struct EditorAreaView: View {
     }
 
     private var documentPreviewModePicker: some View {
-        HStack(spacing: 2) {
-            ForEach(DocumentPreviewMode.allCases) { mode in
-                let isSelected = selectedDocumentPreviewMode == mode
-                Button {
-                    selectDocumentPreviewMode(mode)
-                } label: {
-                    Image(systemName: mode.symbolName)
-                        .font(.system(size: MacIDEATheme.Metrics.toolbarIconSize))
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                        .frame(width: 24, height: 24)
-                        .macideaRowHover(isActive: isSelected, cornerRadius: 4,
-                            activeBackground: MacIDEATheme.hoverBackground)
-                }
-                .buttonStyle(.plain)
-                .macideaPointer()
-                .help(mode.title)
-                .accessibilityLabel(mode.title)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
-        }
-        .padding(.horizontal, 6)
-        .frame(height: MacIDEATheme.Metrics.tabHeight)
+        DocumentPreviewModePicker(
+            selectedMode: selectedDocumentPreviewMode,
+            onSelect: selectDocumentPreviewMode
+        )
     }
 
     private var selectedDocumentPreviewMode: DocumentPreviewMode {
         guard let document = model.activeDocument else { return .editor }
-        return documentPreviewModes[document.id] ?? (isSVGFile(document) ? .split : .editor)
+        if let saved = documentPreviewModes[document.id] {
+            return saved
+        }
+        guard let kind = EditorDocumentPreviewCapability.previewKind(
+            for: document.url,
+            isWebPreviewEnabled: model.isWebPreviewEnabled
+        ) else {
+            return .editor
+        }
+        return EditorDocumentPreviewCapability.defaultMode(for: kind)
     }
 
     private func selectDocumentPreviewMode(_ mode: DocumentPreviewMode) {
@@ -1154,15 +1130,15 @@ struct EditorAreaView: View {
     }
 
     private func isSVGFile(_ document: EditorDocument) -> Bool {
-        document.url.pathExtension.lowercased() == "svg"
+        EditorDocumentPreviewCapability.isSVGFile(document.url)
     }
 
     private func isHTMLFile(_ document: EditorDocument) -> Bool {
-        WebLanguageScope.isHTMLPreviewable(document.url)
+        EditorDocumentPreviewCapability.isHTMLFile(document.url)
     }
 
     private func isMarkdownFile(_ document: EditorDocument) -> Bool {
-        ["md", "markdown"].contains(document.url.pathExtension.lowercased())
+        EditorDocumentPreviewCapability.isMarkdownFile(document.url)
     }
 
     private var editorWorkspace: some View {
@@ -1420,9 +1396,16 @@ struct EditorAreaView: View {
                 case .editor:
                     editorWithFindBar(document)
                 case .split:
-                    SVGEditorSplitView(editor: editorWithFindBar(document), document: document)
+                    SVGEditorSplitView(
+                        editor: editorWithFindBar(document),
+                        document: document,
+                        onClosePreview: { documentPreviewModes[document.id] = .editor }
+                    )
                 case .preview:
-                    SVGPreviewView(document: document)
+                    SVGPreviewView(
+                        document: document,
+                        onClosePreview: { documentPreviewModes[document.id] = .editor }
+                    )
                 }
             } else if case let .virtualized(handle, byteCount, lineCount) = document.documentTier {
                 VirtualizedCodeView(
@@ -1455,10 +1438,16 @@ struct EditorAreaView: View {
                 case .split:
                     SourcePreviewSplitView(
                         editor: editorWithFindBar(document),
-                        preview: HTMLPreviewView(document: document)
+                        preview: HTMLPreviewView(
+                            document: document,
+                            onClosePreview: { documentPreviewModes[document.id] = .editor }
+                        )
                     )
                 case .preview:
-                    HTMLPreviewView(document: document)
+                    HTMLPreviewView(
+                        document: document,
+                        onClosePreview: { documentPreviewModes[document.id] = .editor }
+                    )
                 }
             } else {
                 warmPooledCodeEditor(activeDocument: document)
@@ -1552,10 +1541,7 @@ struct EditorAreaView: View {
                 }
             }
             .overlay(alignment: .top) {
-                VStack(spacing: 0) {
-                    FindBarOverlay()
-                    InlineAIEditOverlay(feature: model.inlineAIEditFeature)
-                }
+                EditorFindAndAIOverlay(inlineAIEditFeature: model.inlineAIEditFeature)
             }
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 6) {
@@ -1563,6 +1549,7 @@ struct EditorAreaView: View {
                         HTMLBrowserFloatingBar(
                             document: activeDocument,
                             previewMode: documentPreviewModes[activeDocument.id] ?? .editor,
+                            inlineAIEditFeature: model.inlineAIEditFeature,
                             onToggleBuiltInPreview: {
                                 let current = documentPreviewModes[activeDocument.id] ?? .editor
                                 documentPreviewModes[activeDocument.id] = current == .editor ? .split : .editor
@@ -1571,8 +1558,8 @@ struct EditorAreaView: View {
                     }
                     EditorSoftWrapToggle()
                 }
-                .padding(.top, 8)
-                .padding(.trailing, 10)
+                .padding(.top, 10)
+                .padding(.trailing, 18)
             }
         }
     }
@@ -1583,38 +1570,12 @@ struct EditorAreaView: View {
         lineCount: Int,
         maxLineLength: Int
     ) -> some View {
-        let sizeMB = Double(byteCount) / (1024.0 * 1024.0)
-        return HStack(spacing: 8) {
-            Image(systemName: "gauge.with.needle.fill")
-                .font(.system(size: 11.5))
-                .foregroundStyle(Color.orange)
-            Text(
-                String(
-                    format: "Fast Large-File Mode (%.1f MB, %d lines, max line %d B) — LSP, folding, and soft wrap paused for responsiveness.",
-                    sizeMB,
-                    lineCount,
-                    maxLineLength
-                )
-            )
-            .font(.system(size: 11.5))
-            .foregroundStyle(MacIDEATheme.primaryText)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            Spacer(minLength: 8)
-            Button(action: { dismissedLargeFileBannerIDs.insert(documentID) }) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(MacIDEATheme.secondaryText)
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.11))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
-        }
+        EditorFastLargeFileBanner(
+            byteCount: byteCount,
+            lineCount: lineCount,
+            maxLineLength: maxLineLength,
+            onDismiss: { dismissedLargeFileBannerIDs.insert(documentID) }
+        )
     }
 
     private func editorWithFindBar(
@@ -1623,10 +1584,7 @@ struct EditorAreaView: View {
     ) -> some View {
         codeEditor(document, markdownScrollPosition: markdownScrollPosition)
             .overlay(alignment: .top) {
-                VStack(spacing: 0) {
-                    FindBarOverlay()
-                    InlineAIEditOverlay(feature: model.inlineAIEditFeature)
-                }
+                EditorFindAndAIOverlay(inlineAIEditFeature: model.inlineAIEditFeature)
             }
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 6) {
@@ -1634,6 +1592,7 @@ struct EditorAreaView: View {
                         HTMLBrowserFloatingBar(
                             document: document,
                             previewMode: documentPreviewModes[document.id] ?? .editor,
+                            inlineAIEditFeature: model.inlineAIEditFeature,
                             onToggleBuiltInPreview: {
                                 let current = documentPreviewModes[document.id] ?? .editor
                                 documentPreviewModes[document.id] = current == .editor ? .split : .editor
@@ -1642,8 +1601,8 @@ struct EditorAreaView: View {
                     }
                     EditorSoftWrapToggle()
                 }
-                .padding(.top, 8)
-                .padding(.trailing, 10)
+                .padding(.top, 10)
+                .padding(.trailing, 18)
             }
     }
 
@@ -2166,16 +2125,5 @@ private final class EditorTabMiddleClickMonitorView: NSView {
 
         onMiddleClick?(hoveredItem)
         return nil
-    }
-}
-
-private struct FindBarOverlay: View {
-    @EnvironmentObject private var chrome: EditorChromeModel
-
-    var body: some View {
-        if chrome.isFindBarVisible {
-            FindBarView()
-                .transition(.move(edge: .top).combined(with: .opacity))
-        }
     }
 }

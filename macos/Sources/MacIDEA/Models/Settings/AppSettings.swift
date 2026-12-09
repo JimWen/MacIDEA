@@ -21,7 +21,39 @@ final class AppSettings: ObservableObject {
         static let language = "settings.language"
         static let dismissedChinesePackPrompt = "settings.dismissedChinesePackPrompt"
         static let editorFontSize = "settings.editorFontSize"
+        static let editorFontFamily = "settings.editorFontFamily"
+        static let editorLineHeightMultiple = "settings.editorLineHeightMultiple"
+        static let editorFontLigatures = "settings.editorFontLigatures"
         static let editorSoftWrap = "settings.editorSoftWrap"
+        static let editorShowLineNumbers = "settings.editorShowLineNumbers"
+        static let editorShowGutterIcons = "settings.editorShowGutterIcons"
+        static let editorShowIndentGuides = "settings.editorShowIndentGuides"
+        static let editorHighlightCurrentLine = "settings.editorHighlightCurrentLine"
+        static let editorShowRightMargin = "settings.editorShowRightMargin"
+        static let editorRightMarginColumn = "settings.editorRightMarginColumn"
+        static let editorWhitespaceVisibility = "settings.editorWhitespaceVisibility"
+        static let editorShowFoldingOutline = "settings.editorShowFoldingOutline"
+        static let editorFoldImportsByDefault = "settings.editorFoldImportsByDefault"
+        static let editorFoldCommentsByDefault = "settings.editorFoldCommentsByDefault"
+        static let editorFoldMethodsByDefault = "settings.editorFoldMethodsByDefault"
+        static let editorAutoPopupCompletion = "settings.editorAutoPopupCompletion"
+        static let editorAutoPopupCompletionDelayMs = "settings.editorAutoPopupCompletionDelayMs"
+        static let editorCompletionCaseSensitivity = "settings.editorCompletionCaseSensitivity"
+        static let editorAutoShowParameterInfo = "settings.editorAutoShowParameterInfo"
+        static let editorShowQuickDocOnHover = "settings.editorShowQuickDocOnHover"
+        static let editorQuickDocHoverDelayMs = "settings.editorQuickDocHoverDelayMs"
+        static let editorUseTabCharacter = "settings.editorUseTabCharacter"
+        static let editorSmartEnterIndent = "settings.editorSmartEnterIndent"
+        static let editorStripTrailingSpacesOnSave = "settings.editorStripTrailingSpacesOnSave"
+        static let editorEnsureFinalNewlineOnSave = "settings.editorEnsureFinalNewlineOnSave"
+        static let editorDefaultLineSeparator = "settings.editorDefaultLineSeparator"
+        static let editorDefaultEncoding = "settings.editorDefaultEncoding"
+        static let editorUTF8BOMPolicy = "settings.editorUTF8BOMPolicy"
+        static let customFileTypeAssociations = "settings.customFileTypeAssociations"
+        static let workbenchChromeVisibility = "settings.workbenchChromeVisibility"
+        static let notificationsShowPopups = "settings.notificationsShowPopups"
+        static let notificationsMinimumPopupSeverity = "settings.notificationsMinimumPopupSeverity"
+        static let notificationsDurationScale = "settings.notificationsDurationScale"
         static let projectTreeRowHeight = "settings.projectTreeRowHeight"
         static let tabWidth = "settings.tabWidth"
         static let editorTabLayoutMode = "settings.editorTabLayoutMode"
@@ -181,10 +213,168 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(hasDismissedChinesePackPrompt, forKey: Key.dismissedChinesePackPrompt) }
     }
     @Published var editorFontSize: Double { didSet { defaults.set(editorFontSize, forKey: Key.editorFontSize) } }
+    /// PostScript font name for the code editor (`nil` uses bundled JetBrains Mono).
+    @Published var editorFontFamily: String? {
+        didSet {
+            let trimmed = editorFontFamily?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = (trimmed?.isEmpty ?? true) ? nil : trimmed
+            if editorFontFamily != normalized {
+                editorFontFamily = normalized
+                return
+            }
+            defaults.set(normalized, forKey: Key.editorFontFamily)
+            syncThemeRuntime()
+        }
+    }
+    /// Line height multiplier for the code editor (`1.0...2.0`, default `1.2`).
+    @Published var editorLineHeightMultiple: Double {
+        didSet {
+            let clamped = min(max((editorLineHeightMultiple * 10).rounded() / 10, 1.0), 2.0)
+            if editorLineHeightMultiple != clamped {
+                editorLineHeightMultiple = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Key.editorLineHeightMultiple)
+            syncThemeRuntime()
+        }
+    }
+    /// Enables OpenType font ligatures in the code editor (for fonts like JetBrains Mono / Fira Code).
+    @Published var editorFontLigatures: Bool {
+        didSet {
+            defaults.set(editorFontLigatures, forKey: Key.editorFontLigatures)
+            syncThemeRuntime()
+        }
+    }
     /// 主编辑器软换行开关。默认关闭，与 IDEA 代码编辑器一致；
     /// 折行布局对超大文件有行数阈值兜底，见 `MacIDEATextViewportLayout`。
     @Published var editorSoftWrapEnabled: Bool {
         didSet { defaults.set(editorSoftWrapEnabled, forKey: Key.editorSoftWrap) }
+    }
+    @Published var editorShowLineNumbers: Bool {
+        didSet { defaults.set(editorShowLineNumbers, forKey: Key.editorShowLineNumbers) }
+    }
+    @Published var editorShowGutterIcons: Bool {
+        didSet { defaults.set(editorShowGutterIcons, forKey: Key.editorShowGutterIcons) }
+    }
+    @Published var editorShowIndentGuides: Bool {
+        didSet { defaults.set(editorShowIndentGuides, forKey: Key.editorShowIndentGuides) }
+    }
+    @Published var editorHighlightCurrentLine: Bool {
+        didSet { defaults.set(editorHighlightCurrentLine, forKey: Key.editorHighlightCurrentLine) }
+    }
+    @Published var editorShowRightMargin: Bool {
+        didSet { defaults.set(editorShowRightMargin, forKey: Key.editorShowRightMargin) }
+    }
+    @Published var editorRightMarginColumn: Int {
+        didSet {
+            let clamped = min(max(editorRightMarginColumn, 60), 200)
+            if editorRightMarginColumn != clamped {
+                editorRightMarginColumn = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Key.editorRightMarginColumn)
+        }
+    }
+    @Published var editorWhitespaceVisibility: EditorWhitespaceVisibility {
+        didSet { defaults.set(editorWhitespaceVisibility.rawValue, forKey: Key.editorWhitespaceVisibility) }
+    }
+    @Published var editorShowFoldingOutline: Bool {
+        didSet { defaults.set(editorShowFoldingOutline, forKey: Key.editorShowFoldingOutline) }
+    }
+    @Published var editorFoldImportsByDefault: Bool {
+        didSet { defaults.set(editorFoldImportsByDefault, forKey: Key.editorFoldImportsByDefault) }
+    }
+    @Published var editorFoldCommentsByDefault: Bool {
+        didSet { defaults.set(editorFoldCommentsByDefault, forKey: Key.editorFoldCommentsByDefault) }
+    }
+    @Published var editorFoldMethodsByDefault: Bool {
+        didSet { defaults.set(editorFoldMethodsByDefault, forKey: Key.editorFoldMethodsByDefault) }
+    }
+    @Published var editorAutoPopupCompletion: Bool {
+        didSet { defaults.set(editorAutoPopupCompletion, forKey: Key.editorAutoPopupCompletion) }
+    }
+    @Published var editorAutoPopupCompletionDelayMs: Int {
+        didSet {
+            let clamped = min(max(editorAutoPopupCompletionDelayMs, 0), 500)
+            if editorAutoPopupCompletionDelayMs != clamped {
+                editorAutoPopupCompletionDelayMs = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Key.editorAutoPopupCompletionDelayMs)
+        }
+    }
+    @Published var editorCompletionCaseSensitivity: EditorCompletionCaseSensitivity {
+        didSet { defaults.set(editorCompletionCaseSensitivity.rawValue, forKey: Key.editorCompletionCaseSensitivity) }
+    }
+    @Published var editorAutoShowParameterInfo: Bool {
+        didSet { defaults.set(editorAutoShowParameterInfo, forKey: Key.editorAutoShowParameterInfo) }
+    }
+    @Published var editorShowQuickDocOnHover: Bool {
+        didSet { defaults.set(editorShowQuickDocOnHover, forKey: Key.editorShowQuickDocOnHover) }
+    }
+    @Published var editorQuickDocHoverDelayMs: Int {
+        didSet {
+            let clamped = min(max(editorQuickDocHoverDelayMs, 150), 1500)
+            if editorQuickDocHoverDelayMs != clamped {
+                editorQuickDocHoverDelayMs = clamped
+                return
+            }
+            defaults.set(clamped, forKey: Key.editorQuickDocHoverDelayMs)
+        }
+    }
+    @Published var editorUseTabCharacter: Bool {
+        didSet { defaults.set(editorUseTabCharacter, forKey: Key.editorUseTabCharacter) }
+    }
+    @Published var editorSmartEnterIndent: Bool {
+        didSet { defaults.set(editorSmartEnterIndent, forKey: Key.editorSmartEnterIndent) }
+    }
+    @Published var editorStripTrailingSpacesOnSave: EditorStripTrailingSpacesMode {
+        didSet { defaults.set(editorStripTrailingSpacesOnSave.rawValue, forKey: Key.editorStripTrailingSpacesOnSave) }
+    }
+    @Published var editorEnsureFinalNewlineOnSave: Bool {
+        didSet { defaults.set(editorEnsureFinalNewlineOnSave, forKey: Key.editorEnsureFinalNewlineOnSave) }
+    }
+    @Published var editorDefaultLineSeparator: EditorLineSeparator {
+        didSet {
+            defaults.set(editorDefaultLineSeparator.rawValue, forKey: Key.editorDefaultLineSeparator)
+            syncEncodingRuntime()
+        }
+    }
+    @Published var editorDefaultEncoding: EditorFileEncoding {
+        didSet {
+            defaults.set(editorDefaultEncoding.rawValue, forKey: Key.editorDefaultEncoding)
+            syncEncodingRuntime()
+        }
+    }
+    @Published var editorUTF8BOMPolicy: EditorUTF8BOMPolicy {
+        didSet {
+            defaults.set(editorUTF8BOMPolicy.rawValue, forKey: Key.editorUTF8BOMPolicy)
+            syncEncodingRuntime()
+        }
+    }
+    @Published var customFileTypeAssociations: [String: String] {
+        didSet {
+            if let data = try? JSONEncoder().encode(customFileTypeAssociations) {
+                defaults.set(data, forKey: Key.customFileTypeAssociations)
+            }
+            LanguageSyntaxProfileRegistry.shared.setCustomFileAssociations(customFileTypeAssociations)
+        }
+    }
+    @Published var workbenchChromeVisibility: WorkbenchChromeVisibility {
+        didSet {
+            if let data = try? JSONEncoder().encode(workbenchChromeVisibility) {
+                defaults.set(data, forKey: Key.workbenchChromeVisibility)
+            }
+        }
+    }
+    @Published var notificationsShowPopups: Bool {
+        didSet { defaults.set(notificationsShowPopups, forKey: Key.notificationsShowPopups) }
+    }
+    @Published var notificationsMinimumPopupSeverity: NotificationPopupSeverity {
+        didSet { defaults.set(notificationsMinimumPopupSeverity.rawValue, forKey: Key.notificationsMinimumPopupSeverity) }
+    }
+    @Published var notificationsDurationScale: NotificationDurationScale {
+        didSet { defaults.set(notificationsDurationScale.rawValue, forKey: Key.notificationsDurationScale) }
     }
     @Published var projectTreeRowHeight: Double {
         didSet { defaults.set(projectTreeRowHeight, forKey: Key.projectTreeRowHeight) }
@@ -339,7 +529,68 @@ final class AppSettings: ObservableObject {
         hasDismissedChinesePackPrompt = defaults.object(forKey: Key.dismissedChinesePackPrompt) as? Bool ?? false
         MacIDEALocalizationRuntime.shared.restorePersistedLocale(normalizedLanguageID)
         editorFontSize = defaults.object(forKey: Key.editorFontSize) as? Double ?? 13
+        let rawFontFamily = defaults.string(forKey: Key.editorFontFamily)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        editorFontFamily = (rawFontFamily?.isEmpty ?? true) ? nil : rawFontFamily
+        let savedLineHeight = defaults.object(forKey: Key.editorLineHeightMultiple) as? Double ?? 1.2
+        editorLineHeightMultiple = min(max((savedLineHeight * 10).rounded() / 10, 1.0), 2.0)
+        editorFontLigatures = defaults.object(forKey: Key.editorFontLigatures) as? Bool ?? false
         editorSoftWrapEnabled = defaults.object(forKey: Key.editorSoftWrap) as? Bool ?? false
+        editorShowLineNumbers = defaults.object(forKey: Key.editorShowLineNumbers) as? Bool ?? true
+        editorShowGutterIcons = defaults.object(forKey: Key.editorShowGutterIcons) as? Bool ?? true
+        editorShowIndentGuides = defaults.object(forKey: Key.editorShowIndentGuides) as? Bool ?? true
+        editorHighlightCurrentLine = defaults.object(forKey: Key.editorHighlightCurrentLine) as? Bool ?? true
+        editorShowRightMargin = defaults.object(forKey: Key.editorShowRightMargin) as? Bool ?? false
+        editorRightMarginColumn = min(max(defaults.object(forKey: Key.editorRightMarginColumn) as? Int ?? 120, 60), 200)
+        editorWhitespaceVisibility = EditorWhitespaceVisibility(
+            rawValue: defaults.string(forKey: Key.editorWhitespaceVisibility) ?? ""
+        ) ?? .none
+        editorShowFoldingOutline = defaults.object(forKey: Key.editorShowFoldingOutline) as? Bool ?? true
+        editorFoldImportsByDefault = defaults.object(forKey: Key.editorFoldImportsByDefault) as? Bool ?? true
+        editorFoldCommentsByDefault = defaults.object(forKey: Key.editorFoldCommentsByDefault) as? Bool ?? false
+        editorFoldMethodsByDefault = defaults.object(forKey: Key.editorFoldMethodsByDefault) as? Bool ?? false
+        editorAutoPopupCompletion = defaults.object(forKey: Key.editorAutoPopupCompletion) as? Bool ?? true
+        editorAutoPopupCompletionDelayMs = min(max(defaults.object(forKey: Key.editorAutoPopupCompletionDelayMs) as? Int ?? 85, 0), 500)
+        editorCompletionCaseSensitivity = EditorCompletionCaseSensitivity(
+            rawValue: defaults.string(forKey: Key.editorCompletionCaseSensitivity) ?? ""
+        ) ?? .none
+        editorAutoShowParameterInfo = defaults.object(forKey: Key.editorAutoShowParameterInfo) as? Bool ?? true
+        editorShowQuickDocOnHover = defaults.object(forKey: Key.editorShowQuickDocOnHover) as? Bool ?? true
+        editorQuickDocHoverDelayMs = min(max(defaults.object(forKey: Key.editorQuickDocHoverDelayMs) as? Int ?? 450, 150), 1500)
+        editorUseTabCharacter = defaults.object(forKey: Key.editorUseTabCharacter) as? Bool ?? false
+        editorSmartEnterIndent = defaults.object(forKey: Key.editorSmartEnterIndent) as? Bool ?? true
+        editorStripTrailingSpacesOnSave = EditorStripTrailingSpacesMode(
+            rawValue: defaults.string(forKey: Key.editorStripTrailingSpacesOnSave) ?? ""
+        ) ?? .none
+        editorEnsureFinalNewlineOnSave = defaults.object(forKey: Key.editorEnsureFinalNewlineOnSave) as? Bool ?? false
+        editorDefaultLineSeparator = EditorLineSeparator(
+            rawValue: defaults.string(forKey: Key.editorDefaultLineSeparator) ?? ""
+        ) ?? .lf
+        editorDefaultEncoding = EditorFileEncoding(
+            rawValue: defaults.string(forKey: Key.editorDefaultEncoding) ?? ""
+        ) ?? .utf8
+        editorUTF8BOMPolicy = EditorUTF8BOMPolicy(
+            rawValue: defaults.string(forKey: Key.editorUTF8BOMPolicy) ?? ""
+        ) ?? .noBOM
+        if let data = defaults.data(forKey: Key.customFileTypeAssociations),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            customFileTypeAssociations = decoded
+        } else {
+            customFileTypeAssociations = [:]
+        }
+        if let data = defaults.data(forKey: Key.workbenchChromeVisibility),
+           let decoded = try? JSONDecoder().decode(WorkbenchChromeVisibility.self, from: data) {
+            workbenchChromeVisibility = decoded
+        } else {
+            workbenchChromeVisibility = .defaults
+        }
+        notificationsShowPopups = defaults.object(forKey: Key.notificationsShowPopups) as? Bool ?? true
+        notificationsMinimumPopupSeverity = NotificationPopupSeverity(
+            rawValue: defaults.string(forKey: Key.notificationsMinimumPopupSeverity) ?? ""
+        ) ?? .all
+        notificationsDurationScale = NotificationDurationScale(
+            rawValue: defaults.string(forKey: Key.notificationsDurationScale) ?? ""
+        ) ?? .standard
         projectTreeRowHeight = defaults.object(forKey: Key.projectTreeRowHeight) as? Double ?? 24
         tabWidth = defaults.object(forKey: Key.tabWidth) as? Int ?? 4
         editorTabLayoutMode = EditorTabLayoutMode(
@@ -401,6 +652,8 @@ final class AppSettings: ObservableObject {
             aiAgent = .default
         }
         syncThemeRuntime(postNotification: false)
+        syncEncodingRuntime()
+        LanguageSyntaxProfileRegistry.shared.setCustomFileAssociations(customFileTypeAssociations)
         updateGitExecutionPreferences()
         localizationObserver = NotificationCenter.default.addObserver(
             forName: MacIDEALocalizationRuntime.didChangeNotification,
@@ -588,7 +841,39 @@ final class AppSettings: ObservableObject {
         fileColorRules = []
         language = .english
         editorFontSize = 13
+        editorFontFamily = nil
+        editorLineHeightMultiple = 1.2
+        editorFontLigatures = false
         editorSoftWrapEnabled = false
+        editorShowLineNumbers = true
+        editorShowGutterIcons = true
+        editorShowIndentGuides = true
+        editorHighlightCurrentLine = true
+        editorShowRightMargin = false
+        editorRightMarginColumn = 120
+        editorWhitespaceVisibility = .none
+        editorShowFoldingOutline = true
+        editorFoldImportsByDefault = true
+        editorFoldCommentsByDefault = false
+        editorFoldMethodsByDefault = false
+        editorAutoPopupCompletion = true
+        editorAutoPopupCompletionDelayMs = 85
+        editorCompletionCaseSensitivity = .none
+        editorAutoShowParameterInfo = true
+        editorShowQuickDocOnHover = true
+        editorQuickDocHoverDelayMs = 450
+        editorUseTabCharacter = false
+        editorSmartEnterIndent = true
+        editorStripTrailingSpacesOnSave = .none
+        editorEnsureFinalNewlineOnSave = false
+        editorDefaultLineSeparator = .lf
+        editorDefaultEncoding = .utf8
+        editorUTF8BOMPolicy = .noBOM
+        customFileTypeAssociations = [:]
+        workbenchChromeVisibility = .defaults
+        notificationsShowPopups = true
+        notificationsMinimumPopupSeverity = .all
+        notificationsDurationScale = .standard
         projectTreeRowHeight = 24
         tabWidth = 4
         editorTabLayoutMode = .singleLine
@@ -702,9 +987,24 @@ final class AppSettings: ObservableObject {
             editorColorSchemeID: editorColorSchemeID,
             importedSchemes: importedEditorColorSchemes,
             compactModeEnabled: compactModeEnabled,
+            editorFontFamily: editorFontFamily,
+            editorLineHeightMultiple: editorLineHeightMultiple,
+            editorFontLigatures: editorFontLigatures,
             postNotification: postNotification
         )
         themeRevision = nextRevision
+    }
+
+    private func syncEncodingRuntime() {
+        EditorEncodingRuntime.shared.update(
+            defaultEncoding: editorDefaultEncoding,
+            utf8BOMPolicy: editorUTF8BOMPolicy,
+            defaultLineSeparator: editorDefaultLineSeparator
+        )
+    }
+
+    func restoreToolbarDefaults() {
+        workbenchChromeVisibility = .defaults
     }
 
     func setKeyboardShortcutOverrides(_ value: [String: [KeyboardShortcutBinding]]) {
@@ -1048,6 +1348,9 @@ final class AppThemeRuntime: @unchecked Sendable {
     private var schemeIDValue: String = EditorColorSchemeRegistry.followUIThemeID
     private var importedSchemesValue: [EditorColorScheme] = []
     private var compactModeValue = false
+    private var editorFontFamilyValue: String?
+    private var editorLineHeightMultipleValue: Double = 1.2
+    private var editorFontLigaturesValue = false
     private var revisionValue: UInt64 = 0
 
     private init() {}
@@ -1061,6 +1364,9 @@ final class AppThemeRuntime: @unchecked Sendable {
             editorColorSchemeID: editorColorSchemeID,
             importedSchemes: importedSchemes,
             compactModeEnabled: compactModeEnabled,
+            editorFontFamily: editorFontFamily,
+            editorLineHeightMultiple: editorLineHeightMultiple,
+            editorFontLigatures: editorFontLigatures,
             postNotification: true
         )
     }
@@ -1074,6 +1380,9 @@ final class AppThemeRuntime: @unchecked Sendable {
         editorColorSchemeID: String,
         importedSchemes: [EditorColorScheme],
         compactModeEnabled: Bool = false,
+        editorFontFamily: String? = nil,
+        editorLineHeightMultiple: Double = 1.2,
+        editorFontLigatures: Bool = false,
         postNotification: Bool = true
     ) -> UInt64 {
         lock.lock()
@@ -1084,6 +1393,9 @@ final class AppThemeRuntime: @unchecked Sendable {
         schemeIDValue = editorColorSchemeID
         importedSchemesValue = importedSchemes
         compactModeValue = compactModeEnabled
+        editorFontFamilyValue = editorFontFamily
+        editorLineHeightMultipleValue = editorLineHeightMultiple
+        editorFontLigaturesValue = editorFontLigatures
         revisionValue &+= 1
         let revision = revisionValue
         lock.unlock()
@@ -1140,6 +1452,24 @@ final class AppThemeRuntime: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return compactModeValue
+    }
+
+    var editorFontFamily: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return editorFontFamilyValue
+    }
+
+    var editorLineHeightMultiple: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return editorLineHeightMultipleValue
+    }
+
+    var editorFontLigatures: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return editorFontLigaturesValue
     }
 
     var revision: UInt64 {

@@ -119,6 +119,7 @@ enum MacIDEACommandCatalog {
         command("toggle-structure", "Structure", "Show or hide the file Structure outline", .window, "7", [.command]),
         command("toggle-commit", "Commit", "Show or hide the Commit tool window", .window, "0", [.command]),
         command("toggle-find", "Find", "Show or hide the Find tool window", .window, "3", [.command]),
+        command("toggle-todo", "TODO", "Show or hide the TODO tool window", .window),
         command("toggle-database", "Database", "Show or hide the Database tool window", .window),
         command("toggle-terminal", "Toggle Terminal", "Show or hide the Terminal tool window", .window, "f12", [.option]),
         command("toggle-problems", "Toggle Problems", "Show or hide language diagnostics", .window, "6", [.command]),
@@ -141,6 +142,7 @@ enum MacIDEACommandCatalog {
         command("toggle-plugins", "Plugins", "Show or hide the Plugins manager", .window),
         command("hide-all-tool-windows", "Hide All Tool Windows", "Hide or restore all docked tool windows", .window, "f12", [.shift, .command]),
         command("toggle-soft-wrap", "Soft Wrap", "Wrap long lines in the active editor", .window),
+        command("toggle-compact-mode", "Compact Mode", "Switch between default and compact UI density for toolbars, rails, tabs, and trees", .window),
         command("toggle-blame", "Annotate with Git Blame", "Show or hide Git blame annotations in the gutter", .window),
 
         command("local-history", "Local History", "Open history for the active file", .history),

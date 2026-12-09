@@ -8,7 +8,7 @@ extension AppModel {
     func chooseEditorFile() {
         guard let url = platformUI.chooseFile(title: "Open File", prompt: "Open") else { return }
         if workspaceURL == nil { openStandaloneFile(url) }
-        else { openFile(url) }
+        else { openFile(url, allowExternal: true) }
     }
 
     /// Hiding a tool window keeps its selection and tree/search state alive.
@@ -19,6 +19,7 @@ extension AppModel {
             Task { await activateDatabaseModule() }
         } else {
             selectedSidebar = destination
+            isSidebarVisible = true
         }
     }
 
@@ -403,7 +404,7 @@ extension AppModel {
             return projectCommandState().enabled.contains(command)
         }
         return switch id {
-        case "open-project", "settings", "toggle-language-intelligence-mode":
+        case "open-project", "settings", "toggle-language-intelligence-mode", "toggle-compact-mode":
             true
         case "toggle-cargo":
             isCargoAvailable

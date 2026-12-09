@@ -146,6 +146,7 @@ final class DocumentFeatureModel: ObservableObject {
     private var workspaceURLProvider: (@MainActor () -> URL?)?
     private var autoSaveEnabledProvider: (@MainActor () -> Bool)?
     private var autoSaveDelayProvider: (@MainActor () -> TimeInterval)?
+    private var encodingPolicyProvider: (@MainActor () -> (defaultEncoding: EditorFileEncoding, effectiveNewFileEncoding: EditorFileEncoding))?
     private var notify: (@MainActor (String) -> Void)?
     private var notifyFailure: (@MainActor (String, String) -> Void)?
     private var onDocumentOpened: (@MainActor (EditorDocument) -> Void)?
@@ -209,7 +210,8 @@ final class DocumentFeatureModel: ObservableObject {
         onProjectCloseReady: @escaping @MainActor () -> Void,
         notifyFailure: (@MainActor (String, String) -> Void)? = nil,
         onCloseFailed: @escaping @MainActor () -> Void = {},
-        beforeSaveDocument: (@MainActor (EditorDocument) async -> Void)? = nil
+        beforeSaveDocument: (@MainActor (EditorDocument) async -> Void)? = nil,
+        encodingPolicyProvider: (@MainActor () -> (defaultEncoding: EditorFileEncoding, effectiveNewFileEncoding: EditorFileEncoding))? = nil
     ) {
         self.workspaceURLProvider = workspaceURLProvider
         self.autoSaveEnabledProvider = autoSaveEnabledProvider
@@ -226,6 +228,14 @@ final class DocumentFeatureModel: ObservableObject {
         self.onProjectCloseReady = onProjectCloseReady
         self.onCloseFailed = onCloseFailed
         self.beforeSaveDocument = beforeSaveDocument
+        self.encodingPolicyProvider = encodingPolicyProvider
+    }
+
+    private func resolvedEncodingPolicy() -> (defaultEncoding: EditorFileEncoding, effectiveNewFileEncoding: EditorFileEncoding) {
+        encodingPolicyProvider?() ?? (
+            EditorEncodingRuntime.shared.defaultEncoding,
+            EditorEncodingRuntime.shared.effectiveNewFileEncoding
+        )
     }
 
     var activeDocument: EditorDocument? {
@@ -316,6 +326,7 @@ final class DocumentFeatureModel: ObservableObject {
         openDocuments = []
         activeDocumentID = nil
         let fileStorage = self.fileStorage
+        let encodingPolicy = resolvedEncodingPolicy()
         standaloneOpenTask = Task { [weak self] in
             guard let self else { return }
             let metadata = await Task.detached(priority: .userInitiated) {
@@ -365,13 +376,18 @@ final class DocumentFeatureModel: ObservableObject {
             }
 
             let result = await Task.detached(priority: .userInitiated) {
-                Self.readStandaloneFile(at: normalizedURL, using: fileStorage)
+                Self.readStandaloneFile(
+                    at: normalizedURL,
+                    using: fileStorage,
+                    defaultEncoding: encodingPolicy.defaultEncoding,
+                    effectiveNewFileEncoding: encodingPolicy.effectiveNewFileEncoding
+                )
             }.value
 
             guard self.standaloneOpenRequestID == requestID else { return }
             self.standaloneOpenTask = nil
 
-            guard case let .success(text) = result else {
+            guard case let .success(decoded) = result else {
                 if case let .failure(failure) = result {
                     self.standaloneFileLoadState = .failed(failure)
                 }
@@ -380,10 +396,11 @@ final class DocumentFeatureModel: ObservableObject {
 
             let document = EditorDocument(
                 url: normalizedURL,
-                text: text,
+                text: decoded.text,
                 modificationDate: EditorDocument.modificationDate(for: normalizedURL),
                 isReadOnly: false,
-                isFileWritable: fileStorage.metadata(for: normalizedURL)?.isWritable ?? true
+                isFileWritable: fileStorage.metadata(for: normalizedURL)?.isWritable ?? true,
+                fileEncoding: decoded.encoding
             )
             self.openDocuments = [document]
             self.activeDocumentID = document.id
@@ -395,8 +412,10 @@ final class DocumentFeatureModel: ObservableObject {
 
     nonisolated private static func readStandaloneFile(
         at url: URL,
-        using fileStorage: any FileStorage
-    ) -> Result<String, StandaloneFileOpenFailure> {
+        using fileStorage: any FileStorage,
+        defaultEncoding: EditorFileEncoding,
+        effectiveNewFileEncoding: EditorFileEncoding
+    ) -> Result<(text: String, encoding: EditorFileEncoding), StandaloneFileOpenFailure> {
         guard let metadata = fileStorage.metadata(for: url) else {
             return .failure(.unavailable)
         }
@@ -416,11 +435,12 @@ final class DocumentFeatureModel: ObservableObject {
         guard data.count <= WorkspaceTextFilePolicy.standaloneFileByteLimit else {
             return .failure(.tooLarge)
         }
-        guard let text = String(data: data, encoding: .utf8),
-              WorkspaceTextFilePolicy.isPlainText(text) else {
+        let fallbackEncoding = data.isEmpty ? effectiveNewFileEncoding : defaultEncoding
+        guard let decoded = EditorFileEncoding.decode(data, fallback: fallbackEncoding),
+              WorkspaceTextFilePolicy.isPlainText(decoded.text) else {
             return .failure(.notText)
         }
-        return .success(text)
+        return .success(decoded)
     }
 
     func openFileAsync(
@@ -502,13 +522,14 @@ final class DocumentFeatureModel: ObservableObject {
 
         enum BackgroundFileLoadOutcome: Sendable {
             case virtualized(VirtualizedDocumentBridge.OpenInfo, FileMetadata?)
-            case text(String, EditorDocumentTier, FileMetadata?)
+            case text(String, EditorFileEncoding, EditorDocumentTier, FileMetadata?)
             case standaloneFailure(StandaloneFileOpenFailure)
             case unreadableText
         }
 
         let fileStorage = self.fileStorage
         let operations = self.operations
+        let encodingPolicy = resolvedEncodingPolicy()
         let backgroundOutcome: BackgroundFileLoadOutcome = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let probedMeta = fileStorage.metadata(for: normalizedURL)
@@ -526,19 +547,61 @@ final class DocumentFeatureModel: ObservableObject {
                         VirtualizedDocumentBridge.close(handle: info.handle)
                     }
                 }
+                let configuredDefault = encodingPolicy.defaultEncoding
+                let effectiveNew = encodingPolicy.effectiveNewFileEncoding
                 if let relativePath {
                     if let content = operations.readFile(at: openingWorkspaceURL, relativePath: relativePath) {
+                        // Re-decode raw bytes when BOM / empty / non-UTF-8 fallback may refine encoding or BOM-less UTF-16.
+                        if (configuredDefault != .utf8 || content.isEmpty || content.hasPrefix("\u{FEFF}") || content.utf8.contains(0)),
+                           let rawBytes = try? fileStorage.readData(from: normalizedURL, options: []),
+                           rawBytes.count <= WorkspaceTextFilePolicy.standaloneFileByteLimit,
+                           let decoded = EditorFileEncoding.decode(
+                               rawBytes,
+                               fallback: rawBytes.isEmpty ? effectiveNew : configuredDefault
+                           ),
+                           WorkspaceTextFilePolicy.isPlainText(decoded.text) {
+                            let tier = EditorDocumentTier.classify(text: decoded.text)
+                            continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, probedMeta))
+                            return
+                        }
+                        let fallbackForEmpty = content.isEmpty ? effectiveNew : .utf8
                         let tier = EditorDocumentTier.classify(text: content)
-                        continuation.resume(returning: .text(content, tier, probedMeta))
-                    } else {
-                        continuation.resume(returning: .unreadableText)
+                        continuation.resume(returning: .text(content, fallbackForEmpty, tier, probedMeta))
+                        return
                     }
+                    // Rust `file.read` strictly requires UTF-8. Fall back to encoding-aware decode
+                    // within canonical workspace containment for UTF-16 / GB18030 / ISO-8859-1 / BOM files.
+                    let canonicalRoot = openingWorkspaceURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    let canonicalFile = normalizedURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    let isContained = canonicalFile.hasPrefix(canonicalRoot + "/")
+                    if isContained,
+                       let probedMeta,
+                       probedMeta.isRegularFile,
+                       !probedMeta.isDirectory,
+                       (probedMeta.byteCount ?? 0) <= WorkspaceTextFilePolicy.standaloneFileByteLimit,
+                       let rawBytes = try? fileStorage.readData(from: normalizedURL, options: []),
+                       rawBytes.count <= WorkspaceTextFilePolicy.standaloneFileByteLimit,
+                       let decoded = EditorFileEncoding.decode(
+                           rawBytes,
+                           fallback: rawBytes.isEmpty ? effectiveNew : configuredDefault
+                       ),
+                       WorkspaceTextFilePolicy.isPlainText(decoded.text) {
+                        let tier = EditorDocumentTier.classify(text: decoded.text)
+                        continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, probedMeta))
+                        return
+                    }
+                    continuation.resume(returning: .unreadableText)
                     return
                 }
-                switch Self.readStandaloneFile(at: normalizedURL, using: fileStorage) {
-                case .success(let content):
-                    let tier = EditorDocumentTier.classify(text: content)
-                    continuation.resume(returning: .text(content, tier, probedMeta))
+                switch Self.readStandaloneFile(
+                    at: normalizedURL,
+                    using: fileStorage,
+                    defaultEncoding: configuredDefault,
+                    effectiveNewFileEncoding: effectiveNew
+                ) {
+                case .success(let decoded):
+                    let tier = EditorDocumentTier.classify(text: decoded.text)
+                    continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, probedMeta))
                 case .failure(let failure):
                     continuation.resume(returning: .standaloneFailure(failure))
                 }
@@ -614,7 +677,7 @@ final class DocumentFeatureModel: ObservableObject {
             notify?("This file cannot be displayed as text")
             return
 
-        case let .text(text, resolvedTier, probedMeta):
+        case let .text(text, resolvedEncoding, resolvedTier, probedMeta):
             let document = EditorDocument(
                 url: normalizedURL,
                 text: text,
@@ -622,7 +685,8 @@ final class DocumentFeatureModel: ObservableObject {
                 isReadOnly: isReadOnly,
                 isFileWritable: probedMeta?.isWritable ?? true,
                 displayPath: displayPath,
-                tier: resolvedTier
+                tier: resolvedTier,
+                fileEncoding: resolvedEncoding
             )
             guard !openDocuments.contains(where: {
                 $0.url.standardizedFileURL.path == filePath

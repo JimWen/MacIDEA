@@ -72,6 +72,7 @@ struct WorkbenchTitlebar<Content: View>: NSViewRepresentable {
             // Replacing NSHostingView.rootView tears down presented menus and
             // popovers during unrelated workbench updates. Keep one hosting root.
             contentModel.content = content
+            updateFrame()
         }
 
         func attach(to newWindow: NSWindow?) {
@@ -89,20 +90,21 @@ struct WorkbenchTitlebar<Content: View>: NSViewRepresentable {
             previousToolbar = newWindow.toolbar
             newWindow.toolbarStyle = .unifiedCompact
             newWindow.toolbar = toolbar
-            updateWidth()
+            updateFrame()
             newWindow.addTitlebarAccessoryViewController(accessory)
             resizeObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResizeNotification, object: newWindow, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.updateWidth() }
+                MainActor.assumeIsolated { self?.updateFrame() }
             }
         }
 
-        private func updateWidth() {
+        private func updateFrame() {
             guard let window else { return }
             let width = max(0, window.frame.width - Self.trafficLightInset)
-            guard host.frame.width != width else { return }
-            host.setFrameSize(NSSize(width: width, height: MacIDEATheme.Metrics.toolbarHeight))
+            let height = MacIDEATheme.Metrics.toolbarHeight
+            guard host.frame.width != width || host.frame.height != height else { return }
+            host.setFrameSize(NSSize(width: width, height: height))
         }
 
         deinit {

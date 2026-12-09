@@ -9,6 +9,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     @Published private(set) var activeWindowID: UUID
     @Published private(set) var windowIDs: [UUID] = []
     var presentWindow: ((UUID) -> Void)?
+    var isWindowPresented: ((UUID) -> Bool)?
     var focusWindow: ((UUID) -> Void)?
     var closeWindow: ((UUID) -> Void)?
 
@@ -19,9 +20,20 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     private var mostRecentSessions: ProjectSessionManager?
     private var dormantFallbackSessions: ProjectSessionManager?
     private var pendingTabParents: [UUID: UUID] = [:]
+    private var pendingFocusWindowIDs: Set<UUID> = []
     private var hasClaimedInitialWindow = false
     private var retiredWindowIDs: Set<UUID> = []
     private var closingWindows: [UUID: Task<Void, Never>] = [:]
+
+    func installDefaultWindowPresenter(_ presenter: @escaping (UUID) -> Void) {
+        if presentWindow == nil {
+            presentWindow = presenter
+        }
+    }
+
+    func consumePendingFocus(for id: UUID) -> Bool {
+        pendingFocusWindowIDs.remove(id) != nil
+    }
 
     init(settings: AppSettings, modelFactory: @escaping () -> AppModel) {
         self.settings = settings
@@ -90,14 +102,35 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     func openProjectFromApplication(_ url: URL) -> UUID? {
         if let existing = windowID(containing: url) {
             activate(existing)
-            focusWindow?(existing)
+            ensurePresentedAndFocused(existing)
             return existing
         }
         guard let presentWindow else { return nil }
         let id = UUID()
         sessions(for: id).openStartupProject(url)
+        pendingFocusWindowIDs.insert(id)
         presentWindow(id)
         return id
+    }
+
+    func openDirectoryFromSystem(_ url: URL) {
+        let normalized = url.standardizedFileURL
+        if let existing = windowID(containing: normalized) {
+            activate(existing)
+            ensurePresentedAndFocused(existing)
+            return
+        }
+        if let activeModel = managers[activeWindowID]?.activeModel,
+           activeModel.workspaceURL == nil,
+           activeModel.standaloneFileURL == nil {
+            if activeWindowID == initialWindowID {
+                hasClaimedInitialWindow = true
+            }
+            activeSessions.openStartupProject(normalized)
+            ensurePresentedAndFocused(activeWindowID)
+            return
+        }
+        _ = openProjectFromApplication(normalized)
     }
 
     @discardableResult
@@ -105,6 +138,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
         guard let presentWindow else { return nil }
         let id = UUID()
         sessions(for: id).openStandaloneFile(url)
+        pendingFocusWindowIDs.insert(id)
         presentWindow(id)
         return id
     }
@@ -197,13 +231,100 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
         activeWindowID = id
     }
 
+    /// Opens a file delivered by the OS (Finder "Open With", Dock drop, `open -a`):
+    /// - Matching GoLand: if any project window is already open, opens the file as an
+    ///   editor tab inside the containing project (or the active/most recent project).
+    /// - When no project is open, opens a standalone LightEdit window and ensures it is
+    ///   presented and brought to the front even on cold launch when zero windows exist yet.
     func openStandaloneFile(_ url: URL) {
-        if managers[activeWindowID] == nil, windowIDs.isEmpty, presentWindow != nil {
-            _ = openFileFromApplication(url)
+        let normalized = url.standardizedFileURL
+
+        if let target = preferredOpenProjectTarget(forFile: normalized) {
+            target.manager.activateSession(target.model.id)
+            activate(target.windowID)
+            target.model.openFile(normalized, allowExternal: true)
+            ensurePresentedAndFocused(target.windowID)
             return
         }
-        activeSessions.openStandaloneFile(url)
+
+        if let existing = windowID(containingStandaloneFile: normalized) {
+            activate(existing)
+            ensurePresentedAndFocused(existing)
+            return
+        }
+
+        if let activeModel = managers[activeWindowID]?.activeModel,
+           activeModel.workspaceURL == nil,
+           activeModel.standaloneFileURL == nil {
+            if activeWindowID == initialWindowID {
+                hasClaimedInitialWindow = true
+            }
+            activeSessions.openStandaloneFile(normalized)
+            ensurePresentedAndFocused(activeWindowID)
+            return
+        }
+
+        if presentWindow != nil {
+            _ = openFileFromApplication(normalized)
+            return
+        }
+
+        activeSessions.openStandaloneFile(normalized)
         focusWindow?(activeWindowID)
+    }
+
+    private func ensurePresentedAndFocused(_ id: UUID) {
+        pendingFocusWindowIDs.insert(id)
+        let presented = isWindowPresented?(id) ?? true
+        if !presented {
+            presentWindow?(id)
+        }
+        focusWindow?(id)
+    }
+
+    private func preferredOpenProjectTarget(
+        forFile fileURL: URL
+    ) -> (windowID: UUID, manager: ProjectSessionManager, model: AppModel)? {
+        let filePath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+        var bestContainingMatch: (depth: Int, windowID: UUID, manager: ProjectSessionManager, model: AppModel)?
+
+        for id in windowIDs {
+            guard closingWindows[id] == nil, let manager = managers[id] else { continue }
+            for model in manager.openProjects {
+                guard let workspaceURL = model.workspaceURL?.resolvingSymlinksInPath().standardizedFileURL else {
+                    continue
+                }
+                let rootPath = workspaceURL.path
+                let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+                if filePath == rootPath || filePath.hasPrefix(prefix) {
+                    if bestContainingMatch == nil || rootPath.count > bestContainingMatch!.depth {
+                        bestContainingMatch = (rootPath.count, id, manager, model)
+                    }
+                }
+            }
+        }
+        if let bestContainingMatch {
+            return (bestContainingMatch.windowID, bestContainingMatch.manager, bestContainingMatch.model)
+        }
+
+        // Prefer the active window's open project when the file is outside all open projects.
+        if closingWindows[activeWindowID] == nil,
+           let activeManager = managers[activeWindowID],
+           activeManager.activeModel.workspaceURL != nil {
+            return (activeWindowID, activeManager, activeManager.activeModel)
+        }
+
+        // Otherwise fall back to the most recent open project window.
+        for id in windowIDs.reversed() {
+            guard closingWindows[id] == nil, let manager = managers[id] else { continue }
+            if manager.activeModel.workspaceURL != nil {
+                return (id, manager, manager.activeModel)
+            }
+            if let project = manager.openProjects.last {
+                return (id, manager, project)
+            }
+        }
+        return nil
     }
 
     @discardableResult
@@ -213,6 +334,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
 
     func windowClosed(_ id: UUID) {
         retiredWindowIDs.insert(id)
+        pendingFocusWindowIDs.remove(id)
         guard let manager = managers[id], closingWindows[id] == nil else { return }
         pendingTabParents[id] = nil
         windowIDs.removeAll { $0 == id }
@@ -253,6 +375,15 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
         return windowIDs.first { id in
             managers[id]?.openProjects.contains {
                 $0.workspaceURL?.standardizedFileURL == normalized
+            } == true
+        }
+    }
+
+    private func windowID(containingStandaloneFile url: URL) -> UUID? {
+        let normalized = url.standardizedFileURL
+        return windowIDs.first { id in
+            managers[id]?.sessions.contains {
+                $0.workspaceURL == nil && $0.standaloneFileURL?.standardizedFileURL == normalized
             } == true
         }
     }

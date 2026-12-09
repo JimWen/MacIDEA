@@ -1,7 +1,9 @@
+import MacIDEACoreContracts
 import SwiftUI
 
 struct KeyboardShortcutSettingsView: View {
     @ObservedObject var feature: KeyboardShortcutFeatureModel
+    @ObservedObject private var localizationCenter = MacIDEALocalizationCenter.shared
     let language: AppLanguage
     @State private var query = ""
     @State private var editingTarget: EditingTarget?
@@ -19,15 +21,38 @@ struct KeyboardShortcutSettingsView: View {
     }
 
     var body: some View {
+        let _ = localizationCenter.revision
         VStack(alignment: .leading, spacing: 0) {
-            header
+            MacIDEASettingsPageHeader(title: "Keymap") {
+                Button("Restore All Defaults") {
+                    editingTarget = nil
+                    validationIssue = nil
+                    feature.resetAll()
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle())
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Customize shortcuts for MacIDEA actions. Changes apply immediately.")
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+
+                MacIDEASettingsSearchField("Search actions or shortcuts", text: $query) { _ in
+                    editingTarget = nil
+                    validationIssue = nil
+                }
+            }
+            .padding(.horizontal, MacIDEASettingsLayout.pageHorizontalPadding)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: MacIDEASettingsLayout.sectionSpacing) {
                     let sections = feature.groupedCommands(query: query) { command in
                         [
-                            localizedString(command.title),
-                            localizedString(command.subtitle),
-                            localizedString(command.group.rawValue)
+                            Self.localizedString(command.title, language: language),
+                            Self.localizedString(command.subtitle, language: language),
+                            Self.localizedString(command.group.rawValue, language: language)
                         ].joined(separator: " ")
                     }
                     if sections.isEmpty {
@@ -38,49 +63,18 @@ struct KeyboardShortcutSettingsView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+                .padding(.horizontal, MacIDEASettingsLayout.pageHorizontalPadding)
+                .padding(.top, 6)
+                .padding(.bottom, MacIDEASettingsLayout.pageVerticalPadding)
             }
             .macideaScrollViewChrome(alwaysShowVertical: true, usesCompactScrollers: true)
         }
+        .foregroundStyle(MacIDEATheme.primaryText)
         .background(MacIDEATheme.settingsSurface)
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Keymap")
-                        .font(.system(size: 20, weight: .semibold))
-                    Text("Customize shortcuts for MacIDEA actions. Changes apply immediately.")
-                        .font(MacIDEATheme.smallFont)
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                }
-                Spacer()
-                Button("Restore All Defaults") {
-                    editingTarget = nil
-                    validationIssue = nil
-                    feature.resetAll()
-                }
-                .buttonStyle(.bordered)
-                .macideaPointer()
-            }
-
-            MacIDEASettingsSearchField("Search actions or shortcuts", text: $query) { _ in
-                    editingTarget = nil
-                    validationIssue = nil
-            }
-        }
-        .foregroundStyle(MacIDEATheme.primaryText)
-        .padding(24)
-    }
-
     private func commandSection(_ section: KeyboardShortcutCommandSection) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(LocalizedStringKey(section.group.rawValue))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(MacIDEATheme.secondaryText)
-                .textCase(.uppercase)
+        MacIDEASettingsSection(LocalizedStringKey(section.group.rawValue)) {
             VStack(spacing: 0) {
                 ForEach(Array(section.commands.enumerated()), id: \.element.id) { index, command in
                     commandRow(command)
@@ -89,10 +83,9 @@ struct KeyboardShortcutSettingsView: View {
                     }
                 }
             }
-            .background(MacIDEATheme.sidebar)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .macideaRoundedControlBackground(MacIDEATheme.sidebar)
             .overlay {
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
                     .stroke(MacIDEATheme.divider, lineWidth: 1)
             }
         }
@@ -119,6 +112,7 @@ struct KeyboardShortcutSettingsView: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 11.5))
+                    .foregroundStyle(MacIDEATheme.accent)
                     .macideaPointer()
                 }
             }
@@ -127,7 +121,7 @@ struct KeyboardShortcutSettingsView: View {
                 Label {
                     Text(conflict.binding.displayText) + Text(" is not active; also assigned to ")
                         + Text(conflict.commandIDs.map {
-                            localizedString(MacIDEACommandCatalog.command(id: $0)?.title ?? $0)
+                            Self.localizedString(MacIDEACommandCatalog.command(id: $0)?.title ?? $0, language: language)
                         }.joined(separator: ", "))
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -154,14 +148,14 @@ struct KeyboardShortcutSettingsView: View {
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill")
                     }
-                        .font(.system(size: 11))
-                        .foregroundStyle(MacIDEATheme.warning)
+                    .font(.system(size: 11))
+                    .foregroundStyle(MacIDEATheme.warning)
                 }
             }
         }
         .foregroundStyle(MacIDEATheme.primaryText)
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, 10)
     }
 
     private func shortcutControls(for command: MacIDEACommandDefinition) -> some View {
@@ -296,11 +290,20 @@ struct KeyboardShortcutSettingsView: View {
         }
     }
 
-    private func localizedString(_ key: String) -> String {
-        guard let resourceURL = Bundle.main.resourceURL,
-              let localizationBundle = Bundle(
-                url: resourceURL.appendingPathComponent("\(language.rawValue).lproj", isDirectory: true)
-              ) else { return key }
-        return localizationBundle.localizedString(forKey: key, value: key, table: nil)
+    /// Resolves shortcut labels through `MacIDEALocalizationRuntime` so active
+    /// declarative language packs work seamlessly without requiring host `.lproj` files.
+    nonisolated static func localizedString(
+        _ key: String,
+        language: AppLanguage? = nil,
+        runtime: MacIDEALocalizationRuntime = .shared
+    ) -> String {
+        if let language {
+            return MacIDEASettingsLocalization.localizedString(
+                key,
+                localeID: language.rawValue,
+                runtime: runtime
+            )
+        }
+        return MacIDEASettingsLocalization.localizedString(key, runtime: runtime)
     }
 }

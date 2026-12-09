@@ -43,4 +43,45 @@ extension AppModel {
     func openTodoItem(_ item: TodoItem) {
         openSourceLocation(url: item.url, line: item.line, column: item.column)
     }
+
+    func scanWorkspaceTodos() async -> TodoScanResult {
+        guard let workspaceURL else {
+            return TodoScanResult(items: [], scannedFileCount: 0, truncated: false)
+        }
+        return await MacTodoScanner.scan(workspaceURL: workspaceURL)
+    }
+
+    func todoDisplayPath(for document: EditorDocument) -> String {
+        let canonicalPath = document.url.standardizedFileURL.path
+        if let rootPath = workspaceURL?.standardizedFileURL.path,
+           canonicalPath.hasPrefix(rootPath + "/") {
+            return String(canonicalPath.dropFirst(rootPath.count + 1))
+        }
+        if let displayPath = document.displayPath, !displayPath.isEmpty {
+            return displayPath
+        }
+        return (canonicalPath as NSString).abbreviatingWithTildeInPath
+    }
+
+    func scanDocumentTodos(_ document: EditorDocument) -> [TodoItem] {
+        MacTodoScanner.scanContent(
+            document.text,
+            url: document.url,
+            relativePath: todoDisplayPath(for: document)
+        )
+    }
+
+    func scanOpenDocumentsTodos() -> [TodoItem] {
+        openDocuments
+            .flatMap { scanDocumentTodos($0) }
+            .sorted { lhs, rhs in
+                if lhs.relativePath != rhs.relativePath {
+                    return lhs.relativePath < rhs.relativePath
+                }
+                if lhs.url.standardizedFileURL.path != rhs.url.standardizedFileURL.path {
+                    return lhs.url.standardizedFileURL.path < rhs.url.standardizedFileURL.path
+                }
+                return lhs.line < rhs.line
+            }
+    }
 }

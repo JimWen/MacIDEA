@@ -35,11 +35,12 @@ enum HTMLPreviewViewportPreset: String, CaseIterable, Identifiable {
 
 struct HTMLPreviewView: View {
     let document: EditorDocument
+    var onClosePreview: (() -> Void)? = nil
 
     var body: some View {
         // A document switch replaces both the content subscription and WebKit
         // owner together. Split sizing remains in the surrounding container.
-        HTMLPreviewDocumentView(document: document)
+        HTMLPreviewDocumentView(document: document, onClosePreview: onClosePreview)
             .id(document.id)
     }
 }
@@ -48,14 +49,18 @@ private struct HTMLPreviewDocumentView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @ObservedObject var document: EditorDocument
+    let onClosePreview: (() -> Void)?
     @StateObject private var content: HTMLPreviewContent
     @State private var viewportPreset: HTMLPreviewViewportPreset = .responsive
     @State private var liveServerURL: URL?
     @State private var reloadRevision = 0
     @State private var cachedBrowsers: [InstalledWebBrowser] = []
+    @State private var launchingBrowserID: String?
+    @State private var launchPulseTask: Task<Void, Never>?
 
-    init(document: EditorDocument) {
+    init(document: EditorDocument, onClosePreview: (() -> Void)? = nil) {
         self.document = document
+        self.onClosePreview = onClosePreview
         _content = StateObject(wrappedValue: HTMLPreviewContent(document: document))
     }
 
@@ -105,6 +110,7 @@ private struct HTMLPreviewDocumentView: View {
             }
         }
         .onChange(of: document.url) { _ in
+            resetLaunchPulse()
             let appModel = model
             content.observe(document) { [weak appModel] changedURL in
                 appModel?.scheduleWebPreviewLiveReload(for: changedURL)
@@ -121,7 +127,10 @@ private struct HTMLPreviewDocumentView: View {
                 reloadRevision &+= 1
             }
         }
-        .onDisappear { content.stopObserving() }
+        .onDisappear {
+            resetLaunchPulse()
+            content.stopObserving()
+        }
     }
 
     private var previewToolbar: some View {
@@ -194,39 +203,88 @@ private struct HTMLPreviewDocumentView: View {
 
             HStack(spacing: 2) {
                 if cachedBrowsers.isEmpty {
+                    let itemID = "browser:default"
                     Button {
-                        model.openDocumentInWebBrowser(document, bundleIdentifier: nil)
+                        triggerBrowserLaunch(id: itemID, bundleIdentifier: nil)
                     } label: {
                         Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(MacIDEATheme.secondaryText)
-                            .frame(width: 24, height: 22)
+                            .font(.system(size: 13, weight: .medium))
                     }
-                    .buttonStyle(.plain)
-                    .macideaPointer()
+                    .buttonStyle(
+                        HTMLFloatingBarButtonStyle(
+                            isHighlighted: launchingBrowserID == itemID,
+                            buttonSize: 24,
+                            cornerRadius: 5,
+                            activeForegroundColor: MacIDEATheme.accent
+                        )
+                    )
                     .help("Open in Browser")
+                    .accessibilityLabel("Open in Browser")
                 } else {
                     ForEach(cachedBrowsers.prefix(4)) { browser in
+                        let itemID = "browser:\(browser.bundleIdentifier)"
+                        let tooltip = HTMLBrowserFloatingBar.browserTooltip(for: browser)
                         Button {
-                            model.openDocumentInWebBrowser(document, bundleIdentifier: browser.bundleIdentifier)
+                            triggerBrowserLaunch(id: itemID, bundleIdentifier: browser.bundleIdentifier)
                         } label: {
-                            Image(nsImage: WebBrowserIconCache.icon(for: browser.applicationURL))
-                                .interpolation(.high)
-                                .resizable()
-                                .frame(width: 14, height: 14)
-                                .frame(width: 22, height: 22)
+                            WebBrowserIconView(browser: browser, pointSize: 14)
                         }
-                        .buttonStyle(.plain)
-                        .macideaPointer()
-                        .help(String(format: NSLocalizedString("Open in %@", comment: ""), browser.displayName))
-                        .accessibilityLabel(String(format: NSLocalizedString("Open in %@", comment: ""), browser.displayName))
+                        .buttonStyle(
+                            HTMLFloatingBarButtonStyle(
+                                isHighlighted: launchingBrowserID == itemID,
+                                isBrandIcon: true,
+                                buttonSize: 24,
+                                cornerRadius: 5
+                            )
+                        )
+                        .help(tooltip)
+                        .accessibilityLabel(tooltip)
                     }
                 }
+            }
+
+            if let onClosePreview {
+                Rectangle()
+                    .fill(MacIDEATheme.divider)
+                    .frame(width: 1, height: 14)
+                    .padding(.horizontal, 2)
+
+                Button(action: onClosePreview) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(
+                    HTMLFloatingBarButtonStyle(
+                        buttonSize: 22,
+                        cornerRadius: 4
+                    )
+                )
+                .help("Close Preview")
+                .accessibilityLabel("Close Preview")
             }
         }
         .padding(.horizontal, 8)
         .frame(height: 30)
         .background(MacIDEATheme.toolHeader)
+    }
+
+    private func triggerBrowserLaunch(id: String, bundleIdentifier: String?) {
+        model.openDocumentInWebBrowser(document, bundleIdentifier: bundleIdentifier)
+        launchPulseTask?.cancel()
+        launchingBrowserID = id
+        launchPulseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            if launchingBrowserID == id {
+                launchingBrowserID = nil
+            }
+        }
+    }
+
+    private func resetLaunchPulse() {
+        launchPulseTask?.cancel()
+        launchPulseTask = nil
+        launchingBrowserID = nil
     }
 }
 

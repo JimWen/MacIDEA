@@ -21,6 +21,14 @@ enum StructuredDataAction: String, Sendable {
     }
 }
 
+private struct StructuredInspectWithOptionsRequestPayload: Encodable {
+    let path: String
+    let source: String
+    let line: Int
+    let utf16Column: Int
+    let includeOutline: Bool
+}
+
 extension AppModel {
     static let structuredDataExtensions: Set<String> = [
         "json", "jsonc", "json5", "jsonl", "ndjson", "arb", "geojson",
@@ -52,15 +60,28 @@ extension AppModel {
         path: String,
         source: String,
         line: Int,
-        utf16Column: Int
+        utf16Column: Int,
+        includeOutline: Bool = true
     ) async -> RustCoreBridge.StructuredInspectPayload? {
         await Task.detached(priority: .userInitiated) {
-            RustCoreBridge().structuredInspect(
-                path: path,
-                source: source,
-                line: line,
-                utf16Column: utf16Column
-            )
+            if includeOutline {
+                return RustCoreBridge().structuredInspect(
+                    path: path,
+                    source: source,
+                    line: line,
+                    utf16Column: utf16Column
+                )
+            }
+            return try? RustCoreBridge().executeResult(
+                command: "editor.structuredInspect",
+                payload: StructuredInspectWithOptionsRequestPayload(
+                    path: path,
+                    source: source,
+                    line: max(0, line),
+                    utf16Column: max(0, utf16Column),
+                    includeOutline: false
+                )
+            ).get()
         }.value
     }
 
@@ -69,23 +90,35 @@ extension AppModel {
         guard isStructuredDataDocument(url) else { return }
         // Keep authoritative LSP diagnostics when a precision server is active for this file.
         if !(languageDiagnostics[url] ?? []).isEmpty { return }
+        // Clear stale offline structured diagnostics when entering `.fastNative` / `.virtualized` large-file tiers.
+        if document.documentTier.isLargeFileMode {
+            let remaining = editorDiagnosticsStore.diagnostics(for: url).filter { !$0.id.hasPrefix("structured:") }
+            editorDiagnosticsStore.replaceDiagnostics(for: url, diagnostics: remaining)
+            return
+        }
         let path = url.path
         let source = document.text
         let expectedRevision = document.bufferRevision
         guard source.utf8.count <= 4 * 1024 * 1024 else { return }
         Task { [weak self, weak document] in
-            let payload = await Task.detached(priority: .utility) {
-                RustCoreBridge().structuredInspect(
-                    path: path,
-                    source: source,
-                    line: 0,
-                    utf16Column: 0
-                )
+            let payload: RustCoreBridge.StructuredInspectPayload? = await Task.detached(priority: .utility) {
+                try? RustCoreBridge().executeResult(
+                    command: "editor.structuredInspect",
+                    payload: StructuredInspectWithOptionsRequestPayload(
+                        path: path,
+                        source: source,
+                        line: 0,
+                        utf16Column: 0,
+                        includeOutline: false
+                    )
+                ).get()
             }.value
             await MainActor.run {
                 guard let self, let document,
                       document.url.standardizedFileURL == url,
-                      document.bufferRevision == expectedRevision else { return }
+                      document.bufferRevision == expectedRevision,
+                      !document.documentTier.isLargeFileMode,
+                      (self.languageDiagnostics[url] ?? []).isEmpty else { return }
                 let mapped: [EditorDiagnostic] = (payload?.diagnostics ?? []).enumerated().map { idx, diag in
                     EditorDiagnostic(
                         id: "structured:\(url.path):\(diag.line):\(diag.utf16Column):\(idx)",
@@ -119,7 +152,8 @@ extension AppModel {
                 path: path,
                 source: source,
                 line: caretLine,
-                utf16Column: caretCol
+                utf16Column: caretCol,
+                includeOutline: false
             )
             guard let cursorPath = result?.pathAtCursor, !cursorPath.isEmpty else {
                 self.showNotification("No structured path found at cursor")

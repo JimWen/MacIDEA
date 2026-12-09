@@ -53,6 +53,10 @@ impl StructuredFormat {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request payload for `editor.structuredInspect`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +71,10 @@ pub struct StructuredInspectRequest {
     /// Zero-based caret UTF-16 column.
     #[serde(default)]
     pub utf16_column: usize,
+    /// Whether to populate the hierarchical `outline` tree. Defaults to `true` for
+    /// backward compatibility; diagnostics-only callers pass `false` to skip tree construction.
+    #[serde(default = "default_true")]
+    pub include_outline: bool,
 }
 
 /// One offline syntax diagnostic produced by the structured parser.
@@ -170,16 +178,26 @@ impl<'a> OffsetTable<'a> {
         self.starts.len().saturating_sub(1)
     }
 
-    fn byte_to_line_utf16(&self, byte_offset: usize) -> (usize, usize) {
+    /// Resolves a byte offset to its zero-based line index via binary search without
+    /// scanning the line slice for a UTF-16 column.
+    fn byte_to_line(&self, byte_offset: usize) -> usize {
         let clamped = byte_offset.min(self.source.len());
         let count = self.line_count();
         if count == 0 {
-            return (0, 0);
+            return 0;
         }
-        let line = match self.starts[..count].binary_search_by_key(&clamped, |&(b, _)| b) {
+        match self.starts[..count].binary_search_by_key(&clamped, |&(b, _)| b) {
             Ok(idx) => idx,
             Err(idx) => idx.saturating_sub(1),
-        };
+        }
+    }
+
+    fn byte_to_line_utf16(&self, byte_offset: usize) -> (usize, usize) {
+        let clamped = byte_offset.min(self.source.len());
+        if self.line_count() == 0 {
+            return (0, 0);
+        }
+        let line = self.byte_to_line(clamped);
         let line_byte_start = self.starts[line].0;
         let slice = self.source.get(line_byte_start..clamped).unwrap_or("");
         let col = slice.encode_utf16().count();
@@ -302,12 +320,21 @@ pub(crate) fn inspect(request: StructuredInspectRequest) -> StructuredInspectRes
     };
     let table = OffsetTable::new(&request.source);
     let cursor_byte = table.line_utf16_to_byte(request.line, request.utf16_column);
+    let include_outline = request.include_outline;
     match format {
-        StructuredFormat::Json => inspect_json(&request.source, &table, cursor_byte),
-        StructuredFormat::Jsonl => inspect_jsonl(&request.source, &table, cursor_byte),
-        StructuredFormat::Yaml => inspect_yaml(&request.source, &table, cursor_byte),
-        StructuredFormat::Xml => inspect_xml(&request.source, &table, cursor_byte),
-        StructuredFormat::Toml => inspect_toml(&request.source, &table, cursor_byte),
+        StructuredFormat::Json => {
+            inspect_json(&request.source, &table, cursor_byte, include_outline)
+        }
+        StructuredFormat::Jsonl => {
+            inspect_jsonl(&request.source, &table, cursor_byte, include_outline)
+        }
+        StructuredFormat::Yaml => {
+            inspect_yaml(&request.source, &table, cursor_byte, include_outline)
+        }
+        StructuredFormat::Xml => inspect_xml(&request.source, &table, cursor_byte, include_outline),
+        StructuredFormat::Toml => {
+            inspect_toml(&request.source, &table, cursor_byte, include_outline)
+        }
     }
 }
 
@@ -406,8 +433,8 @@ fn json_folds(source: &str, table: &OffsetTable<'_>) -> Vec<JavaFoldRegionRespon
             for group in comments.values() {
                 for comment in group.iter() {
                     let span = comment.range();
-                    let (start_line, _) = table.byte_to_line_utf16(span.start);
-                    let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
+                    let start_line = table.byte_to_line(span.start);
+                    let end_line = table.byte_to_line(span.end.saturating_sub(1));
                     if end_line > start_line {
                         if let Some(region) = table.make_inclusive_fold(
                             "comment",
@@ -500,8 +527,8 @@ fn collect_json_value_folds(
     match value {
         JsonAstValue::Object(obj) => {
             let span = obj.range();
-            let (start_line, _) = table.byte_to_line_utf16(span.start);
-            let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
+            let start_line = table.byte_to_line(span.start);
+            let end_line = table.byte_to_line(span.end.saturating_sub(1));
             let count = obj.properties.len();
             let summary = if count == 1 {
                 "{ 1 key }".to_string()
@@ -519,8 +546,8 @@ fn collect_json_value_folds(
         }
         JsonAstValue::Array(arr) => {
             let span = arr.range();
-            let (start_line, _) = table.byte_to_line_utf16(span.start);
-            let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
+            let start_line = table.byte_to_line(span.start);
+            let end_line = table.byte_to_line(span.end.saturating_sub(1));
             let count = arr.elements.len();
             let summary = if count == 1 {
                 "[ 1 item ]".to_string()
@@ -575,7 +602,7 @@ fn scan_json_fallback_folds(source: &str, table: &OffsetTable<'_>) -> Vec<JavaFo
                 i = (i + 2).min(bytes.len());
             }
             b'{' | b'[' => {
-                let (line, _) = table.byte_to_line_utf16(i);
+                let line = table.byte_to_line(i);
                 stack.push((bytes[i], line));
                 i += 1;
             }
@@ -583,7 +610,7 @@ fn scan_json_fallback_folds(source: &str, table: &OffsetTable<'_>) -> Vec<JavaFo
                 let expected = if bytes[i] == b'}' { b'{' } else { b'[' };
                 if let Some((open, start_line)) = stack.pop() {
                     if open == expected {
-                        let (end_line, _) = table.byte_to_line_utf16(i);
+                        let end_line = table.byte_to_line(i);
                         let (kind, summary) = if open == b'{' {
                             ("object", "{ … }")
                         } else {
@@ -611,6 +638,7 @@ fn inspect_jsonl(
     source: &str,
     table: &OffsetTable<'_>,
     cursor_byte: usize,
+    include_outline: bool,
 ) -> StructuredInspectResponse {
     let mut diagnostics = Vec::new();
     let mut outline = Vec::new();
@@ -637,7 +665,7 @@ fn inspect_jsonl(
         ) {
             Ok(result) => {
                 if let Some(root) = result.value {
-                    if outline.len() < 512 {
+                    if include_outline && outline.len() < 512 {
                         let (kind, detail, children) = match &root {
                             JsonAstValue::Object(obj) => {
                                 let count = obj.properties.len();
@@ -796,10 +824,14 @@ fn format_jsonl_records(records: &[SerdeJsonValue]) -> Result<String, CoreError>
     Ok(out)
 }
 
+const JSON_OUTLINE_MAX_DEPTH: usize = 16;
+const JSON_OUTLINE_MAX_NODES: usize = 2_000;
+
 fn inspect_json(
     source: &str,
     table: &OffsetTable<'_>,
     cursor_byte: usize,
+    include_outline: bool,
 ) -> StructuredInspectResponse {
     let mut diagnostics = Vec::new();
     let mut outline = Vec::new();
@@ -809,7 +841,10 @@ fn inspect_json(
     match parse_to_ast(source, &CollectOptions::default(), &json_parse_options()) {
         Ok(result) => {
             if let Some(root) = result.value {
-                outline = json_value_outline(&root, "$", table, 0);
+                if include_outline {
+                    let mut remaining_nodes = JSON_OUTLINE_MAX_NODES;
+                    outline = json_value_outline(&root, "$", table, 0, &mut remaining_nodes);
+                }
                 let mut path_segments = vec!["$".to_string()];
                 let mut byte_ranges = Vec::new();
                 collect_json_cursor_context(
@@ -870,13 +905,18 @@ fn json_value_outline(
     base_path: &str,
     table: &OffsetTable<'_>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Vec<StructuredOutlineItem> {
-    if depth >= 16 {
+    if depth >= JSON_OUTLINE_MAX_DEPTH || *remaining_nodes == 0 {
         return Vec::new();
     }
     match value {
-        JsonAstValue::Object(obj) => json_object_outline(obj, base_path, table, depth),
-        JsonAstValue::Array(arr) => json_array_outline(arr, base_path, table, depth),
+        JsonAstValue::Object(obj) => {
+            json_object_outline(obj, base_path, table, depth, remaining_nodes)
+        }
+        JsonAstValue::Array(arr) => {
+            json_array_outline(arr, base_path, table, depth, remaining_nodes)
+        }
         _ => Vec::new(),
     }
 }
@@ -886,46 +926,54 @@ fn json_object_outline(
     base_path: &str,
     table: &OffsetTable<'_>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Vec<StructuredOutlineItem> {
-    obj.properties
-        .iter()
-        .take(500)
-        .map(|prop| {
-            let name = prop.name.as_str().to_string();
-            let path = format!("{base_path}{}", format_json_path_segment(&name));
-            let span = prop.range();
-            let (line, col) = table.byte_to_line_utf16(span.start);
-            let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
-            let (kind, detail, children) = match &prop.value {
-                JsonAstValue::Object(inner) => (
-                    "object",
-                    Some(format!("{{ {} }}", inner.properties.len())),
-                    json_object_outline(inner, &path, table, depth + 1),
-                ),
-                JsonAstValue::Array(inner) => (
-                    "array",
-                    Some(format!("[ {} ]", inner.elements.len())),
-                    json_array_outline(inner, &path, table, depth + 1),
-                ),
-                JsonAstValue::StringLit(s) => {
-                    ("string", Some(truncate_preview(&s.value, 40)), Vec::new())
-                }
-                JsonAstValue::NumberLit(n) => ("number", Some(n.value.to_string()), Vec::new()),
-                JsonAstValue::BooleanLit(b) => ("boolean", Some(b.value.to_string()), Vec::new()),
-                JsonAstValue::NullKeyword(_) => ("null", Some("null".to_string()), Vec::new()),
-            };
-            StructuredOutlineItem {
-                name,
-                detail,
-                kind: kind.to_string(),
-                path,
-                line,
-                utf16_column: col,
-                end_line,
-                children,
+    // Enforce both recursion depth and a global node budget so deeply nested
+    // or wide JSON schemas never produce unbounded outline trees over FFI.
+    if depth >= JSON_OUTLINE_MAX_DEPTH || *remaining_nodes == 0 {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for prop in obj.properties.iter().take(500) {
+        if *remaining_nodes == 0 {
+            break;
+        }
+        *remaining_nodes -= 1;
+        let name = prop.name.as_str().to_string();
+        let path = format!("{base_path}{}", format_json_path_segment(&name));
+        let span = prop.range();
+        let (line, col) = table.byte_to_line_utf16(span.start);
+        let end_line = table.byte_to_line(span.end.saturating_sub(1));
+        let (kind, detail, children) = match &prop.value {
+            JsonAstValue::Object(inner) => (
+                "object",
+                Some(format!("{{ {} }}", inner.properties.len())),
+                json_object_outline(inner, &path, table, depth + 1, remaining_nodes),
+            ),
+            JsonAstValue::Array(inner) => (
+                "array",
+                Some(format!("[ {} ]", inner.elements.len())),
+                json_array_outline(inner, &path, table, depth + 1, remaining_nodes),
+            ),
+            JsonAstValue::StringLit(s) => {
+                ("string", Some(truncate_preview(&s.value, 40)), Vec::new())
             }
-        })
-        .collect()
+            JsonAstValue::NumberLit(n) => ("number", Some(n.value.to_string()), Vec::new()),
+            JsonAstValue::BooleanLit(b) => ("boolean", Some(b.value.to_string()), Vec::new()),
+            JsonAstValue::NullKeyword(_) => ("null", Some("null".to_string()), Vec::new()),
+        };
+        items.push(StructuredOutlineItem {
+            name,
+            detail,
+            kind: kind.to_string(),
+            path,
+            line,
+            utf16_column: col,
+            end_line,
+            children,
+        });
+    }
+    items
 }
 
 fn json_array_outline(
@@ -933,18 +981,24 @@ fn json_array_outline(
     base_path: &str,
     table: &OffsetTable<'_>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) -> Vec<StructuredOutlineItem> {
-    arr.elements
-        .iter()
-        .enumerate()
-        .take(200)
-        .filter_map(|(idx, elem)| {
-            let path = format!("{base_path}[{idx}]");
-            let span = elem.range();
-            let (line, col) = table.byte_to_line_utf16(span.start);
-            let (end_line, _) = table.byte_to_line_utf16(span.end.saturating_sub(1));
-            match elem {
-                JsonAstValue::Object(inner) => Some(StructuredOutlineItem {
+    if depth >= JSON_OUTLINE_MAX_DEPTH || *remaining_nodes == 0 {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for (idx, elem) in arr.elements.iter().enumerate().take(200) {
+        if *remaining_nodes == 0 {
+            break;
+        }
+        let path = format!("{base_path}[{idx}]");
+        let span = elem.range();
+        let item = match elem {
+            JsonAstValue::Object(inner) => {
+                *remaining_nodes -= 1;
+                let (line, col) = table.byte_to_line_utf16(span.start);
+                let end_line = table.byte_to_line(span.end.saturating_sub(1));
+                Some(StructuredOutlineItem {
                     name: format!("[{idx}]"),
                     detail: Some(format!("{{ {} }}", inner.properties.len())),
                     kind: "object".to_string(),
@@ -952,9 +1006,14 @@ fn json_array_outline(
                     line,
                     utf16_column: col,
                     end_line,
-                    children: json_object_outline(inner, &path, table, depth + 1),
-                }),
-                JsonAstValue::Array(inner) => Some(StructuredOutlineItem {
+                    children: json_object_outline(inner, &path, table, depth + 1, remaining_nodes),
+                })
+            }
+            JsonAstValue::Array(inner) => {
+                *remaining_nodes -= 1;
+                let (line, col) = table.byte_to_line_utf16(span.start);
+                let end_line = table.byte_to_line(span.end.saturating_sub(1));
+                Some(StructuredOutlineItem {
                     name: format!("[{idx}]"),
                     detail: Some(format!("[ {} ]", inner.elements.len())),
                     kind: "array".to_string(),
@@ -962,12 +1021,16 @@ fn json_array_outline(
                     line,
                     utf16_column: col,
                     end_line,
-                    children: json_array_outline(inner, &path, table, depth + 1),
-                }),
-                _ => None,
+                    children: json_array_outline(inner, &path, table, depth + 1, remaining_nodes),
+                })
             }
-        })
-        .collect()
+            _ => None,
+        };
+        if let Some(node) = item {
+            items.push(node);
+        }
+    }
+    items
 }
 
 fn collect_json_cursor_context(
@@ -1205,6 +1268,7 @@ fn inspect_yaml(
     source: &str,
     table: &OffsetTable<'_>,
     cursor_byte: usize,
+    include_outline: bool,
 ) -> StructuredInspectResponse {
     let mut diagnostics = Vec::new();
     let mut outline = Vec::new();
@@ -1223,20 +1287,22 @@ fn inspect_yaml(
                 match event {
                     YamlEvent::MappingStart(_, _) => {
                         let key_seg = update_yaml_frame_on_value(&mut stack);
-                        let path = build_yaml_path(&stack, key_seg.as_deref());
-                        if let Some(key) = key_seg {
-                            if stack.len() <= 3 {
-                                let (line, col) = table.byte_to_line_utf16(s_byte);
-                                outline.push(StructuredOutlineItem {
-                                    name: key,
-                                    detail: Some("mapping".to_string()),
-                                    kind: "object".to_string(),
-                                    path,
-                                    line,
-                                    utf16_column: col,
-                                    end_line: line,
-                                    children: Vec::new(),
-                                });
+                        if include_outline {
+                            if let Some(key) = key_seg {
+                                if stack.len() <= 3 {
+                                    let path = build_yaml_path(&stack, Some(key.as_str()));
+                                    let (line, col) = table.byte_to_line_utf16(s_byte);
+                                    outline.push(StructuredOutlineItem {
+                                        name: key,
+                                        detail: Some("mapping".to_string()),
+                                        kind: "object".to_string(),
+                                        path,
+                                        line,
+                                        utf16_column: col,
+                                        end_line: line,
+                                        children: Vec::new(),
+                                    });
+                                }
                             }
                         }
                         stack.push(YamlFrame {
@@ -1258,20 +1324,22 @@ fn inspect_yaml(
                     }
                     YamlEvent::SequenceStart(_, _) => {
                         let key_seg = update_yaml_frame_on_value(&mut stack);
-                        let path = build_yaml_path(&stack, key_seg.as_deref());
-                        if let Some(key) = key_seg {
-                            if stack.len() <= 3 {
-                                let (line, col) = table.byte_to_line_utf16(s_byte);
-                                outline.push(StructuredOutlineItem {
-                                    name: key,
-                                    detail: Some("sequence".to_string()),
-                                    kind: "array".to_string(),
-                                    path,
-                                    line,
-                                    utf16_column: col,
-                                    end_line: line,
-                                    children: Vec::new(),
-                                });
+                        if include_outline {
+                            if let Some(key) = key_seg {
+                                if stack.len() <= 3 {
+                                    let path = build_yaml_path(&stack, Some(key.as_str()));
+                                    let (line, col) = table.byte_to_line_utf16(s_byte);
+                                    outline.push(StructuredOutlineItem {
+                                        name: key,
+                                        detail: Some("sequence".to_string()),
+                                        kind: "array".to_string(),
+                                        path,
+                                        line,
+                                        utf16_column: col,
+                                        end_line: line,
+                                        children: Vec::new(),
+                                    });
+                                }
                             }
                         }
                         stack.push(YamlFrame {
@@ -1302,7 +1370,7 @@ fn inspect_yaml(
                                 parent.item_count += 1;
                             }
                             let path = build_yaml_path(&stack, None);
-                            if stack.len() == 1 {
+                            if include_outline && stack.len() == 1 {
                                 let (line, col) = table.byte_to_line_utf16(s_byte);
                                 outline.push(StructuredOutlineItem {
                                     name: value.to_string(),
@@ -1462,6 +1530,7 @@ fn inspect_xml(
     source: &str,
     table: &OffsetTable<'_>,
     cursor_byte: usize,
+    include_outline: bool,
 ) -> StructuredInspectResponse {
     let options = XmlParsingOptions {
         allow_dtd: true,
@@ -1475,8 +1544,10 @@ fn inspect_xml(
 
     match XmlDocument::parse_with_options(source, options) {
         Ok(doc) => {
-            let root = doc.root_element();
-            outline.push(xml_node_outline(root, "", table, 0));
+            if include_outline {
+                let root = doc.root_element();
+                outline.push(xml_node_outline(root, "", table, 0));
+            }
             let mut enclosing: Vec<XmlNode<'_, '_>> = Vec::new();
             for node in doc.descendants() {
                 if !node.is_element() {
@@ -1871,6 +1942,7 @@ fn inspect_toml(
     source: &str,
     table: &OffsetTable<'_>,
     cursor_byte: usize,
+    include_outline: bool,
 ) -> StructuredInspectResponse {
     let mut diagnostics = Vec::new();
     let mut outline = Vec::new();
@@ -1879,7 +1951,9 @@ fn inspect_toml(
 
     match TomlImDocument::parse(source) {
         Ok(doc) => {
-            outline = toml_table_outline(doc.as_table(), "", table);
+            if include_outline {
+                outline = toml_table_outline(doc.as_table(), "", table);
+            }
             collect_toml_cursor_context(
                 doc.as_table(),
                 "",
@@ -2424,6 +2498,7 @@ mod tests {
             source: source.to_string(),
             line: 3,
             utf16_column: 18,
+            include_outline: true,
         });
         assert!(result.diagnostics.is_empty());
         assert_eq!(
@@ -2459,6 +2534,7 @@ mod tests {
             source: xml.to_string(),
             line: 1,
             utf16_column: 5,
+            include_outline: true,
         });
         assert_eq!(
             xml_inspect.path_at_cursor.as_deref(),
@@ -2480,6 +2556,7 @@ mod tests {
             source: jsonl.to_string(),
             line: 1,
             utf16_column: 17,
+            include_outline: true,
         });
         assert_eq!(inspected.format, "jsonl");
         assert!(inspected.diagnostics.is_empty());
@@ -2504,5 +2581,123 @@ mod tests {
         .unwrap();
         assert_eq!(as_json.target_extension.as_deref(), Some("json"));
         assert!(as_json.text.trim_start().starts_with('['));
+    }
+
+    #[test]
+    fn offset_table_byte_to_line_matches_utf16_lookup_across_multibyte_lines() {
+        let source = "{\n  \"emoji\": \"🚀🎉\",\n  \"cjk\": \"中文\",\n  \"tail\": 1\n}\n";
+        let table = OffsetTable::new(source);
+        for (byte_offset, _) in source.char_indices() {
+            assert_eq!(
+                table.byte_to_line(byte_offset),
+                table.byte_to_line_utf16(byte_offset).0
+            );
+        }
+        assert_eq!(
+            table.byte_to_line(source.len()),
+            table.byte_to_line_utf16(source.len()).0
+        );
+        assert_eq!(OffsetTable::new("").byte_to_line(0), 0);
+    }
+
+    #[test]
+    fn json_outline_enforces_max_depth_and_global_node_cap() {
+        // Verify recursion depth is bounded even for nested objects deeper than 16 levels.
+        let mut deep = String::new();
+        for level in 0..24 {
+            deep.push_str(&format!("{{\"l{level}\":"));
+        }
+        deep.push_str("1");
+        for _ in 0..24 {
+            deep.push('}');
+        }
+        let deep_result = inspect(StructuredInspectRequest {
+            path: "deep.json".to_string(),
+            source: deep,
+            line: 0,
+            utf16_column: 0,
+            include_outline: true,
+        });
+        fn max_depth(items: &[StructuredOutlineItem]) -> usize {
+            items
+                .iter()
+                .map(|item| 1 + max_depth(&item.children))
+                .max()
+                .unwrap_or(0)
+        }
+        fn total_nodes(items: &[StructuredOutlineItem]) -> usize {
+            items
+                .iter()
+                .map(|item| 1 + total_nodes(&item.children))
+                .sum()
+        }
+        assert_eq!(max_depth(&deep_result.outline), JSON_OUTLINE_MAX_DEPTH);
+
+        // Verify wide multi-level Swagger-like JSON stays within the global 2,000-node budget.
+        let mut wide = String::from("{\n");
+        for i in 0..100 {
+            if i > 0 {
+                wide.push_str(",\n");
+            }
+            wide.push_str(&format!("  \"ep_{i}\": {{"));
+            for j in 0..40 {
+                if j > 0 {
+                    wide.push(',');
+                }
+                wide.push_str(&format!("\"f_{j}\": {j}"));
+            }
+            wide.push('}');
+        }
+        wide.push_str("\n}\n");
+        let wide_result = inspect(StructuredInspectRequest {
+            path: "swagger.json".to_string(),
+            source: wide,
+            line: 0,
+            utf16_column: 0,
+            include_outline: true,
+        });
+        assert!(wide_result.diagnostics.is_empty());
+        assert_eq!(total_nodes(&wide_result.outline), JSON_OUTLINE_MAX_NODES);
+    }
+
+    #[test]
+    fn structured_inspect_include_outline_defaults_true_and_omits_outline_when_false() {
+        let json_payload = serde_json::json!({
+            "path": "api.json",
+            "source": "{\n  \"server\": { \"port\": 8080 }\n}\n",
+            "line": 1,
+            "utf16Column": 18
+        });
+        let decoded: StructuredInspectRequest = serde_json::from_value(json_payload).unwrap();
+        assert!(decoded.include_outline);
+
+        let with_outline = inspect(decoded.clone());
+        assert!(!with_outline.outline.is_empty());
+        assert_eq!(
+            with_outline.path_at_cursor.as_deref(),
+            Some("$.server.port")
+        );
+
+        let without_outline = inspect(StructuredInspectRequest {
+            include_outline: false,
+            ..decoded
+        });
+        assert!(without_outline.outline.is_empty());
+        assert!(without_outline.diagnostics.is_empty());
+        assert_eq!(
+            without_outline.path_at_cursor.as_deref(),
+            Some("$.server.port")
+        );
+        assert!(!without_outline.selection_stack.is_empty());
+
+        let invalid_without_outline = inspect(StructuredInspectRequest {
+            path: "broken.json".to_string(),
+            source: "{ \"a\": }".to_string(),
+            line: 0,
+            utf16_column: 0,
+            include_outline: false,
+        });
+        assert!(invalid_without_outline.outline.is_empty());
+        assert_eq!(invalid_without_outline.diagnostics.len(), 1);
     }
 }

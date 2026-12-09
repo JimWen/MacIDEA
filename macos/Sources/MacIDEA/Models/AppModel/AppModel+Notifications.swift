@@ -3,12 +3,18 @@ import Foundation
 private enum WorkbenchNotificationTiming {
     static let maximumVisibleCount = 3
 
-    static func displayDuration(for notification: WorkbenchNotification) -> Duration {
+    static func displayDuration(
+        for notification: WorkbenchNotification,
+        scale: NotificationDurationScale = .standard
+    ) -> Duration {
+        let baseSeconds: Double
         switch notification.severity {
-        case .error: .seconds(12)
-        case .warning: .seconds(8)
-        case .information, .success: .seconds(4)
+        case .error: baseSeconds = 12
+        case .warning: baseSeconds = 8
+        case .information, .success: baseSeconds = 4
         }
+        let scaledMillis = max(1000, Int((baseSeconds * scale.multiplier * 1000).rounded()))
+        return .milliseconds(scaledMillis)
     }
 }
 
@@ -27,17 +33,28 @@ extension AppModel {
             notifications.removeLast(notifications.count - 100)
         }
 
+        // Always record notifications in the history center, but suppress floating
+        // balloon popups when disabled (Do Not Disturb) or below the configured severity.
+        guard settings.notificationsShowPopups,
+              settings.notificationsMinimumPopupSeverity.allowsPopup(for: severity) else {
+            return
+        }
+
+        let duration = WorkbenchNotificationTiming.displayDuration(
+            for: notification,
+            scale: settings.notificationsDurationScale
+        )
         activeNotifications.append(notification)
         if activeNotifications.count > WorkbenchNotificationTiming.maximumVisibleCount {
             let removed = activeNotifications.removeFirst()
             cancelNotificationDismissal(for: removed.id)
         }
         if areNotificationsHovered {
-            notificationRemainingDurations[notification.id] = WorkbenchNotificationTiming.displayDuration(for: notification)
+            notificationRemainingDurations[notification.id] = duration
         } else {
             scheduleNotificationDismissal(
                 for: notification,
-                after: WorkbenchNotificationTiming.displayDuration(for: notification)
+                after: duration
             )
         }
     }
@@ -76,7 +93,10 @@ extension AppModel {
         } else {
             for notification in activeNotifications {
                 let remaining = notificationRemainingDurations.removeValue(forKey: notification.id)
-                    ?? WorkbenchNotificationTiming.displayDuration(for: notification)
+                    ?? WorkbenchNotificationTiming.displayDuration(
+                        for: notification,
+                        scale: settings.notificationsDurationScale
+                    )
                 scheduleNotificationDismissal(for: notification, after: remaining)
             }
         }

@@ -95,6 +95,9 @@ enum MacIDEAActionRegistry {
             action("toggle-find", model: model) {
                 model.toggleDockedTool(.find, defaultZone: .leftTop) { model.toggleSidebar(.search) }
             },
+            action("toggle-todo", model: model) {
+                model.toggleDockedTool(.todo, defaultZone: .leftTop) { model.toggleSidebar(.todo) }
+            },
             action("toggle-database", model: model) {
                 model.toggleDockedTool(.database, defaultZone: .leftTop) { model.toggleSidebar(.database) }
             },
@@ -141,6 +144,7 @@ enum MacIDEAActionRegistry {
             action("toggle-plugins", model: model) { model.togglePluginPanel() },
             action("hide-all-tool-windows", model: model) { model.hideAllToolWindows() },
             action("toggle-soft-wrap", model: model) { model.toggleSoftWrap() },
+            action("toggle-compact-mode", model: model) { model.settings.compactModeEnabled.toggle() },
             action("toggle-blame", model: model) {
                 if let url = model.activeDocument?.url { model.toggleBlame(for: url) }
             },

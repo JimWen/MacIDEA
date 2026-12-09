@@ -6,45 +6,95 @@ struct GitExecutionSettingsView: View {
     @ObservedObject var settings: AppSettings
     @State private var feature: GitFeatureModel?
     @State private var executable = ""
-    @State private var showsAdvanced = true
+    @State private var showsAdvanced = false
 
     var body: some View {
-        GitSettingsCard {
-            GitSettingsHeader(icon: "arrow.triangle.branch", title: "Git execution", subtitle: "Choose how MacIDEA locates Git and handles credentials.")
-
-            GitSettingsRow("Git executable") {
-                HStack(spacing: 8) {
-                    TextField("Use Git from PATH", text: $executable)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: .infinity)
-                    Button("Save") { settings.gitExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .buttonStyle(MacIDEAPrimaryButtonStyle(backgroundColor: MacIDEATheme.settingsPrimaryAction, restingOpacity: 1))
+        VStack(alignment: .leading, spacing: MacIDEASettingsLayout.sectionSpacing) {
+            MacIDEASettingsSection(
+                "Git execution",
+                subtitle: "Choose how MacIDEA locates Git and handles credentials."
+            ) {
+                MacIDEASettingsFormRow("Git executable") {
+                    HStack(spacing: 8) {
+                        TextField("Use Git from PATH", text: $executable)
+                            .macideaSettingsTextField()
+                            .frame(maxWidth: .infinity)
+                        Button("Save") {
+                            settings.gitExecutable = executable.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        .buttonStyle(MacIDEAPrimaryButtonStyle(
+                            backgroundColor: MacIDEATheme.settingsPrimaryAction,
+                            restingOpacity: 1
+                        ))
                         .disabled(executable == settings.gitExecutable)
-                    Button("Use Git from PATH") { executable = ""; settings.gitExecutable = "" }
+                        Button("Use Git from PATH") {
+                            executable = ""
+                            settings.gitExecutable = ""
+                        }
                         .buttonStyle(MacIDEASecondaryButtonStyle())
+                    }
+                }
+
+                MacIDEASettingsFormRow(
+                    "Credentials",
+                    helpText: "Git can request credentials in MacIDEA. Passwords are not saved by MacIDEA; the selected Git helper controls credential storage."
+                ) {
+                    MacIDEASettingsCheckbox(
+                        isOn: $settings.gitUseCredentialHelper,
+                        title: "Use credential helper"
+                    )
+                }
+
+                MacIDEASettingsFormRow(
+                    "Save local changes with",
+                    helpText: LocalizedStringKey(settings.gitSaveChangesPolicy.description)
+                ) {
+                    MacIDEASettingsSelect(
+                        selection: $settings.gitSaveChangesPolicy,
+                        options: GitSaveChangesPolicy.allCases,
+                        width: 220,
+                        accessibilityLabel: "Save local changes with",
+                        title: \GitSaveChangesPolicy.title
+                    )
                 }
             }
 
-            VStack(alignment: .leading, spacing: 7) {
-                GitSettingsRow("Credentials") {
-                    Toggle("Use credential helper", isOn: $settings.gitUseCredentialHelper)
+            MacIDEASettingsSection(
+                "Fetch defaults",
+                subtitle: "Set the defaults used by ordinary Fetch in every project."
+            ) {
+                GitFetchPolicyControls(options: $settings.gitFetchOptions)
+
+                Text("Credentials use your existing Git helper and SSH configuration.")
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+
+                Button("Reset Fetch defaults") {
+                    settings.gitFetchOptions = GitFetchOptions()
                 }
-                Text("Git can request credentials in MacIDEA. Passwords are not saved by MacIDEA; the selected Git helper controls credential storage.")
-                    .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
-                    .padding(.leading, 150)
-                    .fixedSize(horizontal: false, vertical: true)
+                .buttonStyle(MacIDEASecondaryButtonStyle())
             }
 
-            DisclosureGroup(isExpanded: $showsAdvanced) {
-                if showsAdvanced, let feature {
-                    GitExecutionConfigurationPane(feature: feature, editor: feature.executionSettings,
-                        preferencesKey: "\(settings.gitExecutable)|\(settings.gitUseCredentialHelper)|\(settings.gitFetchOptions)",
-                        applicationFetchDefaults: settings.gitFetchOptions)
+            MacIDEASettingsSection("Git behavior and configuration") {
+                DisclosureGroup(isExpanded: $showsAdvanced) {
+                    if showsAdvanced, let feature {
+                        GitExecutionConfigurationPane(
+                            feature: feature,
+                            editor: feature.executionSettings,
+                            preferencesKey: "\(settings.gitExecutable)|\(settings.gitUseCredentialHelper)|\(settings.gitFetchOptions)",
+                            applicationFetchDefaults: settings.gitFetchOptions
+                        )
                         .padding(.top, 12)
+                    } else if showsAdvanced {
+                        Text("Open a project to inspect and override repository Git configuration.")
+                            .font(MacIDEATheme.smallFont)
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                            .padding(.top, 8)
+                    }
+                } label: {
+                    Label("Repository & global Git configuration", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 12.5, weight: .medium))
                 }
-            } label: {
-                Label("Git behavior and configuration", systemImage: "slider.horizontal.3")
-                    .font(.system(size: 12.5, weight: .semibold))
             }
         }
         .task(id: model.workspaceURL) {
@@ -55,51 +105,6 @@ struct GitExecutionSettingsView: View {
             guard !Task.isCancelled, model.workspaceURL == requestedWorkspace else { return }
             feature = activated
         }
-    }
-}
-
-struct GitSettingsCard<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14, content: { content })
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .bottom) { Rectangle().fill(MacIDEATheme.divider).frame(height: 1) }
-    }
-}
-
-struct GitSettingsHeader: View {
-    let icon: String
-    let title: LocalizedStringKey
-    let subtitle: LocalizedStringKey
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 14, weight: .semibold))
-            Text(subtitle).font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
-        }
-    }
-}
-
-struct GitSettingsRow<Content: View>: View {
-    let title: LocalizedStringKey
-    @ViewBuilder let content: Content
-
-    init(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.content = content()
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text(title)
-                .frame(width: 138, alignment: .leading)
-            content
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(minHeight: 30)
     }
 }
 
@@ -114,51 +119,91 @@ private struct GitExecutionConfigurationPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            GitPaneSectionHeader(
-                title: "Where should this apply?",
-                subtitle: "Choose whether this setting belongs to the open repository or to Git everywhere."
-            )
-            GitSettingsRow("Configuration scope") {
-                Picker("Configuration scope", selection: $scope) {
-                    Text("Current repository").tag("local")
-                    Text("Global Git configuration").tag("global")
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
+            MacIDEASettingsFormRow(
+                "Configuration scope",
+                helpText: "Choose whether this setting belongs to the open repository or to Git everywhere."
+            ) {
+                MacIDEASettingsSegmentedControl(
+                    selection: $scope,
+                    options: ["local", "global"],
+                    width: 320,
+                    title: { $0 == "local" ? "Current repository" : "Global Git configuration" }
+                )
             }
 
             GitBranchContextView(feature: feature, remoteURL: remoteURL)
 
             if let snapshot = editor.snapshot {
                 GitStatusBanner(snapshot: snapshot)
-                if let error = snapshot.fetchError { Text(verbatim: error.message).foregroundStyle(MacIDEATheme.error) }
+                if let error = snapshot.fetchError {
+                    Text(verbatim: error.message)
+                        .font(MacIDEATheme.smallFont)
+                        .foregroundStyle(MacIDEATheme.error)
+                }
 
                 GitPaneSectionHeader(
                     title: "Git configuration",
                     subtitle: "Choose a behavior on the right. MacIDEA shows the value Git is using and the value a reset would restore."
                 )
-                HStack(spacing: 10) {
-                    Image(systemName: "slider.horizontal.3")
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                    Text("Show Git key names")
-                        .font(.system(size: 11.5, weight: .medium))
-                    Toggle("Show Git key names", isOn: $showsTechnicalDetails)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                }
-                .foregroundStyle(MacIDEATheme.secondaryText)
-                configurationGroup("Update", subtitle: "How Pull and Update Project combine your local and remote commits.", icon: "arrow.triangle.2.circlepath", fields: snapshot.fields.filter(isUpdateField), entries: snapshot.entries, fetchOptions: snapshot.fetchOptions)
-                configurationGroup("Fetch", subtitle: "What Fetch removes or downloads before you start working.", icon: "arrow.down.circle", fields: snapshot.fields.filter(isFetchField), entries: snapshot.entries, fetchOptions: snapshot.fetchOptions)
-                configurationGroup("Push", subtitle: "Where Push goes when you do not choose a target explicitly.", icon: "arrow.up.circle", fields: snapshot.fields.filter(isPushField), entries: snapshot.entries, fetchOptions: snapshot.fetchOptions)
-                configurationGroup("Credentials", subtitle: "How Git matches and stores credentials for remote operations.", icon: "key", fields: snapshot.fields.filter(isCredentialField), entries: snapshot.entries, fetchOptions: snapshot.fetchOptions)
+
+                MacIDEASettingsCheckbox(
+                    isOn: $showsTechnicalDetails,
+                    title: "Show Git key names"
+                )
+
+                configurationGroup(
+                    "Update",
+                    subtitle: "How Pull and Update Project combine your local and remote commits.",
+                    icon: "arrow.triangle.2.circlepath",
+                    fields: snapshot.fields.filter(isUpdateField),
+                    entries: snapshot.entries,
+                    fetchOptions: snapshot.fetchOptions
+                )
+                configurationGroup(
+                    "Fetch",
+                    subtitle: "What Fetch removes or downloads before you start working.",
+                    icon: "arrow.down.circle",
+                    fields: snapshot.fields.filter(isFetchField),
+                    entries: snapshot.entries,
+                    fetchOptions: snapshot.fetchOptions
+                )
+                configurationGroup(
+                    "Push",
+                    subtitle: "Where Push goes when you do not choose a target explicitly.",
+                    icon: "arrow.up.circle",
+                    fields: snapshot.fields.filter(isPushField),
+                    entries: snapshot.entries,
+                    fetchOptions: snapshot.fetchOptions
+                )
+                configurationGroup(
+                    "Credentials",
+                    subtitle: "How Git matches and stores credentials for remote operations.",
+                    icon: "key",
+                    fields: snapshot.fields.filter(isCredentialField),
+                    entries: snapshot.entries,
+                    fetchOptions: snapshot.fetchOptions
+                )
             }
-            if let key = editor.savedKey { Text("Git configuration saved: \(key)").foregroundStyle(MacIDEATheme.accent) }
-            if let error = editor.errorMessage { Text(verbatim: error).foregroundStyle(MacIDEATheme.error).textSelection(.enabled) }
+
+            if let key = editor.savedKey {
+                Text("Git configuration saved: \(key)")
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.accent)
+            }
+            if let error = editor.errorMessage {
+                Text(verbatim: error)
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.error)
+                    .textSelection(.enabled)
+            }
             if editor.isBusy { ProgressView().controlSize(.small) }
+
             HStack {
-                Spacer(minLength: 150)
-                Button("Reload Git Configuration") { Task { await editor.load(at: feature.repositorySetupRoot, scope: scope) } }
-                    .buttonStyle(MacIDEASecondaryButtonStyle())
+                Spacer()
+                Button("Reload Git Configuration") {
+                    Task { await editor.load(at: feature.repositorySetupRoot, scope: scope) }
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle())
             }
         }
         .disabled(editor.isBusy)
@@ -185,13 +230,21 @@ private struct GitExecutionConfigurationPane: View {
             remoteURL = value
         }
     }
+
     private func save(_ field: GitConfigurationField, value: String?) {
         guard let root = feature.repositorySetupRoot else { return }
         Task { await feature.saveExecutionConfiguration(at: root, field: field, value: value) }
     }
 
     @ViewBuilder
-    private func configurationGroup(_ title: LocalizedStringKey, subtitle: LocalizedStringKey, icon: String, fields: [GitConfigurationField], entries: [GitConfigurationEntry], fetchOptions: GitFetchOptions?) -> some View {
+    private func configurationGroup(
+        _ title: LocalizedStringKey,
+        subtitle: LocalizedStringKey,
+        icon: String,
+        fields: [GitConfigurationField],
+        entries: [GitConfigurationEntry],
+        fetchOptions: GitFetchOptions?
+    ) -> some View {
         if !fields.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .top, spacing: 9) {
@@ -202,7 +255,7 @@ private struct GitExecutionConfigurationPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(.system(size: 13, weight: .semibold))
                         Text(subtitle)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(MacIDEATheme.secondaryText)
                     }
                     Spacer(minLength: 12)
@@ -232,9 +285,11 @@ private struct GitExecutionConfigurationPane: View {
                 }
             }
             .padding(12)
-            .background(MacIDEATheme.settingsSurface.opacity(0.48))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).stroke(MacIDEATheme.inputBorder.opacity(0.65), lineWidth: 1) }
+            .macideaRoundedControlBackground(MacIDEATheme.inputBackground.opacity(0.55))
+            .overlay {
+                RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                    .stroke(MacIDEATheme.divider, lineWidth: 1)
+            }
         }
     }
 
@@ -337,7 +392,7 @@ private struct GitStatusBanner: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: snapshot.executable == nil ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(snapshot.executable == nil ? MacIDEATheme.warning : MacIDEATheme.success)
             VStack(alignment: .leading, spacing: 3) {
                 Text(LocalizedStringKey(snapshot.executable == nil ? "Git was not found" : "Git is ready"))
@@ -349,16 +404,18 @@ private struct GitStatusBanner: View {
                         Text("Choose a Git executable above to continue.")
                     }
                 }
-                    .font(MacIDEATheme.smallFont)
-                    .foregroundStyle(MacIDEATheme.secondaryText)
-                    .lineLimit(1)
+                .font(MacIDEATheme.smallFont)
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .lineLimit(1)
             }
             Spacer(minLength: 8)
         }
         .padding(11)
-        .background(MacIDEATheme.settingsSurface.opacity(0.72))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .overlay { RoundedRectangle(cornerRadius: 7).stroke(MacIDEATheme.inputBorder.opacity(0.7), lineWidth: 1) }
+        .macideaRoundedControlBackground(MacIDEATheme.inputBackground.opacity(0.65))
+        .overlay {
+            RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                .stroke(MacIDEATheme.divider, lineWidth: 1)
+        }
     }
 }
 
@@ -399,11 +456,13 @@ private struct GitBranchContextView: View {
                 }
             }
         }
-        .padding(10)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MacIDEATheme.settingsSurface.opacity(0.58))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .overlay { RoundedRectangle(cornerRadius: 7).stroke(MacIDEATheme.inputBorder.opacity(0.62), lineWidth: 1) }
+        .macideaRoundedControlBackground(MacIDEATheme.inputBackground.opacity(0.55))
+        .overlay {
+            RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius)
+                .stroke(MacIDEATheme.divider, lineWidth: 1)
+        }
     }
 
     @ViewBuilder
@@ -431,8 +490,8 @@ private struct GitBranchContextView: View {
             return upstream
         }
         return feature.gitReferences.isEmpty && feature.currentBranch != "No Git"
-            ? String(localized: "Loading branch details…")
-            : String(localized: "No upstream configured")
+            ? MacIDEASettingsLocalization.localizedString("Loading branch details…")
+            : MacIDEASettingsLocalization.localizedString("No upstream configured")
     }
 
     private var remoteValue: String {
@@ -440,8 +499,8 @@ private struct GitBranchContextView: View {
             return remote
         }
         return feature.gitReferences.isEmpty && feature.currentBranch != "No Git"
-            ? String(localized: "Loading branch details…")
-            : String(localized: "No remote")
+            ? MacIDEASettingsLocalization.localizedString("Loading branch details…")
+            : MacIDEASettingsLocalization.localizedString("No remote")
     }
 
     private var remoteURLValue: LocalizedStringKey {
@@ -483,7 +542,7 @@ private struct GitEditableConfigurationRow: View {
                     }
                 }
                 Text(description)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(MacIDEATheme.secondaryText)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)

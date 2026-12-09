@@ -614,6 +614,7 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
     private var knownPluginProfilesByID: [String: LanguageSyntaxProfile] = [:]
     private var pluginEnrichmentsByID: [String: LanguageSyntaxEnrichment] = [:]
     private var disabledLanguageIDs: Set<String> = []
+    private var customFileAssociations: [String: String] = [:]
     private var _revision: UInt64 = 0
 
     public init(
@@ -670,6 +671,106 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             }
             _revision &+= 1
         }
+    }
+
+    /// Replaces user-configured file-pattern/extension-to-language associations
+    /// (for example `"*.conf" -> "ini"`, `"makefile.local" -> "make"`, `"jsonc" -> "json"`).
+    public func setCustomFileAssociations(_ associations: [String: String]) {
+        var normalized: [String: String] = [:]
+        for (rawPattern, rawLanguageID) in associations {
+            let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let languageID = rawLanguageID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !pattern.isEmpty, !languageID.isEmpty else { continue }
+            normalized[pattern] = languageID
+        }
+        lock.withLock {
+            guard customFileAssociations != normalized else { return }
+            customFileAssociations = normalized
+            _revision &+= 1
+        }
+    }
+
+    /// Resolves a user-configured language override for `fileName` / `fileExtension`,
+    /// preferring exact filename matches, then wildcard patterns, then extension rules.
+    public func customLanguageID(fileName: String?, fileExtension: String) -> String? {
+        let snapshot = lock.withLock { customFileAssociations }
+        guard !snapshot.isEmpty else { return nil }
+        return Self.resolveCustomLanguageID(
+            in: snapshot,
+            fileName: fileName,
+            fileExtension: fileExtension
+        )
+    }
+
+    private static func resolveCustomLanguageID(
+        in associations: [String: String],
+        fileName: String?,
+        fileExtension: String
+    ) -> String? {
+        let normalizedName = fileName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let normalizedExt = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+
+        if !normalizedName.isEmpty, let exact = associations[normalizedName] {
+            return exact
+        }
+
+        if !normalizedName.isEmpty {
+            let wildcardMatches = associations
+                .filter { $0.key.contains("*") || $0.key.contains("?") }
+                .sorted { lhs, rhs in
+                    if lhs.key.count != rhs.key.count { return lhs.key.count > rhs.key.count }
+                    return lhs.key < rhs.key
+                }
+            for (pattern, languageID) in wildcardMatches {
+                if matchesGlob(normalizedName, pattern: pattern) {
+                    return languageID
+                }
+            }
+        }
+
+        if !normalizedExt.isEmpty {
+            if let dotMatch = associations["." + normalizedExt] {
+                return dotMatch
+            }
+            if let starDotMatch = associations["*." + normalizedExt] {
+                return starDotMatch
+            }
+            if let bareMatch = associations[normalizedExt] {
+                return bareMatch
+            }
+        }
+        return nil
+    }
+
+    private static func matchesGlob(_ text: String, pattern: String) -> Bool {
+        let textChars = Array(text)
+        let patChars = Array(pattern)
+        var t = 0
+        var p = 0
+        var starIdx = -1
+        var matchIdx = 0
+        while t < textChars.count {
+            if p < patChars.count && (patChars[p] == "?" || patChars[p] == textChars[t]) {
+                t += 1
+                p += 1
+            } else if p < patChars.count && patChars[p] == "*" {
+                starIdx = p
+                matchIdx = t
+                p += 1
+            } else if starIdx != -1 {
+                p = starIdx + 1
+                matchIdx += 1
+                t = matchIdx
+            } else {
+                return false
+            }
+        }
+        while p < patChars.count && patChars[p] == "*" {
+            p += 1
+        }
+        return p == patChars.count
     }
 
     public func enrichment(for languageID: String) -> LanguageSyntaxEnrichment {
@@ -773,8 +874,8 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
         fileName: String?,
         fileExtension: String
     ) -> LanguageSyntaxProfile? {
-        let (profiles, overrides, disabled) = lock.withLock {
-            () -> ([LanguageSyntaxProfile], [String: LanguageSyntaxProfile], Set<String>) in
+        let (profiles, overrides, disabled, customAssociations) = lock.withLock {
+            () -> ([LanguageSyntaxProfile], [String: LanguageSyntaxProfile], Set<String>, [String: String]) in
             var merged = builtInByID.filter { !disabledLanguageIDs.contains($0.key) }
             for (id, profile) in pluginOverridesByID where !disabledLanguageIDs.contains(id) {
                 merged[id] = profile
@@ -782,7 +883,8 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             return (
                 merged.values.sorted { $0.languageID < $1.languageID },
                 pluginOverridesByID,
-                disabledLanguageIDs
+                disabledLanguageIDs,
+                customFileAssociations
             )
         }
         if let rawID = languageID?.lowercased(), !rawID.isEmpty {
@@ -798,6 +900,16 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             if let exact = overrides[normalizedID] ?? builtInByID[normalizedID] {
                 return exact
             }
+        }
+        if !customAssociations.isEmpty,
+           let customID = Self.resolveCustomLanguageID(
+               in: customAssociations,
+               fileName: fileName,
+               fileExtension: fileExtension
+           ),
+           !disabled.contains(customID),
+           let customProfile = overrides[customID] ?? builtInByID[customID] {
+            return customProfile
         }
         if let normalizedName = fileName?.lowercased(), !normalizedName.isEmpty {
             if let byName = profiles.first(where: { $0.fileNames.contains(normalizedName) }) {

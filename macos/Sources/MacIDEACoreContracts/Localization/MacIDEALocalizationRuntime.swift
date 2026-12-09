@@ -49,7 +49,7 @@ public final class MacIDEALocalizationRuntime: @unchecked Sendable {
 
     public static let didChangeNotification = Notification.Name("MacIDEALocalizationRuntimeDidChange")
 
-    private struct LoadedPack {
+    private struct LoadedPack: Equatable {
         let descriptor: AvailableLanguagePack
         let messages: [String: String]
     }
@@ -120,15 +120,24 @@ public final class MacIDEALocalizationRuntime: @unchecked Sendable {
             isBuiltIn: false
         )
         let pack = LoadedPack(descriptor: descriptor, messages: messages)
-        lock.withLock {
+        let changed: Bool = lock.withLock {
+            // Re-registering an identical pack (e.g. when a new project window initializes
+            // its own service container) must stay idempotent so we do not bump `revision`
+            // and trigger a full SwiftUI view-tree teardown across every open window.
+            if packsByPluginID[pluginID] == pack && packsByLocale[normalized] == pack {
+                return false
+            }
             if let old = packsByPluginID[pluginID] {
                 packsByLocale.removeValue(forKey: old.descriptor.locale)
             }
             packsByPluginID[pluginID] = pack
             packsByLocale[normalized] = pack
             revisionStorage &+= 1
+            return true
         }
-        notifyChanged()
+        if changed {
+            notifyChanged()
+        }
     }
 
     public func unregisterPack(pluginID: String) {

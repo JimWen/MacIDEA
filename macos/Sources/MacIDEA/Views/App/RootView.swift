@@ -347,8 +347,10 @@ final class MacIDEAWindowCoordinator: NSObject, NSWindowDelegate {
             restoredWorkspaceFrame = nil
             startMonitoringCloseCommand()
         }
-        apply(layout, title: title, to: window)
-        if let windowID { windowPresentation?.attach(window, id: windowID, layout: layout) }
+        applyChrome(layout, title: title, to: window)
+        let attachment = windowID.flatMap { windowPresentation?.attach(window, id: $0, layout: layout) }
+        if attachment?.wasClosed == true { return }
+        applyFrameIfNeeded(for: layout, to: window, attachment: attachment)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -475,7 +477,7 @@ final class MacIDEAWindowCoordinator: NSObject, NSWindowDelegate {
         }
     }
 
-    private func apply(_ layout: MacIDEAWindowLayout, title: String?, to window: NSWindow) {
+    private func applyChrome(_ layout: MacIDEAWindowLayout, title: String?, to window: NSWindow) {
         if window.contentMinSize != layout.minimumContentSize {
             window.contentMinSize = layout.minimumContentSize
         }
@@ -505,10 +507,29 @@ final class MacIDEAWindowCoordinator: NSObject, NSWindowDelegate {
             if !window.title.isEmpty { window.title = "" }
             if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
         }
+    }
+
+    private func applyFrameIfNeeded(
+        for layout: MacIDEAWindowLayout,
+        to window: NSWindow,
+        attachment: ProjectWindowPresentation.AttachmentResult?
+    ) {
         guard self.layout != layout else { return }
 
         let shouldAnimate = self.layout != nil && window.isVisible
         self.layout = layout
+
+        // Preserve user-enlarged / zoomed frames when:
+        // 1. SwiftUI recreated the view/coordinator for a window that already applied this layout
+        //    (e.g., language hot-switching);
+        // 2. A newly opened project tab joined a parent window's tab group; or
+        // 3. The window already belongs to a multi-tab group whose shared frame must stay intact.
+        if attachment?.previousLayout == layout
+            || attachment?.joinedParentTabGroup == true
+            || (window.tabbedWindows?.count ?? 0) > 1 {
+            return
+        }
+
         restoredWorkspaceFrame = nil
 
         let currentFrame = window.frame

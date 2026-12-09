@@ -7,6 +7,7 @@ struct TerminalSettingsView: View {
     @ObservedObject var settings: AppSettings
     let displayDiagnostics: [String]
     let retryDisplay: () -> Void
+    let onOpenAppearance: (() -> Void)?
     @State private var argumentIDs: [UUID]
     @State private var environmentIDs: [UUID]
     @State private var detectedShells: [String] = []
@@ -15,61 +16,96 @@ struct TerminalSettingsView: View {
     @State private var iterm2Snapshot: ITerm2ProfileSnapshot?
     @State private var iterm2Feedback: String?
 
-    init(settings: AppSettings, displayDiagnostics: [String], retryDisplay: @escaping () -> Void) {
+    init(
+        settings: AppSettings,
+        displayDiagnostics: [String],
+        retryDisplay: @escaping () -> Void,
+        onOpenAppearance: (() -> Void)? = nil
+    ) {
         self.settings = settings
         self.displayDiagnostics = displayDiagnostics
         self.retryDisplay = retryDisplay
+        self.onOpenAppearance = onOpenAppearance
         _argumentIDs = State(initialValue: settings.terminalConfiguration.arguments.map { _ in UUID() })
         _environmentIDs = State(initialValue: settings.terminalConfiguration.environment.map { _ in UUID() })
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: MacIDEASettingsLayout.sectionSpacing) {
             iterm2AndAppearanceSection
             TerminalTypographySettingsView(settings: settings, diagnostics: displayDiagnostics, retry: retryDisplay)
             TerminalInteractionSettingsView(settings: settings)
-            Text("Launch settings apply to new terminals. Restart keeps the original session configuration.")
-                .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+
             if let error = settings.terminalConfigurationLoadError ?? settings.terminalConfiguration.validationMessage {
-                Label { Text(LocalizedStringKey(error)).fixedSize(horizontal: false, vertical: true) }
-                    icon: { Image(systemName: "exclamationmark.triangle") }
-                    .foregroundStyle(MacIDEATheme.warning)
+                Label {
+                    Text(LocalizedStringKey(error)).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle")
+                }
+                .font(MacIDEATheme.smallFont)
+                .foregroundStyle(MacIDEATheme.warning)
             }
-            section("Shell") {
-                row("Default shell") {
-                    MacIDEASettingsSelect(selection: $settings.terminalShell, options: TerminalShell.allCases,
-                                        width: 320, accessibilityLabel: "Default shell", title: shellTitle,
-                                        isAvailable: shellIsAvailable,
-                                        onUnavailableSelection: { missingShellPath = shellPath($0) })
+
+            MacIDEASettingsSection(
+                "Shell",
+                subtitle: "Launch settings apply to new terminals. Restart keeps the original session configuration."
+            ) {
+                MacIDEASettingsFormRow("Default shell") {
+                    MacIDEASettingsSelect(
+                        selection: $settings.terminalShell,
+                        options: TerminalShell.allCases,
+                        width: 320,
+                        accessibilityLabel: "Default shell",
+                        title: shellTitle,
+                        isAvailable: shellIsAvailable,
+                        onUnavailableSelection: { missingShellPath = shellPath($0) }
+                    )
                 }
+
                 if settings.terminalShell == .custom {
-                    row("Program") { field("Shell program", text: $settings.terminalConfiguration.customProgram) }
+                    MacIDEASettingsFormRow("Program") {
+                        field("Shell program", text: $settings.terminalConfiguration.customProgram)
+                    }
                 }
-                HStack(spacing: 10) {
-                    Menu("Detected shells") {
-                        ForEach(shellOptions, id: \.self) { path in
-                            Button {
-                                guard detectedShells.contains(path) else { missingShellPath = path; return }
-                                // Selecting a discovered executable changes only shell choice;
-                                // arguments, environment and virtual-environment settings stay intact.
-                                settings.terminalConfiguration.customProgram = path
-                                settings.terminalShell = .custom
-                            } label: {
-                                Text(verbatim: "\(URL(fileURLWithPath: path).lastPathComponent) (\(path))")
-                                    .foregroundStyle(detectedShells.contains(path) ? MacIDEATheme.primaryText : MacIDEATheme.tertiaryText)
+
+                MacIDEASettingsFormRow("Detected shells") {
+                    HStack(spacing: 10) {
+                        Menu("Detected shells") {
+                            ForEach(shellOptions, id: \.self) { path in
+                                Button {
+                                    guard detectedShells.contains(path) else { missingShellPath = path; return }
+                                    // Selecting a discovered executable changes only shell choice;
+                                    // arguments, environment and virtual-environment settings stay intact.
+                                    settings.terminalConfiguration.customProgram = path
+                                    settings.terminalShell = .custom
+                                } label: {
+                                    Text(verbatim: "\(URL(fileURLWithPath: path).lastPathComponent) (\(path))")
+                                        .foregroundStyle(detectedShells.contains(path) ? MacIDEATheme.primaryText : MacIDEATheme.tertiaryText)
+                                }
                             }
                         }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .macideaPointer()
+
+                        Button("Detect Installed Shells", action: refreshShellChoices)
+                            .buttonStyle(MacIDEASecondaryButtonStyle())
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    Button("Detect Installed Shells", action: refreshShellChoices)
-                        .buttonStyle(MacIDEASecondaryButtonStyle())
                 }
-                MacIDEASettingsCheckbox(isOn: $settings.terminalConfiguration.loginShell, title: "Run as login shell")
+
+                MacIDEASettingsCheckbox(
+                    isOn: $settings.terminalConfiguration.loginShell,
+                    title: "Run as login shell"
+                )
                 Text("Login adds -l before the arguments. Explicit -l or --login arguments are preserved.")
-                    .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+                    .font(MacIDEATheme.smallFont)
+                    .foregroundStyle(MacIDEATheme.secondaryText)
             }
-            section("Arguments") {
+
+            MacIDEASettingsSection(
+                "Arguments",
+                subtitle: "One argument per row. Spaces, quotes and empty arguments are passed literally."
+            ) {
                 ForEach(argumentIDs, id: \.self) { id in
                     HStack(spacing: 8) {
                         field("Argument", text: argumentBinding(id))
@@ -79,27 +115,38 @@ struct TerminalSettingsView: View {
                 Button("Add argument") {
                     argumentIDs.append(UUID())
                     settings.terminalConfiguration.arguments.append("")
-                }.buttonStyle(MacIDEASecondaryButtonStyle())
-                    .disabled(argumentIDs.count >= TerminalShellConfiguration.maximumArguments)
-                Text("One argument per row. Spaces, quotes and empty arguments are passed literally.")
-                    .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle())
+                .disabled(argumentIDs.count >= TerminalShellConfiguration.maximumArguments)
             }
-            section("Working directory") {
-                row("Start in") {
-                    MacIDEASettingsSelect(selection: $settings.terminalConfiguration.workingDirectory,
-                                        options: TerminalWorkingDirectory.allCases, width: 240,
-                                        accessibilityLabel: "Start in", title: \.title)
+
+            MacIDEASettingsSection("Working directory") {
+                MacIDEASettingsFormRow("Start in") {
+                    MacIDEASettingsSelect(
+                        selection: $settings.terminalConfiguration.workingDirectory,
+                        options: TerminalWorkingDirectory.allCases,
+                        width: 240,
+                        accessibilityLabel: "Start in",
+                        title: \.title
+                    )
                 }
                 if settings.terminalConfiguration.workingDirectory == .custom {
-                    row("Directory") { field("Terminal directory", text: $settings.terminalConfiguration.customDirectory) }
-                    Text("Use an absolute path, ~/ or a path relative to this project.")
-                        .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+                    MacIDEASettingsFormRow(
+                        "Directory",
+                        helpText: "Use an absolute path, ~/ or a path relative to this project."
+                    ) {
+                        field("Terminal directory", text: $settings.terminalConfiguration.customDirectory)
+                    }
                 }
             }
-            section("Environment variables") {
+
+            MacIDEASettingsSection(
+                "Environment variables",
+                subtitle: "Values are literal. Unset removes an inherited variable; an empty value keeps it defined."
+            ) {
                 ForEach(environmentIDs, id: \.self) { id in
                     HStack(spacing: 8) {
-                        field("Name", text: environmentBinding(id, name: true)).frame(maxWidth: 155)
+                        field("Name", text: environmentBinding(id, name: true)).frame(maxWidth: 164)
                         field("Value", text: environmentBinding(id, name: false))
                             .disabled(environmentIsUnset(id))
                         MacIDEASettingsCheckbox(isOn: unsetBinding(id), title: "Unset")
@@ -109,14 +156,15 @@ struct TerminalSettingsView: View {
                 Button("Add environment variable") {
                     environmentIDs.append(UUID())
                     settings.terminalConfiguration.environment.append(TerminalEnvironmentChange(name: "", value: ""))
-                }.buttonStyle(MacIDEASecondaryButtonStyle())
-                    .disabled(environmentIDs.count >= TerminalShellConfiguration.maximumEnvironmentVariables)
-                Text("Values are literal. Unset removes an inherited variable; an empty value keeps it defined.")
-                    .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle())
+                .disabled(environmentIDs.count >= TerminalShellConfiguration.maximumEnvironmentVariables)
             }
+
             TerminalVirtualEnvironmentSettingsView(settings: settings)
         }
-        .font(.system(size: 13)).foregroundStyle(MacIDEATheme.primaryText)
+        .font(.system(size: 13))
+        .foregroundStyle(MacIDEATheme.primaryText)
         .task {
             iterm2Snapshot = MacITerm2ProfileReader.shared.loadDefaultProfile(forceRefresh: true)
             guard await model.activateTerminalModule(), !Task.isCancelled else { return }
@@ -141,12 +189,8 @@ struct TerminalSettingsView: View {
     }
 
     private var iterm2AndAppearanceSection: some View {
-        let layoutSelection = Binding<WorkbenchLayoutPreset>(
-            get: { settings.workbenchLayoutPreset },
-            set: { model.applyWorkbenchLayoutPreset($0) }
-        )
-        return section("Appearance & iTerm2 Alignment") {
-            row("Color scheme") {
+        MacIDEASettingsSection("Appearance & iTerm2 Alignment") {
+            MacIDEASettingsFormRow("Color scheme") {
                 MacIDEASettingsSelect(
                     selection: $settings.terminalDisplayConfiguration.colorSource,
                     options: TerminalDisplayConfiguration.ColorSource.allCases,
@@ -156,14 +200,19 @@ struct TerminalSettingsView: View {
                 )
             }
 
-            row("Terminal dock layout") {
-                MacIDEASettingsSelect(
-                    selection: layoutSelection,
-                    options: WorkbenchLayoutPreset.allCases,
-                    width: 260,
-                    accessibilityLabel: "Terminal dock layout",
-                    title: \.title
-                )
+            MacIDEASettingsFormRow("Workspace layout") {
+                HStack(spacing: 8) {
+                    Text("Dock layout is configured under Appearance & Behavior › Appearance.")
+                        .font(MacIDEATheme.smallFont)
+                        .foregroundStyle(MacIDEATheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let onOpenAppearance {
+                        Button("Open Appearance", action: onOpenAppearance)
+                            .buttonStyle(.link)
+                            .font(MacIDEATheme.smallFont)
+                            .macideaPointer()
+                    }
+                }
             }
 
             MacIDEASettingsCheckbox(
@@ -240,7 +289,7 @@ struct TerminalSettingsView: View {
             display.scrollback = scrollback
         }
         settings.terminalDisplayConfiguration = display
-        iterm2Feedback = "Imported iTerm2 profile \"\(profile.profileName)\"."
+        iterm2Feedback = MacIDEASettingsLocalization.format("Imported iTerm2 profile \"%@\".", profile.profileName)
     }
 
     private var shellOptions: [String] {
@@ -280,50 +329,27 @@ struct TerminalSettingsView: View {
         let path = shellPath(shell)
         if shell == .system {
             guard detectedShells.contains(path) else {
-                return localizedShellString("System default · Shell not detected")
+                return MacIDEASettingsLocalization.localizedString("System default · Shell not detected")
             }
-            return String(format: localizedShellString("System default · %@ (%@)"),
-                          URL(fileURLWithPath: path).lastPathComponent, path)
+            return MacIDEASettingsLocalization.format(
+                "System default · %@ (%@)",
+                URL(fileURLWithPath: path).lastPathComponent,
+                path
+            )
         }
         return "\(URL(fileURLWithPath: path).lastPathComponent) (\(path))"
     }
 
-    private func localizedShellString(_ key: String) -> String {
-        let bundle = Bundle.main.path(forResource: settings.language.locale.identifier, ofType: "lproj")
-            .flatMap(Bundle.init(path:)) ?? .main
-        return bundle.localizedString(forKey: key, value: key, table: nil)
-    }
-
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(LocalizedStringKey(title)).fontWeight(.medium)
-                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
-            }
-            content()
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 12) {
-            Text(LocalizedStringKey(title)).frame(width: 145, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
-        }.frame(minHeight: 30)
-    }
-
     private func field(_ title: String, text: Binding<String>) -> some View {
         TextField(LocalizedStringKey(title), text: text)
-            .textFieldStyle(.plain).padding(.horizontal, 8).frame(height: 30)
-            .background(MacIDEATheme.settingsControlBackground)
-            .clipShape(RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius))
-            .overlay(RoundedRectangle(cornerRadius: MacIDEATheme.Metrics.controlCornerRadius).stroke(MacIDEATheme.inputBorder, lineWidth: 1))
+            .macideaSettingsTextField()
             .accessibilityLabel(Text(LocalizedStringKey(title)))
     }
 
     private func removeButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: "minus") }
-            .macideaIconButton().help(Text(LocalizedStringKey(title)))
+            .macideaIconButton()
+            .help(Text(LocalizedStringKey(title)))
             .accessibilityLabel(Text(LocalizedStringKey(title)))
     }
 

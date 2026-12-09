@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="opera-outer" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FF293B"/>
+      <stop offset="55%" stop-color="#FF1B2D"/>
+      <stop offset="100%" stop-color="#C90016"/>
+    </linearGradient>
+    <linearGradient id="opera-inner" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#9E0012"/>
+      <stop offset="50%" stop-color="#D9041E"/>
+      <stop offset="100%" stop-color="#FF4757"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#opera-outer)" fill-rule="evenodd" d="M 12 1.2 C 6.2 1.2 1.8 5.9 1.8 12.0 C 1.8 18.1 6.2 22.8 12 22.8 C 17.8 22.8 22.2 18.1 22.2 12.0 C 22.2 5.9 17.8 1.2 12 1.2 Z M 12.6 4.7 C 15.1 4.7 16.9 7.8 16.9 12.0 C 16.9 16.2 15.1 19.3 12.6 19.3 C 10.1 19.3 8.3 16.2 8.3 12.0 C 8.3 7.8 10.1 4.7 12.6 4.7 Z"/>
+  <path fill="url(#opera-inner)" d="M 12.6 4.7 C 15.1 4.7 16.9 7.8 16.9 12.0 C 16.9 16.2 15.1 19.3 12.6 19.3 C 14.3 20.6 16.3 21.1 18.2 20.2 C 20.7 18.3 22.2 15.3 22.2 12.0 C 22.2 8.7 20.7 5.7 18.2 3.8 C 16.3 2.9 14.3 3.4 12.6 4.7 Z"/>
+</svg>

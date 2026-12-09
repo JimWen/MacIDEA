@@ -171,6 +171,7 @@ cp "$ROOT_DIR/macos/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon
 cp -R "$ROOT_DIR/macos/Resources/IDEAIcons" "$APP_DIR/Contents/Resources/IDEAIcons"
 cp -R "$ROOT_DIR/macos/Resources/GitGraph" "$APP_DIR/Contents/Resources/GitGraph"
 cp -R "$ROOT_DIR/macos/Resources/DatabaseIcons" "$APP_DIR/Contents/Resources/DatabaseIcons"
+cp -R "$ROOT_DIR/macos/Resources/BrowserIcons" "$APP_DIR/Contents/Resources/BrowserIcons"
 cp -R "$ROOT_DIR/macos/Resources/Fonts" "$APP_DIR/Contents/Resources/Fonts"
 cp "$ROOT_DIR/NOTICE" "$APP_DIR/Contents/Resources/NOTICE"
 cp "$ROOT_DIR/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"

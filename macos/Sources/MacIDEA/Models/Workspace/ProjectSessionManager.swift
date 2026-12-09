@@ -268,11 +268,17 @@ final class ProjectSessionManager: ObservableObject {
                 self.requestOpenProject(url, from: model.id, placement: placement)
             }
         )
-        // Only workspace open/close should wake the window chrome. Relaying
-        // every AppModel tick rebuilds every mounted project session.
-        modelObservations[model.id] = model.$workspaceURL
+        // Only workspace or standalone-file open/close should wake the window chrome.
+        // Relaying every AppModel tick rebuilds every mounted project session.
+        let workspaceChanges = model.$workspaceURL
             .removeDuplicates()
             .dropFirst()
+            .map { _ in () }
+        let standaloneChanges = model.$standaloneFileURL
+            .removeDuplicates()
+            .dropFirst()
+            .map { _ in () }
+        modelObservations[model.id] = Publishers.Merge(workspaceChanges, standaloneChanges)
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }

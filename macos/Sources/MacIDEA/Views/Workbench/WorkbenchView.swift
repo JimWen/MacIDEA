@@ -5,7 +5,7 @@ import SwiftUI
 import MacIDEAGitModule
 
 enum WorkbenchLayoutMetrics {
-    static let rightActivityBarWidth: CGFloat = 40
+    static var rightActivityBarWidth: CGFloat { MacIDEATheme.Metrics.railWidth }
     static let minimumDockedToolWidth: CGFloat = 240
     static let minimumWorkspaceContentWidth: CGFloat = 640
 
@@ -17,18 +17,18 @@ enum WorkbenchLayoutMetrics {
 }
 
 private enum ActivityBarMetrics {
-    static let width: CGFloat = 40
-    static let rightWidth = WorkbenchLayoutMetrics.rightActivityBarWidth
-    static let buttonWidth: CGFloat = 30
-    static let buttonHeight: CGFloat = 30
-    static let spacing: CGFloat = 10
-    static let edgeInset: CGFloat = 5
+    static var width: CGFloat { MacIDEATheme.Metrics.railWidth }
+    static var rightWidth: CGFloat { WorkbenchLayoutMetrics.rightActivityBarWidth }
+    static var buttonWidth: CGFloat { MacIDEATheme.Metrics.railButtonSize }
+    static var buttonHeight: CGFloat { MacIDEATheme.Metrics.railButtonSize }
+    static var spacing: CGFloat { MacIDEATheme.Metrics.railSpacing }
+    static var edgeInset: CGFloat { MacIDEATheme.Metrics.railEdgeInset }
     static let toolViewportHeight: CGFloat = 320
 }
 
 private enum WorkbenchWorkspaceMetrics {
     static let paneInset: CGFloat = 0
-    static let islandsPaneInset: CGFloat = 6
+    static var islandsPaneInset: CGFloat { MacIDEATheme.Metrics.islandsPaneInset }
     static let paneSpacing: CGFloat = 1
     static let paneCornerRadius: CGFloat = 10
 }
@@ -341,8 +341,11 @@ struct WorkbenchView: View {
                 let effectiveRightWidth = isRightMaximized ? maximumRight : rightSidebarWidth
                 let dockTools = allDockTools
                 let rightVisible = isRightSidebarVisible(in: dockTools)
+                let chrome = settings.workbenchChromeVisibility
                 HStack(spacing: 0) {
-                    activityBar(tools: dockTools)
+                    if chrome.showToolWindowBars {
+                        activityBar(tools: dockTools)
+                    }
                     MacIDEASplitPaneView(
                         axis: .horizontal,
                         placement: .trailing,
@@ -370,7 +373,9 @@ struct WorkbenchView: View {
                             workspaceArea(tools: dockTools)
                         }
                     )
-                    pluginActivityBar(tools: dockTools)
+                    if chrome.showToolWindowBars {
+                        pluginActivityBar(tools: dockTools)
+                    }
                 }
                 .frame(maxHeight: .infinity)
             }
@@ -378,7 +383,9 @@ struct WorkbenchView: View {
                 WorkbenchDockDropOverlay(dragState: toolDragState)
             }
 
-            statusBar
+            if settings.workbenchChromeVisibility.showStatusBar {
+                statusBar
+            }
         }
         .background {
             WorkbenchTitlebar(content: topBar
@@ -482,7 +489,7 @@ struct WorkbenchView: View {
             .allowsHitTesting(isActive || isHovered)
             .padding(.trailing, 3)
         }
-        .frame(width: width, height: 30)
+        .frame(width: width, height: MacIDEATheme.Metrics.projectTabHeight)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(
@@ -513,7 +520,8 @@ struct WorkbenchView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 9) {
+        let chrome = settings.workbenchChromeVisibility
+        return HStack(spacing: 9) {
             Button {
                 updateSwitcherPresentation(
                     project: !isProjectSwitcherPresented,
@@ -533,7 +541,7 @@ struct WorkbenchView: View {
                         .foregroundStyle(MacIDEATheme.secondaryText)
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 32)
+                .frame(height: MacIDEATheme.Metrics.topBarControlHeight)
                 .macideaRowHover(
                     isActive: isProjectSwitcherPresented,
                     cornerRadius: 6,
@@ -547,57 +555,71 @@ struct WorkbenchView: View {
                 projectSwitcherContent
             }
 
-            Button {
-                updateSwitcherPresentation(
-                    project: false,
-                    branch: !isBranchSwitcherPresented
-                )
-                if isBranchSwitcherPresented {
-                    Task { await model.refreshGitHistory() }
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    MacIDEAResourceIcon(
-                        resourcePath: "toolwindows/toolWindowVcs.svg",
-                        size: 16,
-                        fallbackSystemImage: "point.3.connected.trianglepath.dotted"
+            if chrome.showMainToolbar && chrome.showToolbarBranchWidget {
+                Button {
+                    updateSwitcherPresentation(
+                        project: false,
+                        branch: !isBranchSwitcherPresented
                     )
-                        .foregroundStyle(MacIDEATheme.secondaryText)
-                    Text(model.currentBranch)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MacIDEATheme.primaryText)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(MacIDEATheme.secondaryText)
+                    if isBranchSwitcherPresented {
+                        Task { await model.refreshGitHistory() }
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        MacIDEAResourceIcon(
+                            resourcePath: "toolwindows/toolWindowVcs.svg",
+                            size: 16,
+                            fallbackSystemImage: "point.3.connected.trianglepath.dotted"
+                        )
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                        Text(model.currentBranch)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(MacIDEATheme.primaryText)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(MacIDEATheme.secondaryText)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: MacIDEATheme.Metrics.topBarControlHeight)
+                    .macideaRowHover(
+                        isActive: isBranchSwitcherPresented,
+                        cornerRadius: 6,
+                        activeBackground: MacIDEATheme.subtleSelection
+                    )
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 32)
-                .macideaRowHover(
-                    isActive: isBranchSwitcherPresented,
-                    cornerRadius: 6,
-                    activeBackground: MacIDEATheme.subtleSelection
-                )
-            }
-            .buttonStyle(.plain)
-            .macideaPointer()
-            .popover(isPresented: instantBranchSwitcherPresentation, arrowEdge: .bottom) {
-                branchSwitcherContent
+                .buttonStyle(.plain)
+                .macideaPointer()
+                .popover(isPresented: instantBranchSwitcherPresentation, arrowEdge: .bottom) {
+                    branchSwitcherContent
+                }
             }
 
             Spacer(minLength: 22)
 
-            HStack(spacing: 8) {
-                runConfigurationPicker
-                runLaunchButton
-                debugLaunchButton
-                if hasActiveExecution {
-                    stopExecutionButton
+            if chrome.showMainToolbar {
+                if chrome.showToolbarRunControls {
+                    HStack(spacing: 8) {
+                        runConfigurationPicker
+                        runLaunchButton
+                        debugLaunchButton
+                        if hasActiveExecution {
+                            stopExecutionButton
+                        }
+                    }
+                }
+
+                if chrome.showToolbarUpdateControl {
+                    UpdateControl(compact: true)
+                }
+                if chrome.showToolbarBackgroundPicker {
+                    backgroundPickerButton
+                }
+                if chrome.showToolbarSearchEverywhere {
+                    topBarSearchEverywhereButton
                 }
             }
-
-            UpdateControl(compact: true)
-            backgroundPickerButton
+            topBarQuickSettingsMenu
 
         }
         .padding(.trailing, 10)
@@ -717,8 +739,8 @@ struct WorkbenchView: View {
                     : "play.fill",
                 preservesOriginalColors: true
             )
-                .frame(width: 28, height: 28)
-                .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
+            .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
+            .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
         }
         .buttonStyle(.plain)
         .macideaPointer()
@@ -739,7 +761,7 @@ struct WorkbenchView: View {
                 fallbackSystemImage: "ladybug.fill",
                 preservesOriginalColors: true
             )
-            .frame(width: 28, height: 28)
+            .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
             .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
         }
         .buttonStyle(.plain)
@@ -763,8 +785,8 @@ struct WorkbenchView: View {
                 fallbackSystemImage: "stop.fill",
                 preservesOriginalColors: true
             )
-                .frame(width: 28, height: 28)
-                .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
+            .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
+            .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
         }
         .buttonStyle(.plain)
         .macideaPointer()
@@ -802,12 +824,12 @@ struct WorkbenchView: View {
             .foregroundStyle(MacIDEATheme.primaryText)
             .padding(.horizontal, 4)
             .frame(minWidth: 180, maxWidth: 300, alignment: .leading)
-            .frame(height: 30)
+            .frame(height: MacIDEATheme.Metrics.topBarControlHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .frame(minWidth: 180, maxWidth: 300, alignment: .leading)
-        .frame(height: 30)
+        .frame(height: MacIDEATheme.Metrics.topBarControlHeight)
         .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
         .help("Select run configuration for Run or Debug")
         .accessibilityLabel("Select run configuration for Run or Debug")
@@ -898,7 +920,7 @@ struct WorkbenchView: View {
         } label: {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 13, weight: .medium))
-                .frame(width: 30, height: 30)
+                .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
                 .macideaRowHover(
                     isActive: isBackgroundPickerPresented,
                     cornerRadius: 6,
@@ -918,6 +940,81 @@ struct WorkbenchView: View {
             .environmentObject(model)
             .environmentObject(settings)
         }
+    }
+
+    private var topBarSearchEverywhereButton: some View {
+        Button {
+            model.performShortcutCommand(id: "search-everywhere")
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
+                .macideaRowHover(isActive: model.isSearchEverywhereVisible, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
+        }
+        .buttonStyle(.plain)
+        .macideaPointer()
+        .help("Search Everywhere")
+        .accessibilityLabel("Search Everywhere")
+        .accessibilityIdentifier("workbench-top-search-everywhere")
+    }
+
+    private var topBarQuickSettingsMenu: some View {
+        Menu {
+            Group {
+                Button {
+                    model.performShortcutCommand(id: "settings")
+                } label: {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+                Button {
+                    model.togglePluginPanel()
+                } label: {
+                    Label("Plugins…", systemImage: "puzzlepiece.extension")
+                }
+                Divider()
+            }
+            Group {
+                Toggle(isOn: Binding(
+                    get: { settings.compactModeEnabled },
+                    set: { settings.compactModeEnabled = $0 }
+                )) {
+                    Label("Compact Mode", systemImage: "rectangle.compress.vertical")
+                }
+                Menu("UI Theme") {
+                    ForEach(AppColorTheme.allCases) { theme in
+                        Button {
+                            settings.selectUITheme(theme)
+                        } label: {
+                            HStack {
+                                Text(LocalizedStringKey(theme.title))
+                                if !settings.syncThemeWithOS && settings.colorTheme == theme {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Button {
+                    model.toggleQuickSwitchScheme()
+                } label: {
+                    Label("Switch View or Keymap…", systemImage: "slider.horizontal.3")
+                }
+            }
+        } label: {
+            Image(systemName: "gearshape")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(MacIDEATheme.secondaryText)
+                .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
+                .macideaRowHover(isActive: false, cornerRadius: 6, activeBackground: MacIDEATheme.subtleSelection)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: MacIDEATheme.Metrics.toolbarButtonSize, height: MacIDEATheme.Metrics.toolbarButtonSize)
+        .macideaPointer()
+        .help("Settings, Compact Mode & Appearance")
+        .accessibilityLabel("Settings, Compact Mode & Appearance")
+        .accessibilityIdentifier("workbench-quick-settings-menu")
     }
 
     private var allDockTools: [WorkbenchDockToolEntry] {
@@ -1387,9 +1484,14 @@ struct WorkbenchView: View {
     }
 
     private var statusBar: some View {
-        HStack(spacing: 10) {
-            editorBreadcrumbs
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let chrome = settings.workbenchChromeVisibility
+        return HStack(spacing: 10) {
+            if chrome.showEditorBreadcrumbs {
+                editorBreadcrumbs
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Spacer(minLength: 0)
+            }
 
             ViewThatFits(in: .horizontal) {
                 detailedStatusItems
@@ -1495,34 +1597,64 @@ struct WorkbenchView: View {
     }
 
     private var detailedStatusItems: some View {
-        HStack(spacing: 14) {
-            EditorCaretPositionLabel(chrome: model.editorChrome) { model.showGoToLine() }
-            Text("UTF-8")
-            Text("\(settings.tabWidth) spaces")
+        let chrome = settings.workbenchChromeVisibility
+        let activeDoc = model.activeDocument
+        let lineSep = activeDoc?.detectedLineSeparator.shortLabel ?? settings.editorDefaultLineSeparator.shortLabel
+        let encodingLabel = activeDoc?.fileEncoding.shortLabel ?? settings.editorDefaultEncoding.shortLabel
+        return HStack(spacing: 14) {
+            if chrome.showStatusBarCaretPosition {
+                EditorCaretPositionLabel(chrome: model.editorChrome) { model.showGoToLine() }
+            }
+            if chrome.showStatusBarEncodingAndLineSeparator {
+                Text(verbatim: lineSep)
+                Text(verbatim: encodingLabel)
+            }
+            if chrome.showStatusBarIndentation {
+                if settings.editorUseTabCharacter {
+                    Text("Tab (\(settings.tabWidth))")
+                } else {
+                    Text("\(settings.tabWidth) spaces")
+                }
+            }
             Button {
                 model.saveActiveDocument()
             } label: {
-                Image(systemName: model.activeDocument?.isReadOnly == true ? "lock.fill" : "lock.open")
+                Image(systemName: activeDoc?.isReadOnly == true ? "lock.fill" : "lock.open")
             }
             .macideaIconButton()
-            .disabled(model.activeDocument?.isReadOnly == true)
+            .disabled(activeDoc?.isReadOnly == true)
             .help(LocalizedStringKey(
-                model.activeDocument?.isReadOnly == true ? "Read-only document" : "Save"
+                activeDoc?.isReadOnly == true ? "Read-only document" : "Save"
             ))
             LanguageIntelligenceStatusView()
-            MemoryUsageStatusView()
-            FrameRateStatusView()
-            gitStatus
+            if chrome.showStatusBarMemoryIndicator {
+                MemoryUsageStatusView()
+            }
+            if chrome.showStatusBarFPSIndicator {
+                FrameRateStatusView()
+            }
+            if chrome.showStatusBarGitStatus {
+                gitStatus
+            }
         }
     }
 
     private var compactStatusItems: some View {
-        HStack(spacing: 10) {
-            EditorCaretPositionLabel(chrome: model.editorChrome) { model.showGoToLine() }
+        let chrome = settings.workbenchChromeVisibility
+        return HStack(spacing: 10) {
+            if chrome.showStatusBarCaretPosition {
+                EditorCaretPositionLabel(chrome: model.editorChrome) { model.showGoToLine() }
+            }
             LanguageIntelligenceStatusView()
-            MemoryUsageStatusView()
-            FrameRateStatusView()
-            gitStatus
+            if chrome.showStatusBarMemoryIndicator {
+                MemoryUsageStatusView()
+            }
+            if chrome.showStatusBarFPSIndicator {
+                FrameRateStatusView()
+            }
+            if chrome.showStatusBarGitStatus {
+                gitStatus
+            }
         }
     }
 

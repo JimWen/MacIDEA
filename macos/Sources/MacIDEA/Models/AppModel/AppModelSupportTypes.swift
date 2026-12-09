@@ -3,31 +3,207 @@ import MacIDEACoreContracts
 import MacIDEADebugModule
 
 enum SettingsCategory: String, CaseIterable, Identifiable {
+    enum SectionGroup: String, CaseIterable, Identifiable {
+        case appearanceAndBehavior = "Appearance & Behavior"
+        case keymap = "Keymap"
+        case editor = "Editor"
+        case plugins = "Plugins"
+        case versionControl = "Version Control"
+        case languagesAndFrameworks = "Languages & Frameworks"
+        case tools = "Tools"
+        case updatesAndDiagnostics = "Updates & Diagnostics"
+
+        var id: String { rawValue }
+
+        /// Whether this group renders as a collapsible parent node with child items
+        /// in the left settings tree (`false` for top-level leaf entries `Keymap` and `Plugins`).
+        var isCollapsibleGroup: Bool {
+            self != .keymap && self != .plugins
+        }
+
+        var icon: String {
+            switch self {
+            case .appearanceAndBehavior: "paintbrush"
+            case .keymap: "keyboard"
+            case .editor: "doc.text"
+            case .plugins: "puzzlepiece.extension"
+            case .versionControl: "arrow.triangle.branch"
+            case .languagesAndFrameworks: "chevron.left.forwardslash.chevron.right"
+            case .tools: "wrench.and.screwdriver"
+            case .updatesAndDiagnostics: "gearshape.2"
+            }
+        }
+    }
+
+    // Appearance & Behavior
     case general = "General"
-    case editor = "Editor"
+    case menusAndToolbars = "Menus and Toolbars"
+    case systemSettings = "System Settings"
+    case fileColors = "File Colors"
+    case notifications = "Notifications"
+
+    // Keymap (top-level leaf)
     case keymap = "Keymap"
-    case terminal = "Terminal"
+
+    // Editor (GoLand-aligned 3-level hierarchy under General + sibling pages)
+    case editor = "Editor"
+    case editorAppearance = "Editor Appearance"
+    case editorCodeFolding = "Code Folding"
+    case editorCodeCompletion = "Code Completion"
+    case editorTabs = "Editor Tabs"
+    case editorInlayHints = "Inlay Hints"
+    case editorCodeEditing = "Code Editing"
+    case editorFont = "Font"
+    case colorScheme = "Color Scheme"
+    case editorCodeStyle = "Code Style"
+    case editorFileEncodings = "File Encodings"
+    case editorFileTypes = "File Types"
+
+    // Plugins (top-level leaf)
+    case plugins = "Plugins"
+
+    // Version Control
+    case git = "Git"
+
+    // Languages & Frameworks
     case lsp = "LSP"
     case go = "Go"
     case rust = "Rust"
     case python = "Python"
+
+    // Tools
+    case actionsOnSave = "Actions on Save"
+    case terminal = "Terminal"
     case ai = "AI & Commit"
-    case git = "Git"
+    case aiProviders = "AI Providers & Commit"
+
+    // Updates & Diagnostics
     case updates = "Updates"
     case diagnostics = "Diagnostics"
 
     var id: String { rawValue }
 
+    /// Display label shown in the left tree and page header while keeping
+    /// `rawValue` stable for existing callers, persistence, and tests.
+    var displayTitle: String {
+        switch self {
+        case .general: "Appearance"
+        case .menusAndToolbars: "Menus and Toolbars"
+        case .systemSettings: "System Settings"
+        case .fileColors: "File Colors"
+        case .notifications: "Notifications"
+        case .keymap: "Keymap"
+        case .editor: "General"
+        case .editorAppearance: "Appearance"
+        case .editorCodeFolding: "Code Folding"
+        case .editorCodeCompletion: "Code Completion"
+        case .editorTabs: "Editor Tabs"
+        case .editorInlayHints: "Inlay Hints"
+        case .editorCodeEditing: "Code Editing"
+        case .editorFont: "Font"
+        case .colorScheme: "Color Scheme"
+        case .editorCodeStyle: "Code Style"
+        case .editorFileEncodings: "File Encodings"
+        case .editorFileTypes: "File Types"
+        case .plugins: "Plugins"
+        case .git: "Git"
+        case .lsp: "Language Support"
+        case .go: "Go"
+        case .rust: "Rust"
+        case .python: "Python"
+        case .actionsOnSave: "Actions on Save"
+        case .terminal: "Terminal"
+        case .ai: "AI Agent & MCP"
+        case .aiProviders: "AI Providers & Commit"
+        case .updates: "Updates"
+        case .diagnostics: "Diagnostics"
+        }
+    }
+
+    var sectionGroup: SectionGroup {
+        switch self {
+        case .general, .menusAndToolbars, .systemSettings, .fileColors, .notifications:
+            .appearanceAndBehavior
+        case .keymap:
+            .keymap
+        case .editor, .editorAppearance, .editorCodeFolding, .editorCodeCompletion,
+             .editorTabs, .editorInlayHints, .editorCodeEditing, .editorFont,
+             .colorScheme, .editorCodeStyle, .editorFileEncodings, .editorFileTypes:
+            .editor
+        case .plugins:
+            .plugins
+        case .git:
+            .versionControl
+        case .lsp, .go, .rust, .python:
+            .languagesAndFrameworks
+        case .actionsOnSave, .terminal, .ai, .aiProviders:
+            .tools
+        case .updates, .diagnostics:
+            .updatesAndDiagnostics
+        }
+    }
+
+    /// Optional parent category for 3-level GoLand hierarchy (e.g. `Editor › General › Code Folding`).
+    var parentCategory: SettingsCategory? {
+        switch self {
+        case .editorAppearance, .editorCodeFolding, .editorCodeCompletion, .editorTabs, .editorInlayHints:
+            .editor
+        default:
+            nil
+        }
+    }
+
+    /// Child sub-pages nested directly under this category in the left navigation tree.
+    var childCategories: [SettingsCategory] {
+        switch self {
+        case .editor:
+            [.editorAppearance, .editorCodeFolding, .editorCodeCompletion, .editorTabs, .editorInlayHints]
+        default:
+            []
+        }
+    }
+
+    var breadcrumbParent: String? {
+        sectionGroup.isCollapsibleGroup ? sectionGroup.rawValue : nil
+    }
+
+    /// Full ancestor breadcrumb segments preceding `displayTitle` in the sticky page header.
+    var breadcrumbTrail: [String] {
+        guard sectionGroup.isCollapsibleGroup else { return [] }
+        if let parentCategory {
+            return [sectionGroup.rawValue, parentCategory.displayTitle]
+        }
+        return [sectionGroup.rawValue]
+    }
+
     var icon: String {
         switch self {
-        case .general: "gearshape"
-        case .editor: "textformat"
+        case .general: "paintbrush"
+        case .menusAndToolbars: "menubar.rectangle"
+        case .systemSettings: "gearshape"
+        case .fileColors: "swatchpalette"
+        case .notifications: "bell.badge"
         case .keymap: "keyboard"
-        case .terminal: "terminal"
+        case .editor: "doc.plaintext"
+        case .editorAppearance: "eye"
+        case .editorCodeFolding: "chevron.down.square"
+        case .editorCodeCompletion: "text.badge.checkmark"
+        case .editorTabs: "rectangle.topthird.inset.filled"
+        case .editorInlayHints: "text.bubble"
+        case .editorCodeEditing: "pencil.and.outline"
+        case .editorFont: "textformat"
+        case .colorScheme: "paintpalette"
+        case .editorCodeStyle: "text.alignleft"
+        case .editorFileEncodings: "globe"
+        case .editorFileTypes: "doc.badge.gearshape"
+        case .plugins: "puzzlepiece.extension"
+        case .git: "arrow.triangle.branch"
         case .lsp: "server.rack"
         case .go, .rust, .python: "chevron.left.forwardslash.chevron.right"
+        case .actionsOnSave: "checkmark.seal"
+        case .terminal: "terminal"
         case .ai: "wand.and.stars"
-        case .git: "arrow.triangle.branch"
+        case .aiProviders: "sparkles.rectangle.stack"
         case .updates: "arrow.down.circle"
         case .diagnostics: "stethoscope"
         }
@@ -133,6 +309,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
     case changes
     case pullRequests
     case search
+    case todo
     case database
 
     var id: String { rawValue }
@@ -143,6 +320,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         case .changes: "Commit"
         case .pullRequests: "Pull Requests"
         case .search: "Find"
+        case .todo: "TODO"
         case .database: "Database"
         }
     }
@@ -153,6 +331,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         case .changes: "slider.horizontal.3"
         case .pullRequests: "arrow.triangle.pull"
         case .search: "magnifyingglass"
+        case .todo: "checklist"
         case .database: "cylinder.split.1x2"
         }
     }
@@ -162,6 +341,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         case .structure: "toggle-structure"
         case .changes: "toggle-commit"
         case .search: "toggle-find"
+        case .todo: "toggle-todo"
         default: nil
         }
     }
@@ -172,6 +352,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         case .changes: "toolwindows/toolWindowCommit.svg"
         case .pullRequests: "toolwindows/toolWindowPullRequests.svg"
         case .search: "toolwindows/toolWindowFind.svg"
+        case .todo: "toolwindows/toolWindowTodo.svg"
         case .database: "toolwindows/toolWindowDatabase.svg"
         }
     }
@@ -180,7 +361,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable {
         switch self {
         case .pullRequests:
             MacIDEAFeatureAvailability.githubPullRequests
-        case .project, .structure, .changes, .search, .database:
+        case .project, .structure, .changes, .search, .todo, .database:
             true
         }
     }

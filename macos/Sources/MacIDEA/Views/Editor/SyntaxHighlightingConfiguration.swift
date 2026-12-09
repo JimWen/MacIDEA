@@ -150,6 +150,17 @@ struct SyntaxHighlightingRegistry {
         fileName: String? = nil,
         fileExtension: String
     ) -> SyntaxHighlightingFormatDefinition? {
+        if let customID = LanguageSyntaxProfileRegistry.shared.customLanguageID(
+            fileName: fileName,
+            fileExtension: fileExtension
+        ) {
+            if let explicit = formats.first(where: { $0.id.lowercased() == customID }) {
+                return explicit
+            }
+            // User explicitly mapped this file to a generic-adapter language (for example Go/Python/SQL):
+            // do not let built-in extension mappings override their association.
+            return nil
+        }
         if let fileName {
             let normalizedFileName = Self.normalizeFileName(fileName)
             if let exactMatch = formatByFileName[normalizedFileName] {

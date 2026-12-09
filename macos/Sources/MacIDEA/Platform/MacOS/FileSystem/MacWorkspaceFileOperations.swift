@@ -1,6 +1,11 @@
 import Foundation
 
 struct MacWorkspaceFileOperations: WorkspaceFileOperations {
+    private let encodingRuntime: EditorEncodingRuntime
+
+    init(encodingRuntime: EditorEncodingRuntime = .shared) {
+        self.encodingRuntime = encodingRuntime
+    }
     func observeDocuments(at urls: [URL], onChange: @escaping @Sendable ([URL]) -> Void) -> any DocumentFileObservation {
         MacDocumentObservation(urls: urls, onChange: onChange)
     }
@@ -21,7 +26,7 @@ struct MacWorkspaceFileOperations: WorkspaceFileOperations {
     private static let documentWriteLock = NSLock()
     private static let maxDocumentBytes = 32 * 1024 * 1024
 
-    func readDocumentText(from url: URL) throws -> String? {
+    private func readDocumentTextWithEncoding(from url: URL) throws -> (text: String, encoding: EditorFileEncoding)? {
         let values: URLResourceValues
         do { values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .linkCountKey]) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
@@ -32,16 +37,30 @@ struct MacWorkspaceFileOperations: WorkspaceFileOperations {
         defer { try? handle.close() }
         let bytes = try handle.read(upToCount: Self.maxDocumentBytes + 1) ?? Data()
         guard bytes.count <= Self.maxDocumentBytes else { throw CocoaError(.fileReadTooLarge) }
-        guard let text = String(data: bytes, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
-        return text
+        let fallbackEncoding = bytes.isEmpty
+            ? encodingRuntime.effectiveNewFileEncoding
+            : encodingRuntime.defaultEncoding
+        guard let decoded = EditorFileEncoding.decode(
+            bytes,
+            fallback: fallbackEncoding
+        ) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+        return decoded
+    }
+
+    func readDocumentText(from url: URL) throws -> String? {
+        try readDocumentTextWithEncoding(from: url)?.text
     }
 
     func writeDocumentText(_ text: String, to url: URL, expectedContent: String?) throws -> DocumentWriteResult {
         try Self.documentWriteLock.withLock {
-            let data = Data(text.utf8)
-            guard data.count <= Self.maxDocumentBytes else { throw CocoaError(.fileWriteOutOfSpace) }
-            let current = try readDocumentText(from: url)
+            let currentDecoded = try readDocumentTextWithEncoding(from: url)
+            let current = currentDecoded?.text
             guard current.map({ Data($0.utf8) }) == expectedContent.map({ Data($0.utf8) }) else { return .conflict(current) }
+            let targetEncoding = currentDecoded?.encoding ?? encodingRuntime.effectiveNewFileEncoding
+            guard let data = EditorFileEncoding.encode(text, encoding: targetEncoding) else {
+                throw CocoaError(.fileWriteInapplicableStringEncoding)
+            }
+            guard data.count <= Self.maxDocumentBytes else { throw CocoaError(.fileWriteOutOfSpace) }
             let temporary = url.deletingLastPathComponent().appendingPathComponent(".macidea-document-\(UUID().uuidString).tmp")
             defer {
                 do { try FileManager.default.removeItem(at: temporary) }
@@ -74,7 +93,16 @@ struct MacWorkspaceFileOperations: WorkspaceFileOperations {
     }
 
     func createFile(at url: URL) throws {
-        try Data().write(to: url, options: .withoutOverwriting)
+        let initialBytes: Data
+        switch encodingRuntime.effectiveNewFileEncoding {
+        case .utf8BOM:
+            initialBytes = Data(EditorFileEncoding.utf8BOMBytes)
+        case .utf16:
+            initialBytes = Data(EditorFileEncoding.utf16LEBOMBytes)
+        case .utf8, .isoLatin1, .gb18030:
+            initialBytes = Data()
+        }
+        try initialBytes.write(to: url, options: .withoutOverwriting)
     }
 
     func createDirectory(at url: URL, withIntermediateDirectories: Bool) throws {

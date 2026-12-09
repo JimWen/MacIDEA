@@ -3,6 +3,7 @@ import MacIDEAModuleAPI
 
 struct PluginManagementView: View {
     @EnvironmentObject private var model: AppModel
+    var embeddedInSettings: Bool = false
     @State private var searchText = ""
     @State private var selectedPluginID: PluginID?
     @State private var hoveredPluginID: PluginID?
@@ -41,16 +42,26 @@ struct PluginManagementView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            if embeddedInSettings {
+                embeddedHeader
+            } else {
+                header
+            }
             HStack(spacing: 0) {
                 sidebar
                 Rectangle().fill(MacIDEATheme.divider).frame(width: 1)
                 detail
             }
-            footer
+            if !embeddedInSettings || !pendingEnabledStates.isEmpty || isApplyingChanges {
+                footer
+            }
         }
-        .frame(minWidth: 820, minHeight: 560)
-        .macideaWorkbenchSurface(MacIDEATheme.window)
+        .frame(
+            minWidth: embeddedInSettings ? nil : 820,
+            minHeight: embeddedInSettings ? nil : 560
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .macideaWorkbenchSurface(embeddedInSettings ? MacIDEATheme.settingsSurface : MacIDEATheme.window)
         .onAppear {
             let initialContent = PluginManagementListContent(plugins: model.pluginSnapshots)
             selectedPluginID = initialContent.standalonePlugins.first?.id
@@ -60,6 +71,26 @@ struct PluginManagementView: View {
         .onChange(of: searchText) { newValue in
             if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 isLanguageExtensionsExpanded = true
+            }
+        }
+    }
+
+    private var embeddedHeader: some View {
+        MacIDEASettingsPageHeader(title: "Plugins") {
+            HStack(spacing: 8) {
+                Text("\(enabledPluginCount)/\(model.pluginSnapshots.count)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(MacIDEATheme.secondaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(MacIDEATheme.settingsControlBackground)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(MacIDEATheme.inputBorder, lineWidth: 1))
+                Button("Install from Disk…") {
+                    model.installPluginPackage()
+                }
+                .buttonStyle(MacIDEASecondaryButtonStyle(horizontalPadding: 10, height: 26, fontSize: 12))
             }
         }
     }

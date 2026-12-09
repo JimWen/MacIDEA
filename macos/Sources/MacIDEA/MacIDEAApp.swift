@@ -42,16 +42,14 @@ final class MacIDEAAppDelegate: NSObject, NSApplicationDelegate {
     private static let updateTerminationForceExitNanoseconds: UInt64 = 8_000_000_000
 
     private var pendingFileURLs: [URL] = []
+    private var didFinishLaunching = false
     private var terminationCleanupTask: Task<Void, Never>?
     private var terminationCleanupState: TerminationCleanupState = .idle
     private var isUpdateInstallTermination = false
     private var updateForceExitTask: Task<Void, Never>?
     weak var projectWindows: ProjectWindowManager? {
         didSet {
-            guard let projectWindows else { return }
-            let pendingURLs = pendingFileURLs
-            pendingFileURLs.removeAll()
-            pendingURLs.forEach { projectWindows.openStandaloneFile($0) }
+            flushPendingFileURLsIfReady()
         }
     }
     var recordCleanPluginShutdown: (() -> Void)?
@@ -72,6 +70,15 @@ final class MacIDEAAppDelegate: NSObject, NSApplicationDelegate {
             forEventClass: AEEventClass(kCoreEventClass),
             andEventID: AEEventID(kAEOpenDocuments)
         )
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        didFinishLaunching = true
+        // Defer one main-queue turn so SwiftUI's Scene/WindowGroup host has
+        // installed `openWindow` before presenting windows for launch-time URLs.
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingFileURLsIfReady()
+        }
     }
 
     func prepareForUpdateRelaunch() {
@@ -235,17 +242,34 @@ final class MacIDEAAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleOpenedURLs(_ urls: [URL]) {
-        for url in urls {
-            if url.isFileURL {
-                if let projectWindows {
-                    projectWindows.openStandaloneFile(url)
-                } else if !pendingFileURLs.contains(where: {
-                    $0.standardizedFileURL == url.standardizedFileURL
-                }) {
-                    pendingFileURLs.append(url.standardizedFileURL)
-                }
+        let fileURLs = urls.filter(\.isFileURL).map(\.standardizedFileURL)
+        guard !fileURLs.isEmpty else { return }
+        if didFinishLaunching, let projectWindows {
+            openIncomingFileURLs(fileURLs, in: projectWindows)
+        } else {
+            for url in fileURLs where !pendingFileURLs.contains(url) {
+                pendingFileURLs.append(url)
             }
         }
+    }
+
+    private func flushPendingFileURLsIfReady() {
+        guard didFinishLaunching, let projectWindows, !pendingFileURLs.isEmpty else { return }
+        let urls = pendingFileURLs
+        pendingFileURLs.removeAll()
+        openIncomingFileURLs(urls, in: projectWindows)
+    }
+
+    private func openIncomingFileURLs(_ urls: [URL], in projectWindows: ProjectWindowManager) {
+        for url in urls {
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            if isDirectory {
+                projectWindows.openDirectoryFromSystem(url)
+            } else {
+                projectWindows.openStandaloneFile(url)
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     static func confirmUnsavedDocuments(
@@ -274,6 +298,7 @@ final class MacIDEAAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct MacIDEAApp: App {
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(MacIDEAAppDelegate.self) private var appDelegate
     @StateObject private var settings: AppSettings
     @StateObject private var projectWindows: ProjectWindowManager
@@ -453,7 +478,16 @@ struct MacIDEAApp: App {
         FileHandle.standardOutput.write(Data((marker + "\n").utf8))
     }
 
+    private func installRootWindowPresenter() {
+        let workspaceWindowOpener = openWindow
+        projectWindows.installDefaultWindowPresenter { id in
+            workspaceWindowOpener(id: MacIDEAWindowID.workspace, value: id)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     var body: some Scene {
+        let _ = installRootWindowPresenter()
         WindowGroup("MacIDEA", id: MacIDEAWindowID.workspace, for: UUID.self) { windowID in
             ProjectWindowScene(
                 windows: projectWindows,
@@ -573,6 +607,7 @@ private struct SettingsWindow: View {
         )
         .onDisappear {
             model.isSettingsPresented = false
+            viewState.collapseAll()
         }
         .onReceive(model.$isSettingsPresented) { isPresented in
             // Switching projects recreates this view, including in a hidden

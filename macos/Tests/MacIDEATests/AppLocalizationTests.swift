@@ -308,7 +308,19 @@ private final class LocalizationTestKeyValueStore: KeyValueStore, @unchecked Sen
     func set(_ value: Any?, forKey key: String) { values[key] = value }
 }
 
-@Suite("Git localization")
+/// Process-wide lock serializing tests that mutate `MacIDEALocalizationRuntime.shared`
+/// so parallel Swift Testing suites never overwrite or unregister each other's packs.
+enum LocalizationRuntimeTestLock {
+    private static let lock = NSRecursiveLock()
+
+    static func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+}
+
+@Suite("Git localization", .serialized)
 struct GitLocalizationTests {
     @Test(arguments: ["en", "zh-Hans"])
     func gitControlsHaveTranslationsWithMatchingPlaceholders(language: String) throws {
@@ -346,40 +358,44 @@ struct GitLocalizationTests {
 
     @Test(arguments: ["en", "zh-Hans"])
     func formattedMenusPreserveReferenceNamesAndExplicitLanguage(language: String) throws {
-        let bundle = try englishResourceBundle()
-        let unregister = try registerChinesePackIfNeeded(for: language)
-        defer { unregister() }
-        let locale = Locale(identifier: language)
-        // Reference names that resemble translation keys, contain Unicode, or
-        // include percent signs must remain data when formatting translated UI.
-        let source = "Today"
-        let target = "feature/中文-100%"
-        let title = gitLocalizedFormat("Compare '%@' with '%@'", source, target, locale: locale, bundle: bundle)
-        #expect(title == (language == "en"
-            ? "Compare 'Today' with 'feature/中文-100%'"
-            : "比较“Today”与“feature/中文-100%”"))
-        let revert = gitLocalizedFormat("Create a new commit that reverses %@.", "8c8286c", locale: locale, bundle: bundle)
-        #expect(revert == (language == "en"
-            ? "Create a new commit that reverses 8c8286c."
-            : "创建一个新提交，撤销提交 8c8286c 的更改。"))
+        try LocalizationRuntimeTestLock.withLock {
+            let bundle = try englishResourceBundle()
+            let unregister = try registerChinesePackIfNeeded(for: language)
+            defer { unregister() }
+            let locale = Locale(identifier: language)
+            // Reference names that resemble translation keys, contain Unicode, or
+            // include percent signs must remain data when formatting translated UI.
+            let source = "Today"
+            let target = "feature/中文-100%"
+            let title = gitLocalizedFormat("Compare '%@' with '%@'", source, target, locale: locale, bundle: bundle)
+            #expect(title == (language == "en"
+                ? "Compare 'Today' with 'feature/中文-100%'"
+                : "比较“Today”与“feature/中文-100%”"))
+            let revert = gitLocalizedFormat("Create a new commit that reverses %@.", "8c8286c", locale: locale, bundle: bundle)
+            #expect(revert == (language == "en"
+                ? "Create a new commit that reverses 8c8286c."
+                : "创建一个新提交，撤销提交 8c8286c 的更改。"))
+        }
     }
 
     @Test(arguments: ["en", "zh-Hans"])
     func pushDestinationUsesTheRequestedLanguage(language: String) throws {
-        let bundle = try englishResourceBundle()
-        let unregister = try registerChinesePackIfNeeded(for: language)
-        defer { unregister() }
-        for upstream in [nil, "origin/Today"] as [String?] {
-            let reference = GitReference(fullName: "refs/heads/Today", shortName: "Today", kind: .local,
-                                         isCurrent: true, upstreamShortName: upstream)
-            let presentation = GitPushDialogPresentation(reference: reference, locale: Locale(identifier: language), bundle: bundle)
-            let expected: String
-            if upstream != nil {
-                expected = language == "en" ? "Tracking origin/Today" : "跟踪 origin/Today"
-            } else {
-                expected = language == "en" ? "Publish Today (Core selects default remote)" : "发布 Today（自动选择默认远程仓库）"
+        try LocalizationRuntimeTestLock.withLock {
+            let bundle = try englishResourceBundle()
+            let unregister = try registerChinesePackIfNeeded(for: language)
+            defer { unregister() }
+            for upstream in [nil, "origin/Today"] as [String?] {
+                let reference = GitReference(fullName: "refs/heads/Today", shortName: "Today", kind: .local,
+                                             isCurrent: true, upstreamShortName: upstream)
+                let presentation = GitPushDialogPresentation(reference: reference, locale: Locale(identifier: language), bundle: bundle)
+                let expected: String
+                if upstream != nil {
+                    expected = language == "en" ? "Tracking origin/Today" : "跟踪 origin/Today"
+                } else {
+                    expected = language == "en" ? "Publish Today (Core selects default remote)" : "发布 Today（自动选择默认远程仓库）"
+                }
+                #expect(presentation.destination == expected)
             }
-            #expect(presentation.destination == expected)
         }
     }
 
@@ -406,6 +422,59 @@ struct GitLocalizationTests {
         #expect(!update("en"))
         #expect(update("zh-Hans"))
         #expect(!update("zh-Hans"))
+    }
+
+    @Test
+    func reRegisteringIdenticalLanguagePackIsIdempotentAndDoesNotNotify() {
+        let runtime = MacIDEALocalizationRuntime()
+        final class NotificationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+        let notifications = NotificationCounter()
+        let observer = NotificationCenter.default.addObserver(
+            forName: MacIDEALocalizationRuntime.didChangeNotification,
+            object: runtime,
+            queue: nil
+        ) { _ in
+            notifications.increment()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        runtime.registerPack(
+            pluginID: "dev.macidea.test.langpack",
+            locale: "zh-Hans",
+            displayName: "Simplified Chinese",
+            nativeName: "简体中文",
+            messages: ["Settings": "设置"]
+        )
+        let firstRevision = runtime.revision
+        #expect(firstRevision == 1)
+        #expect(notifications.count == 1)
+
+        // Identical re-registration (e.g., opening a second project window) must be a no-op.
+        runtime.registerPack(
+            pluginID: "dev.macidea.test.langpack",
+            locale: "zh-Hans",
+            displayName: "Simplified Chinese",
+            nativeName: "简体中文",
+            messages: ["Settings": "设置"]
+        )
+        #expect(runtime.revision == firstRevision)
+        #expect(notifications.count == 1)
+
+        // Real message updates still increment revision and notify observers.
+        runtime.registerPack(
+            pluginID: "dev.macidea.test.langpack",
+            locale: "zh-Hans",
+            displayName: "Simplified Chinese",
+            nativeName: "简体中文",
+            messages: ["Settings": "偏好设置"]
+        )
+        #expect(runtime.revision == firstRevision + 1)
+        #expect(notifications.count == 2)
     }
 
     private func englishResourceBundle() throws -> Bundle {

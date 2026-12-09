@@ -51,6 +51,15 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
     private(set) var bufferRevision: UInt64 = 0
     /// Performance tier (standard, fast-native large file, or Rust virtualized).
     @Published private(set) var documentTier: EditorDocumentTier = .standard
+    /// Detected file encoding (defaults to UTF-8; updated on disk reads/reloads).
+    @Published private(set) var fileEncoding: EditorFileEncoding = .utf8
+    /// Detected dominant line separator for status bar display and save normalization.
+    var detectedLineSeparator: EditorLineSeparator {
+        EditorLineSeparator.detect(
+            in: storedText,
+            fallback: EditorEncodingRuntime.shared.defaultLineSeparator
+        )
+    }
     private var ownedVirtualHandle: UInt64?
     private(set) var lifecycleState: DocumentLifecycleState
     private(set) var lastKnownModificationDate: Date?
@@ -83,13 +92,15 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         isReadOnly: Bool = false,
         isFileWritable: Bool = true,
         displayPath: String? = nil,
-        tier: EditorDocumentTier? = nil
+        tier: EditorDocumentTier? = nil,
+        fileEncoding: EditorFileEncoding = .utf8
     ) {
         self.url = url
         self.isProductReadOnly = isReadOnly
         self.isFileSystemWritable = isFileWritable
         let resolvedTier = tier ?? EditorDocumentTier.classify(text: text)
         self.documentTier = resolvedTier
+        self.fileEncoding = fileEncoding
         self.ownedVirtualHandle = resolvedTier.virtualHandle
         self.isReadOnly = isReadOnly || !isFileWritable || resolvedTier.isVirtualized
         self.displayPath = displayPath
@@ -325,7 +336,11 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         guard !hasMutationLease, lifecycleState.status != .saving else { throw DocumentError.mutationInProgress }
         guard !hasExternalConflict else { throw DocumentError.externalConflict }
         guard !isReadOnly else { throw DocumentError.readOnly }
-        try text.write(to: url, atomically: true, encoding: .utf8)
+        let targetEncoding = fileEncoding
+        guard let encoded = EditorFileEncoding.encode(text, encoding: targetEncoding) else {
+            throw CocoaError(.fileWriteInapplicableStringEncoding)
+        }
+        try encoded.write(to: url, options: .atomic)
         markSavedWithoutWriting()
     }
 
@@ -339,8 +354,18 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
             }
             VirtualizedDocumentBridge.close(handle: info.handle)
         }
-        let contents = try String(contentsOf: url, encoding: .utf8)
-        replaceWithDiskContent(contents)
+        let bytes = try Data(contentsOf: url)
+        let fallbackEncoding = bytes.isEmpty
+            ? EditorEncodingRuntime.shared.effectiveNewFileEncoding
+            : EditorEncodingRuntime.shared.defaultEncoding
+        guard let decoded = EditorFileEncoding.decode(
+            bytes,
+            fallback: fallbackEncoding
+        ) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        fileEncoding = decoded.encoding
+        replaceWithDiskContent(decoded.text)
     }
 
     /// Replaces the backing Rust virtualized handle after an external disk change

@@ -12,7 +12,7 @@ struct ProjectCommandContext: Equatable, Hashable, Sendable {
 enum ProjectMenuCommand: String, CaseIterable, Sendable {
     case newProject, newFile, newDirectory, openProject, openFile, cloneRepository
     case closeProject, save, saveAll, closeEditor, synchronize, reloadFromDisk, settings, about, checkUpdates
-    case project, structure, commit, find, database, git, terminal, run, debug, tests, problems
+    case project, structure, commit, find, todo, database, git, terminal, run, debug, tests, problems
     case aiAgent, httpClient, goTools, cargoTools, plugins
     case hideAllToolWindows, resetLayout, splitRight, closeSplit
     case toggleSoftWrap, toggleBlame, zoomIn, zoomOut, resetZoom
@@ -44,6 +44,7 @@ enum ProjectMenuCommand: String, CaseIterable, Sendable {
         case .structure: "toggle-structure"
         case .commit: "toggle-commit"
         case .find: "toggle-find"
+        case .todo: "toggle-todo"
         case .database: "toggle-database"
         case .git: "toggle-git-log"
         case .terminal: "toggle-terminal"

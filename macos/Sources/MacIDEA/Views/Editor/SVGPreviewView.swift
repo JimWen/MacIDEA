@@ -4,18 +4,24 @@ import SwiftUI
 struct SVGEditorSplitView<Editor: View>: View {
     let editor: Editor
     let document: EditorDocument
+    var onClosePreview: (() -> Void)? = nil
 
     var body: some View {
-        SourcePreviewSplitView(editor: editor, preview: SVGPreviewView(document: document))
+        SourcePreviewSplitView(
+            editor: editor,
+            preview: SVGPreviewView(document: document, onClosePreview: onClosePreview)
+        )
     }
 }
 
 struct SVGPreviewView: View {
     @ObservedObject var document: EditorDocument
+    var onClosePreview: (() -> Void)? = nil
     @StateObject private var content: SVGPreviewContent
 
-    init(document: EditorDocument) {
+    init(document: EditorDocument, onClosePreview: (() -> Void)? = nil) {
         self.document = document
+        self.onClosePreview = onClosePreview
         _content = StateObject(wrappedValue: SVGPreviewContent(document: document))
     }
 
@@ -26,7 +32,8 @@ struct SVGPreviewView: View {
             media: content.media,
             imageData: content.imageData,
             imageRevision: content.imageRevision,
-            showsFileActions: false
+            showsFileActions: false,
+            onClosePreview: onClosePreview
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { content.observe(document) }

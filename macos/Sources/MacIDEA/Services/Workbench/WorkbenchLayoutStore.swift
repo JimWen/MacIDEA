@@ -69,6 +69,7 @@ struct WorkbenchToolID: RawRepresentable, Hashable, Codable, Identifiable, Senda
     static let structure = Self(rawValue: "sidebar.structure")
     static let commit = Self(rawValue: "sidebar.commit")
     static let find = Self(rawValue: "sidebar.find")
+    static let todo = Self(rawValue: "sidebar.todo")
     static let database = Self(rawValue: "sidebar.database")
     static let git = Self(rawValue: "git.log")
     static let terminal = Self(rawValue: "terminal.sessions")

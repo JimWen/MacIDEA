@@ -181,7 +181,7 @@ private struct GitChangesSidebarContent: View {
             GitPatchToolbar(feature: feature)
         }
         .padding(.horizontal, 10)
-        .frame(height: 40)
+        .frame(height: MacIDEATheme.Metrics.toolWindowHeaderHeight)
         .background(model.workbenchBackgroundFeature.hasImage ? Color.clear : MacIDEATheme.toolHeader)
     }
 

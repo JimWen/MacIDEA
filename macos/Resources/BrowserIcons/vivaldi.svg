@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="vivaldi-bg" x1="0.2" y1="0.1" x2="0.8" y2="0.95">
+      <stop offset="0%" stop-color="#FF4B4B"/>
+      <stop offset="50%" stop-color="#EF3939"/>
+      <stop offset="100%" stop-color="#C81E24"/>
+    </linearGradient>
+  </defs>
+  <circle cx="12" cy="12" r="11" fill="url(#vivaldi-bg)"/>
+  <path fill="#FFFFFF" d="M 6.0 8.5 C 5.5 7.5 6.2 6.4 7.3 6.4 C 7.9 6.4 8.5 6.8 8.8 7.4 L 11.7 13.0 C 12.2 13.9 13.5 13.9 14.0 13.0 L 14.9 11.3 C 14.2 10.7 13.9 9.7 14.1 8.8 C 14.4 7.5 15.6 6.6 16.9 6.8 C 18.2 7.0 19.1 8.2 18.9 9.5 C 18.8 10.0 18.6 10.5 18.3 10.9 L 13.4 18.0 C 12.8 18.9 11.5 18.9 10.9 17.9 Z"/>
+</svg>

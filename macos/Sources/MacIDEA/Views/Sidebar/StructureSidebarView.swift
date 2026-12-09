@@ -187,7 +187,7 @@ private struct StructureSidebarContent: View {
             }
             .padding(.leading, CGFloat(row.depth) * 14 + 6)
             .padding(.trailing, 8)
-            .frame(height: 24)
+            .frame(height: MacIDEATheme.Metrics.rowHeight)
             .contentShape(Rectangle())
             .macideaRowHover(
                 isActive: isSelected,

@@ -331,7 +331,7 @@ final class MenuPresentationCoordinator: ObservableObject {
             guard let url else { return }
             if command == .openFile {
                 if let origin, let model = windows.commandModel(for: origin) {
-                    if model.workspaceURL == nil { model.openStandaloneFile(url) } else { model.openFile(url) }
+                    if model.workspaceURL == nil { model.openStandaloneFile(url) } else { model.openFile(url, allowExternal: true) }
                 } else if windows.openFileFromApplication(url) == nil { reportPresentationFailure() }
             } else { openProject(url, origin: origin) }
         case .settings, .languageSettings, .appearanceSettings, .cloneRepository:

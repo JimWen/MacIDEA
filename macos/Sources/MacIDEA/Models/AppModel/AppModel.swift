@@ -165,7 +165,10 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     @Published var requestedCommitSidebarTab: CommitSidebarTabRequest?
     @Published var commitEditorRequestVersion = 0
     @Published var editorLineEditRequest: EditorLineEditCommandRequest?
-    @Published var editorFoldRequest: EditorFoldCommandRequest?
+    /// Dispatches fold commands directly to the active editor coordinator without
+    /// publishing on `AppModel` and triggering a full-workbench SwiftUI re-render.
+    let editorFoldRequests = PassthroughSubject<EditorFoldCommandRequest, Never>()
+    var pendingFoldRequest: EditorFoldCommandRequest?
     @Published var editorSplitRequest: EditorSplitCommandRequest?
     @Published var workbenchLayoutResetRequest = 0
     @Published var togglePluginPanelRequest = 0
@@ -273,6 +276,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             case .changes: moduleID = .git
             case .pullRequests: moduleID = nil
             case .search: moduleID = .search
+            case .todo: moduleID = nil
             case .database: moduleID = .database
             }
             guard let moduleID else { return true }
@@ -674,20 +678,17 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             },
             onProjectCloseReady: { [weak self] in
                 guard let self else { return }
-                if self.workspaceURL != nil {
-                    self.performCloseProject()
-                } else if self.standaloneFileURL != nil {
-                    self.performCloseStandaloneFile()
-                }
+                if self.workspaceURL != nil { self.performCloseProject() }
+                else if self.standaloneFileURL != nil { self.performCloseStandaloneFile() }
             },
-            notifyFailure: { [weak self] title, message in
-                self?.showNotification(message, severity: .error, title: title)
-            },
+            notifyFailure: { [weak self] title, message in self?.showNotification(message, severity: .error, title: title) },
             beforeSaveDocument: { [weak self] document in
                 guard let self else { return }
                 self.services.workspaceTextEditUndoController.breakNativeEditCoalescing(for: document)
                 await self.formatDocumentBeforeSave(document)
-            }
+                self.normalizeDocumentBeforeSave(document)
+            },
+            encodingPolicyProvider: { [weak self] in self?.currentEditorEncodingPolicy() ?? (.utf8, .utf8) }
         )
         documentFeatureObservation = documentFeature.objectWillChange.sink { [weak self] _ in
             self?.scheduleObjectWillChangeRelay()
@@ -1138,7 +1139,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         requestedGitToolTab = nil
         requestedCommitSidebarTab = nil
         editorLineEditRequest = nil
-        editorFoldRequest = nil
+        pendingFoldRequest = nil
         editorSplitRequest = nil
         workbenchDockFeature.resetToDefaults()
         gitFeatureIfActive?.reset()
@@ -1268,7 +1269,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         requestedGitToolTab = nil
         requestedCommitSidebarTab = nil
         editorLineEditRequest = nil
-        editorFoldRequest = nil
+        pendingFoldRequest = nil
         editorSplitRequest = nil
         workbenchDockFeature.resetToDefaults()
         gitLogSearchQuery = ""
@@ -1318,14 +1319,21 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         displayPath: String? = nil,
         allowExternal: Bool = false
     ) {
+        if selectedSidebar == .database {
+            selectedSidebar = .project
+        }
         selectedChange = nil
+        activeFileComparison = nil
+        closeGitCommitDiff()
         closeBranchComparison()
         editorNavigationTarget = nil
+        terminalPlacementFeature.activateDocument()
         // SVG remains a text document so edits, saves, and previews share one buffer.
         if let mediaKind = MediaDocumentKind.from(url: url) {
             openMediaFile(url, kind: mediaKind)
             return
         }
+        mediaFeature.deactivate()
         documentFeature.openFile(url, isReadOnly: isReadOnly, displayPath: displayPath, allowExternal: allowExternal)
     }
 

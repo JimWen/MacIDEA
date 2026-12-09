@@ -163,6 +163,7 @@ extension AppModel {
         case .structure: isSidebarVisible && selectedSidebar == .structure
         case .commit: isSidebarVisible && selectedSidebar == .changes
         case .find: isSidebarVisible && selectedSidebar == .search
+        case .todo: isSidebarVisible && selectedSidebar == .todo
         case .database: isSidebarVisible && selectedSidebar == .database
         case .git: isGitLogVisible
         case .terminal: isTerminalVisible
@@ -193,6 +194,9 @@ extension AppModel {
         case .find:
             if visible { selectedSidebar = .search; isSidebarVisible = true }
             else if selectedSidebar == .search { isSidebarVisible = false }
+        case .todo:
+            if visible { selectedSidebar = .todo; isSidebarVisible = true }
+            else if selectedSidebar == .todo { isSidebarVisible = false }
         case .database:
             if visible { selectedSidebar = .database; isSidebarVisible = true }
             else if selectedSidebar == .database { isSidebarVisible = false }

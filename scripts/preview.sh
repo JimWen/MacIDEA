@@ -63,6 +63,7 @@ cp macos/Resources/AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp -R macos/Resources/IDEAIcons "$APP_DIR/Contents/Resources/IDEAIcons"
 cp -R macos/Resources/GitGraph "$APP_DIR/Contents/Resources/GitGraph"
 cp -R macos/Resources/DatabaseIcons "$APP_DIR/Contents/Resources/DatabaseIcons"
+cp -R macos/Resources/BrowserIcons "$APP_DIR/Contents/Resources/BrowserIcons"
 cp -R macos/Resources/Fonts "$APP_DIR/Contents/Resources/Fonts"
 zsh "$ROOT_DIR/scripts/package-macos-localizations.sh" \
     "$ROOT_DIR/macos/Resources" "$APP_DIR/Contents/Resources"

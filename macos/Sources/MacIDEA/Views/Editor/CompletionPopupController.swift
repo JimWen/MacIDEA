@@ -8,6 +8,7 @@ struct CompletionPopupModel: Equatable {
     private(set) var query: String = ""
     private(set) var selectedIndex: Int = 0
     private(set) var batchGeneration: UInt64 = 0
+    var caseSensitivity: EditorCompletionCaseSensitivity = .none
     private var resolvedItemsByID: [String: LanguageServerCompletionItem] = [:]
 
     var isEmpty: Bool { filteredItems.isEmpty }
@@ -29,7 +30,7 @@ struct CompletionPopupModel: Equatable {
         resolvedItemsByID.removeAll()
         allItems = items
         self.query = query
-        filteredItems = Self.filterAndRank(items: items, query: query)
+        filteredItems = Self.filterAndRank(items: items, query: query, caseSensitivity: caseSensitivity)
         if let previousSelectedID,
            let preservedIndex = filteredItems.firstIndex(where: { $0.id == previousSelectedID }) {
             selectedIndex = preservedIndex
@@ -43,7 +44,7 @@ struct CompletionPopupModel: Equatable {
     mutating func updateQuery(_ query: String) {
         let previousSelectedID = selectedBaseItemID
         self.query = query
-        filteredItems = Self.filterAndRank(items: allItems, query: query)
+        filteredItems = Self.filterAndRank(items: allItems, query: query, caseSensitivity: caseSensitivity)
         if let previousSelectedID,
            let preservedIndex = filteredItems.firstIndex(where: { $0.id == previousSelectedID }) {
             selectedIndex = preservedIndex
@@ -96,13 +97,15 @@ struct CompletionPopupModel: Equatable {
     /// LSP `preselect` and `sortText` order within equal match tiers.
     static func filterAndRank(
         items: [LanguageServerCompletionItem],
-        query: String
+        query: String,
+        caseSensitivity: EditorCompletionCaseSensitivity = .none
     ) -> [LanguageServerCompletionItem] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
             return Array(items.prefix(200))
         }
         let lowerQuery = trimmed.lowercased()
+        let firstQueryScalar = trimmed.first
         struct Scored {
             let item: LanguageServerCompletionItem
             let tier: Int
@@ -114,18 +117,51 @@ struct CompletionPopupModel: Equatable {
             let candidate = item.filterText ?? item.label
             let lowerCandidate = candidate.lowercased()
             let tier: Int?
-            if candidate == trimmed {
-                tier = 0
-            } else if candidate.hasPrefix(trimmed) {
-                tier = 1
-            } else if lowerCandidate.hasPrefix(lowerQuery) {
-                tier = 2
-            } else if lowerCandidate.contains(lowerQuery) {
-                tier = 3
-            } else if isSubsequence(lowerQuery, of: lowerCandidate) {
-                tier = 4
-            } else {
-                tier = nil
+            switch caseSensitivity {
+            case .all:
+                if candidate == trimmed {
+                    tier = 0
+                } else if candidate.hasPrefix(trimmed) {
+                    tier = 1
+                } else if candidate.contains(trimmed) {
+                    tier = 2
+                } else if isSubsequence(trimmed, of: candidate) {
+                    tier = 3
+                } else {
+                    tier = nil
+                }
+            case .firstLetter:
+                guard let firstQueryScalar, candidate.first == firstQueryScalar else {
+                    tier = nil
+                    break
+                }
+                if candidate == trimmed {
+                    tier = 0
+                } else if candidate.hasPrefix(trimmed) {
+                    tier = 1
+                } else if lowerCandidate.hasPrefix(lowerQuery) {
+                    tier = 2
+                } else if lowerCandidate.contains(lowerQuery) {
+                    tier = 3
+                } else if isSubsequence(lowerQuery, of: lowerCandidate) {
+                    tier = 4
+                } else {
+                    tier = nil
+                }
+            case .none:
+                if candidate == trimmed {
+                    tier = 0
+                } else if candidate.hasPrefix(trimmed) {
+                    tier = 1
+                } else if lowerCandidate.hasPrefix(lowerQuery) {
+                    tier = 2
+                } else if lowerCandidate.contains(lowerQuery) {
+                    tier = 3
+                } else if isSubsequence(lowerQuery, of: lowerCandidate) {
+                    tier = 4
+                } else {
+                    tier = nil
+                }
             }
             if let tier {
                 scored.append(Scored(item: item, tier: tier, originalIndex: index))
@@ -167,6 +203,10 @@ final class CompletionPopupController: NSObject, NSTableViewDataSource, NSTableV
 
     private(set) var model = CompletionPopupModel()
     private(set) var isVisible = false
+    var caseSensitivity: EditorCompletionCaseSensitivity {
+        get { model.caseSensitivity }
+        set { model.caseSensitivity = newValue }
+    }
     private(set) var anchorFallbackRange: NSRange?
     private var pendingResolveIDs: Set<String> = []
     private var isDarkAppearance = true

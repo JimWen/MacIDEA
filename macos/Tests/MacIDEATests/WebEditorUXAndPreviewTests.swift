@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import MacIDEA
@@ -459,6 +460,335 @@ struct WebEditorUXAndPreviewTests {
             modifierFlags: [.control, .shift]
         )
         #expect(numpadMinus == .keyPress(key: "-", modifiers: [.control, .shift]))
+    }
+
+    // MARK: - Browser Floating Bar Icons, Scale-Exact Resolution & Visibility
+
+    @Test
+    func bundledBrowserVectorSVGsExistParseAndMapAllKnownBundleIdentifiers() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let iconsRoot = repoRoot.appendingPathComponent("macos/Resources/BrowserIcons", isDirectory: true)
+
+        let expectedNames = ["chrome", "safari", "edge", "firefox", "arc", "brave", "opera", "vivaldi"]
+        #expect(WebBrowserIconCache.bundledIconNames == expectedNames)
+
+        for name in expectedNames {
+            let fileURL = iconsRoot.appendingPathComponent("\(name).svg")
+            #expect(FileManager.default.fileExists(atPath: fileURL.path), "Missing BrowserIcons/\(name).svg")
+            let xml = try XMLDocument(contentsOf: fileURL, options: [])
+            let root = try #require(xml.rootElement(), "Missing XML root in \(name).svg")
+            #expect(root.name == "svg")
+            #expect(root.attribute(forName: "viewBox")?.stringValue == "0 0 24 24")
+
+            let image = try #require(NSImage(contentsOf: fileURL), "NSImage failed to load \(name).svg")
+            #expect(image.size.width > 0 && image.size.height > 0)
+        }
+
+        let bundleMappings: [(String, String)] = [
+            ("com.google.Chrome", "chrome"),
+            ("com.google.Chrome.canary", "chrome"),
+            ("org.chromium.Chromium", "chrome"),
+            ("com.apple.Safari", "safari"),
+            ("com.microsoft.edgemac", "edge"),
+            ("org.mozilla.firefox", "firefox"),
+            ("org.mozilla.firefoxdeveloperedition", "firefox"),
+            ("company.thebrowser.Browser", "arc"),
+            ("com.brave.Browser", "brave"),
+            ("com.operasoftware.Opera", "opera"),
+            ("com.vivaldi.Vivaldi", "vivaldi")
+        ]
+        for (bundleID, expectedIcon) in bundleMappings {
+            #expect(
+                WebBrowserIconCache.bundledIconName(forBundleIdentifier: bundleID) == expectedIcon,
+                "Unexpected icon mapping for \(bundleID)"
+            )
+        }
+        #expect(WebBrowserIconCache.bundledIconName(forBundleIdentifier: "com.kagi.kagimacOS") == nil)
+        #expect(WebBrowserIconCache.bundledIconName(forBundleIdentifier: "app.zen-browser.zen") == nil)
+    }
+
+    @Test
+    func browserIconCacheProducesScaleExactPixelsAndTrimsShadowMargins() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let iconsRoot = repoRoot.appendingPathComponent("macos/Resources/BrowserIcons", isDirectory: true)
+
+        let chromeBrowser = InstalledWebBrowser(
+            bundleIdentifier: "com.google.Chrome",
+            displayName: "Google Chrome",
+            applicationURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            isDefault: true
+        )
+
+        let image16x2 = try #require(
+            WebBrowserIconCache.iconCGImage(
+                for: chromeBrowser,
+                pointSize: 16,
+                scale: 2,
+                resourceDirectoryURL: iconsRoot
+            )
+        )
+        #expect(image16x2.width == 32)
+        #expect(image16x2.height == 32)
+        #expect(alphaValue(in: image16x2, x: 16, y: 16) > 200)
+
+        let image14x2 = try #require(
+            WebBrowserIconCache.iconCGImage(
+                for: chromeBrowser,
+                pointSize: 14,
+                scale: 2,
+                resourceDirectoryURL: iconsRoot
+            )
+        )
+        #expect(image14x2.width == 28)
+        #expect(image14x2.height == 28)
+        #expect(alphaValue(in: image14x2, x: 14, y: 14) > 200)
+
+        // Verify fallback high-DPI trimming strips transparent + faint shadow (alpha <= 16)
+        // borders while producing exact scale-multiplied pixel dimensions.
+        let synthetic = try makePaddedSyntheticIcon(size: 128, contentInset: 32, shadowAlpha: 12)
+        let trimmed32 = try #require(
+            WebBrowserIconCache.trimAndDownsample(synthetic, pointSize: 16, scale: 2)
+        )
+        #expect(trimmed32.width == 32)
+        #expect(trimmed32.height == 32)
+        // Without trimming, inset 32/128 = 8px on a 32px target would keep x=3 transparent;
+        // after trimming (with 1px safety inset), x=3 must be opaque.
+        #expect(alphaValue(in: trimmed32, x: 3, y: 16) > 200)
+
+        let trimmed28 = try #require(
+            WebBrowserIconCache.trimAndDownsample(synthetic, pointSize: 14, scale: 2)
+        )
+        #expect(trimmed28.width == 28)
+        #expect(trimmed28.height == 28)
+        #expect(alphaValue(in: trimmed28, x: 3, y: 14) > 200)
+    }
+
+    @Test
+    func htmlBrowserFloatingBarVisibilityRespectsOverlaysSettingsAndDocumentType() {
+        let htmlURL = URL(fileURLWithPath: "/workspace/index.html")
+        let gohtmlURL = URL(fileURLWithPath: "/workspace/templates/page.gohtml")
+        let goURL = URL(fileURLWithPath: "/workspace/main.go")
+
+        let inlineAI = InlineAIEditFeatureModel()
+        let chrome = EditorChromeModel()
+        let store = WebUXTestKeyValueStore()
+        let settings = AppSettings(store: store)
+
+        #expect(
+            HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: chrome.isFindBarVisible,
+                isInlineAIEditPresented: inlineAI.isPresented,
+                isWebPreviewEnabled: true,
+                showHTMLBrowserPopupInEditor: settings.showHTMLBrowserPopupInEditor,
+                documentURL: htmlURL
+            )
+        )
+        #expect(
+            HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: false,
+                isInlineAIEditPresented: false,
+                isWebPreviewEnabled: true,
+                showHTMLBrowserPopupInEditor: true,
+                documentURL: gohtmlURL
+            )
+        )
+
+        // Presenting inline AI edit bar hides the floating browser bar cleanly.
+        inlineAI.present(
+            for: InlineAIEditTarget(
+                documentID: UUID(),
+                documentURL: htmlURL,
+                relativePath: "index.html",
+                languageHint: "html",
+                originalFullText: "<h1>Hello</h1>",
+                targetUTF16Range: NSRange(location: 0, length: 14),
+                originalSelectionText: "<h1>Hello</h1>",
+                startLineOneBased: 1,
+                endLineOneBased: 1
+            )
+        )
+        #expect(
+            !HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: false,
+                isInlineAIEditPresented: inlineAI.isPresented,
+                isWebPreviewEnabled: true,
+                showHTMLBrowserPopupInEditor: true,
+                documentURL: htmlURL
+            )
+        )
+        inlineAI.dismiss()
+        #expect(!inlineAI.isPresented)
+
+        // Find bar visible hides the floating browser bar.
+        #expect(
+            !HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: true,
+                isInlineAIEditPresented: false,
+                isWebPreviewEnabled: true,
+                showHTMLBrowserPopupInEditor: true,
+                documentURL: htmlURL
+            )
+        )
+
+        // Disabling the user setting hides the floating browser bar.
+        settings.showHTMLBrowserPopupInEditor = false
+        #expect(
+            !HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: false,
+                isInlineAIEditPresented: false,
+                isWebPreviewEnabled: true,
+                showHTMLBrowserPopupInEditor: settings.showHTMLBrowserPopupInEditor,
+                documentURL: htmlURL
+            )
+        )
+
+        // Web preview disabled or non-HTML document hides the floating browser bar.
+        #expect(
+            !HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: false,
+                isInlineAIEditPresented: false,
+                isWebPreviewEnabled: false,
+                showHTMLBrowserPopupInEditor: true,
+                documentURL: htmlURL
+            )
+        )
+        #expect(
+            !HTMLBrowserFloatingBar.shouldShowBar(
+                isFindBarVisible: false,
+                isInlineAIEditPresented: false,
+                isWebPreviewEnabled: true,
+                showHTMLBrowserPopupInEditor: true,
+                documentURL: goURL
+            )
+        )
+
+        // Default browser tooltip distinguishes the default browser cleanly.
+        let defaultBrowser = InstalledWebBrowser(
+            bundleIdentifier: "com.google.Chrome",
+            displayName: "Google Chrome",
+            applicationURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            isDefault: true
+        )
+        let nonDefaultChrome = InstalledWebBrowser(
+            bundleIdentifier: "com.google.Chrome",
+            displayName: "Google Chrome",
+            applicationURL: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+            isDefault: false
+        )
+        let defaultTooltip = HTMLBrowserFloatingBar.browserTooltip(for: defaultBrowser)
+        let standardTooltip = HTMLBrowserFloatingBar.browserTooltip(for: nonDefaultChrome)
+        #expect(defaultTooltip.contains("Google Chrome"))
+        #expect(standardTooltip.contains("Google Chrome"))
+        #expect(defaultTooltip != standardTooltip)
+        #expect(defaultTooltip.contains("(Default)"))
+        #expect(!standardTooltip.contains("(Default)"))
+    }
+
+    private func makePaddedSyntheticIcon(
+        size: Int,
+        contentInset: Int,
+        shadowAlpha: UInt8
+    ) throws -> CGImage {
+        let bytesPerRow = size * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * size)
+        let shadowStart = max(0, contentInset - 12)
+        let shadowEnd = min(size - 1, size - contentInset + 11)
+        for y in shadowStart...shadowEnd {
+            for x in shadowStart...shadowEnd {
+                let offset = y * bytesPerRow + x * 4
+                pixels[offset] = 0
+                pixels[offset + 1] = 0
+                pixels[offset + 2] = 0
+                pixels[offset + 3] = shadowAlpha
+            }
+        }
+        for y in contentInset..<(size - contentInset) {
+            for x in contentInset..<(size - contentInset) {
+                let offset = y * bytesPerRow + x * 4
+                pixels[offset] = 240
+                pixels[offset + 1] = 80
+                pixels[offset + 2] = 40
+                pixels[offset + 3] = 255
+            }
+        }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        let data = Data(pixels)
+        let provider = try #require(CGDataProvider(data: data as CFData))
+        return try #require(
+            CGImage(
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        )
+    }
+
+    private func alphaValue(in image: CGImage, x: Int, y: Int) -> UInt8 {
+        let width = image.width
+        let height = image.height
+        guard x >= 0, x < width, y >= 0, y < height else { return 0 }
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        let ok: Bool = pixels.withUnsafeMutableBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress,
+                  let ctx = CGContext(
+                      data: baseAddress,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo.rawValue
+                  ) else {
+                return false
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return 0 }
+        return pixels[y * bytesPerRow + x * 4 + 3]
+    }
+
+    @Test
+    func htmlFloatingBarCursorCoordinatorRestoresCursorOnDirectButtonExitAndReset() {
+        var events: [HTMLFloatingBarCursorCoordinator.CursorEvent] = []
+        let coordinator = HTMLFloatingBarCursorCoordinator { events.append($0) }
+
+        // Hover bar -> hover button -> leave bar directly from button: must pop once.
+        coordinator.containerHoverChanged(true)
+        coordinator.buttonHoverChanged(id: "chrome", active: true)
+        coordinator.containerHoverChanged(false)
+        coordinator.buttonHoverChanged(id: "chrome", active: false) // late SwiftUI exit callback
+        #expect(events == [.pushArrow, .setPointingHand, .pop])
+        #expect(!coordinator.isCursorPushed)
+
+        // Hover button directly -> disappear via reset(): must pop cleanly.
+        events.removeAll()
+        coordinator.buttonHoverChanged(id: "safari", active: true)
+        coordinator.containerHoverChanged(true)
+        coordinator.reset()
+        coordinator.reset() // idempotent second reset
+        #expect(events == [.pushPointingHand, .setPointingHand, .pop])
+        #expect(!coordinator.isCursorPushed)
     }
 }
 

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <clipPath id="chrome-clip">
+      <circle cx="12" cy="12" r="11"/>
+    </clipPath>
+    <linearGradient id="chrome-blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#1A73E8"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#chrome-clip)">
+    <circle cx="12" cy="12" r="11" fill="#34A853"/>
+    <path fill="#FBBC05" d="M 12 6.0 L 22.0 6.0 L 21.583 6.6 A 11 11 0 0 1 11.885 23 L 16.677 14.7 L 12 12 Z"/>
+    <path fill="#EA4335" d="M 2.532 6.401 A 11 11 0 0 1 21.583 6.6 L 12 6.6 L 12 12 L 7.323 14.7 Z"/>
+  </g>
+  <circle cx="12" cy="12" r="5.4" fill="#FFFFFF"/>
+  <circle cx="12" cy="12" r="4.2" fill="url(#chrome-blue)"/>
+</svg>

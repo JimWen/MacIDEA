@@ -172,7 +172,7 @@ enum SyntaxHighlighter {
         storage.setAttributes([
             .font: font,
             .paragraphStyle: MacIDEATheme.editorParagraphStyle,
-            .ligature: 0,
+            .ligature: MacIDEATheme.editorLigatureAttribute,
             .foregroundColor: palette.text
         ], range: target)
 
@@ -282,28 +282,85 @@ enum SyntaxHighlighter {
         }
     }
 
-    /// Re-color the edited lines plus a small pad so a token that crosses the
-    /// caret, or a nearby block comment, is not left half-styled.
+    /// Caps line expansion in `targetRange` so huge single-line minified files
+    /// (e.g. minified JSON) never blow up a viewport-sized highlight pass into
+    /// a multi-megabyte synchronous lex.
+    static let maximumLineExpansionCharacters = 16_384
+    private static let maximumOversizedPadCharacters = 1_024
+
+    /// Re-color the edited lines plus a small bounded pad so a token that crosses
+    /// the caret or a nearby comment is not left half-styled, without ever scanning
+    /// an entire multi-megabyte single line.
     static func targetRange(for range: NSRange?, in source: NSString, limit: NSRange) -> NSRange {
         guard let range else { return limit }
         let safe = NSIntersectionRange(range, limit)
         guard source.length > 0 else { return safe }
-        let startLine = source.lineRange(for: NSRange(location: safe.location, length: 0))
-        let endIndex = max(safe.location, NSMaxRange(safe) > 0 ? NSMaxRange(safe) - 1 : 0)
-        let endLine = source.lineRange(for: NSRange(location: min(endIndex, source.length - 1), length: 0))
-        var combined = NSUnionRange(startLine, endLine)
-        if combined.location > 0 {
-            combined = NSUnionRange(
-                source.lineRange(for: NSRange(location: combined.location - 1, length: 0)),
-                combined
-            )
+        let halfWindow = maximumLineExpansionCharacters / 2
+        let lower = boundedLineStart(from: safe.location, maxLookback: halfWindow, in: source)
+        let upperAnchor = min(source.length, max(safe.location, NSMaxRange(safe)))
+        var upper = boundedLineEnd(from: upperAnchor, maxLookahead: halfWindow, in: source)
+
+        var start = lower
+        if start > 0 {
+            let prev = source.character(at: start - 1)
+            if prev == 10 || prev == 13 {
+                let prevLineAnchor = (prev == 10 && start >= 2 && source.character(at: start - 2) == 13)
+                    ? start - 2
+                    : start - 1
+                start = boundedLineStart(
+                    from: prevLineAnchor,
+                    maxLookback: max(0, maximumOversizedPadCharacters - (start - prevLineAnchor)),
+                    in: source
+                )
+            } else {
+                start = boundedLineStart(from: start, maxLookback: maximumOversizedPadCharacters, in: source)
+            }
         }
-        if NSMaxRange(combined) < source.length {
-            combined = NSUnionRange(
-                combined,
-                source.lineRange(for: NSRange(location: NSMaxRange(combined), length: 0))
-            )
+        if upper < source.length {
+            upper = boundedLineEnd(from: upper, maxLookahead: maximumOversizedPadCharacters, in: source)
         }
-        return NSIntersectionRange(combined, limit)
+        return NSIntersectionRange(NSRange(location: start, length: max(0, upper - start)), limit)
+    }
+
+    private static func boundedLineStart(
+        from location: Int,
+        maxLookback: Int,
+        in source: NSString
+    ) -> Int {
+        let clamped = min(max(0, location), source.length)
+        let floorIndex = max(0, clamped - maxLookback)
+        var cursor = clamped
+        while cursor > floorIndex {
+            let prev = source.character(at: cursor - 1)
+            if prev == 10 || prev == 13 {
+                return cursor
+            }
+            cursor -= 1
+        }
+        return floorIndex
+    }
+
+    private static func boundedLineEnd(
+        from location: Int,
+        maxLookahead: Int,
+        in source: NSString
+    ) -> Int {
+        let clamped = min(max(0, location), source.length)
+        let ceiling = min(source.length, clamped + maxLookahead)
+        var cursor = clamped
+        while cursor < ceiling {
+            let ch = source.character(at: cursor)
+            if ch == 10 {
+                return cursor + 1
+            }
+            if ch == 13 {
+                if cursor + 1 < source.length && source.character(at: cursor + 1) == 10 {
+                    return cursor + 2
+                }
+                return cursor + 1
+            }
+            cursor += 1
+        }
+        return ceiling
     }
 }

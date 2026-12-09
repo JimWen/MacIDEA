@@ -569,6 +569,98 @@ struct ProjectWindowManagerTests {
         }
     }
 
+    @Test
+    func openingNewProjectTabPreservesEnlargedParentWindowFrame() async throws {
+        try await withFixture { fixture in
+            let manager = fixture.manager
+            let firstID = manager.initialWindowID
+            let firstSessions = manager.activeSessions
+            firstSessions.openStartupProject(fixture.alpha)
+            let presentation = ProjectWindowPresentation(manager: manager)
+            let first = makeWindow()
+            let firstCoordinator = MacIDEAWindowCoordinator(
+                projectSessions: firstSessions,
+                windowID: firstID,
+                windowPresentation: presentation
+            )
+            var secondWindow: NSWindow?
+            var secondCoordinator: MacIDEAWindowCoordinator?
+            defer {
+                firstCoordinator.detach()
+                secondCoordinator?.detach()
+                secondWindow?.orderOut(nil)
+                first.orderOut(nil)
+                secondWindow?.close()
+                first.close()
+            }
+
+            firstCoordinator.attach(to: first, layout: .workspace, title: "alpha")
+            let enlargedFrame = NSRect(x: 20, y: 20, width: 1760, height: 1020)
+            first.setFrame(enlargedFrame, display: true)
+            let appliedEnlargedFrame = first.frame
+
+            let secondID = manager.openProject(fixture.beta, from: firstID, asTab: true)
+            let secondSessions = manager.sessions(for: secondID)
+            let second = makeWindow()
+            secondWindow = second
+            let secondCoord = MacIDEAWindowCoordinator(
+                projectSessions: secondSessions,
+                windowID: secondID,
+                windowPresentation: presentation
+            )
+            secondCoordinator = secondCoord
+            secondCoord.attach(to: second, layout: .workspace, title: "beta")
+
+            #expect(first.tabbedWindows?.contains(second) == true)
+            #expect(abs(first.frame.width - appliedEnlargedFrame.width) <= 1)
+            #expect(abs(first.frame.height - appliedEnlargedFrame.height) <= 1)
+            #expect(abs(second.frame.width - appliedEnlargedFrame.width) <= 1)
+            #expect(abs(second.frame.height - appliedEnlargedFrame.height) <= 1)
+        }
+    }
+
+    @Test
+    func recreatingWindowCoordinatorForSameWorkspaceLayoutPreservesEnlargedFrame() async throws {
+        try await withFixture { fixture in
+            let manager = fixture.manager
+            let windowID = manager.initialWindowID
+            let sessions = manager.activeSessions
+            sessions.openStartupProject(fixture.alpha)
+            let presentation = ProjectWindowPresentation(manager: manager)
+            let window = makeWindow()
+            let initialCoordinator = MacIDEAWindowCoordinator(
+                projectSessions: sessions,
+                windowID: windowID,
+                windowPresentation: presentation
+            )
+            var recreatedCoordinator: MacIDEAWindowCoordinator?
+            defer {
+                initialCoordinator.detach()
+                recreatedCoordinator?.detach()
+                window.orderOut(nil)
+                window.close()
+            }
+
+            initialCoordinator.attach(to: window, layout: .workspace, title: "alpha")
+            let enlargedFrame = NSRect(x: 20, y: 20, width: 1720, height: 1000)
+            window.setFrame(enlargedFrame, display: true)
+            let appliedEnlargedFrame = window.frame
+
+            // Simulate SwiftUI tearing down and recreating WindowCloseGuard (e.g., on language switch).
+            initialCoordinator.detach()
+            let recreated = MacIDEAWindowCoordinator(
+                projectSessions: sessions,
+                windowID: windowID,
+                windowPresentation: presentation
+            )
+            recreatedCoordinator = recreated
+            recreated.attach(to: window, layout: .workspace, title: "alpha")
+
+            #expect(abs(window.frame.width - appliedEnlargedFrame.width) <= 1)
+            #expect(abs(window.frame.height - appliedEnlargedFrame.height) <= 1)
+        }
+    }
+
     private func withFixture(_ body: (WindowFixture) async throws -> Void) async throws {
         let fixture = try WindowFixture()
         do {

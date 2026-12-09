@@ -141,35 +141,42 @@ enum WorkbenchDockCatalog {
         moduleUIRegistry: WorkbenchModuleUIRegistry,
         projectTreeRowHeight: CGFloat
     ) -> ModuleToolContent {
+        let appearanceKey = AnyHashable(model.settings.themeRevision)
         switch toolID {
         case .project:
             return ModuleToolContent(
                 rendererID: toolID.rawValue,
-                contentIdentity: projectTreeRowHeight,
+                contentIdentity: AnyHashable([AnyHashable(projectTreeRowHeight), appearanceKey]),
                 content: AnyView(ProjectSidebarView(rowHeight: projectTreeRowHeight))
             )
         case .structure:
             return ModuleToolContent(
                 rendererID: toolID.rawValue,
-                contentIdentity: 0,
+                contentIdentity: appearanceKey,
                 content: AnyView(StructureSidebarView())
             )
         case .commit:
             return ModuleToolContent(
                 rendererID: toolID.rawValue,
-                contentIdentity: 0,
+                contentIdentity: appearanceKey,
                 content: AnyView(ChangesSidebarView())
             )
         case .find:
             return ModuleToolContent(
                 rendererID: toolID.rawValue,
-                contentIdentity: 0,
+                contentIdentity: appearanceKey,
                 content: AnyView(SearchSidebarView())
+            )
+        case .todo:
+            return ModuleToolContent(
+                rendererID: toolID.rawValue,
+                contentIdentity: appearanceKey,
+                content: AnyView(TodoToolWindowView())
             )
         case .database:
             return ModuleToolContent(
                 rendererID: toolID.rawValue,
-                contentIdentity: model.isDatabaseModuleActive,
+                contentIdentity: AnyHashable([AnyHashable(model.isDatabaseModuleActive), appearanceKey]),
                 content: AnyView(Group {
                     if model.isDatabaseModuleActive {
                         DatabaseSidebarView()
@@ -183,7 +190,7 @@ enum WorkbenchDockCatalog {
         case .references:
             return ModuleToolContent(
                 rendererID: toolID.rawValue,
-                contentIdentity: 0,
+                contentIdentity: appearanceKey,
                 content: AnyView(LanguageReferencesView())
             )
         default:
@@ -193,7 +200,7 @@ enum WorkbenchDockCatalog {
                       renderer.id == toolID.rawValue else { continue }
                 return ModuleToolContent(
                     rendererID: renderer.id,
-                    contentIdentity: renderer.contentIdentity(model),
+                    contentIdentity: AnyHashable([renderer.contentIdentity(model), appearanceKey]),
                     content: renderer.content(model)
                 )
             }
@@ -211,6 +218,7 @@ enum WorkbenchDockCatalog {
         case .structure: .structure
         case .changes: .commit
         case .search: .find
+        case .todo: .todo
         case .database: .database
         case .pullRequests: nil
         }

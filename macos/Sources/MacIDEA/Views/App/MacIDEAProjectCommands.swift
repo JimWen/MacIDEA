@@ -123,6 +123,7 @@ private struct MacIDEAViewCommands: Commands {
                     items.toggle("Structure", .structure)
                     items.toggle("Commit", .commit)
                     items.toggle("Find", .find)
+                    items.toggle("TODO", .todo)
                     items.toggle("Database", .database)
                     Divider()
                 }

@@ -15,59 +15,100 @@ struct TerminalTypographySettingsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("Terminal font").fontWeight(.medium)
-                Rectangle().fill(MacIDEATheme.divider).frame(height: 1)
-            }
-            Text("Font changes apply to all open terminals without restarting their shells.")
-                .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
+        MacIDEASettingsSection(
+            "Terminal font",
+            subtitle: "Font changes apply to all open terminals without restarting their shells."
+        ) {
             ForEach(messages, id: \.self) { message in
-                Label { Text(LocalizedStringKey(message)).fixedSize(horizontal: false, vertical: true) }
-                    icon: { Image(systemName: "exclamationmark.triangle") }
-                    .foregroundStyle(MacIDEATheme.warning)
+                Label {
+                    Text(LocalizedStringKey(message)).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle")
+                }
+                .font(MacIDEATheme.smallFont)
+                .foregroundStyle(MacIDEATheme.warning)
             }
-            row("Font family") {
-                TerminalFontPicker(selection: $settings.terminalDisplayConfiguration.fontName,
-                                   fonts: settings.terminalFonts, includesDefault: true, label: "Terminal font family")
-                    .frame(minWidth: 200, maxWidth: .infinity, minHeight: 30)
+
+            MacIDEASettingsFormRow("Font family") {
+                TerminalFontPicker(
+                    selection: $settings.terminalDisplayConfiguration.fontName,
+                    fonts: settings.terminalFonts,
+                    includesDefault: true,
+                    label: "Terminal font family"
+                )
+                .frame(minWidth: 200, maxWidth: .infinity, minHeight: 30)
             }
-            row("Font size") {
-                numberField("Terminal font size", value: $settings.terminalDisplayConfiguration.fontSize,
-                            range: TerminalDisplayConfiguration.fontSizeRange, step: 1)
+
+            MacIDEASettingsFormRow("Font size") {
+                MacIDEASettingsStepper(
+                    value: fontSizeBinding,
+                    in: TerminalDisplayConfiguration.fontSizeRange,
+                    step: 1,
+                    width: 136,
+                    accessibilityLabel: "Terminal font size",
+                    title: { "\(Int($0.rounded())) pt" }
+                )
             }
-            row("Line height") {
-                numberField("Terminal line height", value: $settings.terminalDisplayConfiguration.lineSpacing,
-                            range: TerminalDisplayConfiguration.lineSpacingRange, step: 0.1)
+
+            MacIDEASettingsFormRow("Line height") {
+                MacIDEASettingsStepper(
+                    value: lineSpacingBinding,
+                    in: TerminalDisplayConfiguration.lineSpacingRange,
+                    step: 0.1,
+                    width: 136,
+                    accessibilityLabel: "Terminal line height",
+                    title: { String(format: "%.1f×", $0) }
+                )
             }
-            Text("Fallback fonts").fontWeight(.medium).padding(.top, 4)
-            Text("Fallbacks are tried in order before the system fallback fonts.")
-                .font(MacIDEATheme.smallFont).foregroundStyle(MacIDEATheme.secondaryText)
-            ForEach(fallbackIDs, id: \.self) { id in
-                HStack(spacing: 8) {
-                    TerminalFontPicker(selection: fallbackBinding(id), fonts: settings.terminalFonts,
-                                       includesDefault: false, label: "Fallback font")
-                        .frame(minWidth: 180, maxWidth: .infinity, minHeight: 30)
-                    Button { moveFallback(id, offset: -1) } label: { Image(systemName: "arrow.up") }
-                        .macideaIconButton().help("Move fallback font up")
-                        .accessibilityLabel("Move fallback font up")
-                        .disabled(fallbackIDs.first == id)
-                    Button { moveFallback(id, offset: 1) } label: { Image(systemName: "arrow.down") }
-                        .macideaIconButton().help("Move fallback font down")
-                        .accessibilityLabel("Move fallback font down")
-                        .disabled(fallbackIDs.last == id)
-                    Button { removeFallback(id) } label: { Image(systemName: "minus") }
-                        .macideaIconButton().help("Remove fallback font").accessibilityLabel("Remove fallback font")
+
+            MacIDEASettingsFormRow(
+                "Fallback fonts",
+                helpText: "Fallbacks are tried in order before the system fallback fonts."
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(fallbackIDs, id: \.self) { id in
+                        HStack(spacing: 8) {
+                            TerminalFontPicker(
+                                selection: fallbackBinding(id),
+                                fonts: settings.terminalFonts,
+                                includesDefault: false,
+                                label: "Fallback font"
+                            )
+                            .frame(minWidth: 180, maxWidth: .infinity, minHeight: 30)
+                            Button { moveFallback(id, offset: -1) } label: { Image(systemName: "arrow.up") }
+                                .macideaIconButton()
+                                .help("Move fallback font up")
+                                .accessibilityLabel("Move fallback font up")
+                                .disabled(fallbackIDs.first == id)
+                            Button { moveFallback(id, offset: 1) } label: { Image(systemName: "arrow.down") }
+                                .macideaIconButton()
+                                .help("Move fallback font down")
+                                .accessibilityLabel("Move fallback font down")
+                                .disabled(fallbackIDs.last == id)
+                            Button { removeFallback(id) } label: { Image(systemName: "minus") }
+                                .macideaIconButton()
+                                .help("Remove fallback font")
+                                .accessibilityLabel("Remove fallback font")
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Add fallback font") {
+                            fallbackIDs.append(UUID())
+                            settings.terminalDisplayConfiguration.fallbackFontNames.append("")
+                        }
+                        .disabled(fallbackIDs.count >= TerminalDisplayConfiguration.maximumFallbacks)
+                        Button("Refresh fonts") {
+                            settings.refreshTerminalFonts()
+                            retry()
+                        }
+                        if !diagnostics.isEmpty {
+                            Button("Retry font settings", action: retry)
+                        }
+                    }
+                    .buttonStyle(MacIDEASecondaryButtonStyle())
                 }
             }
-            HStack(spacing: 10) {
-                Button("Add fallback font") {
-                    fallbackIDs.append(UUID())
-                    settings.terminalDisplayConfiguration.fallbackFontNames.append("")
-                }.disabled(fallbackIDs.count >= TerminalDisplayConfiguration.maximumFallbacks)
-                Button("Refresh fonts") { settings.refreshTerminalFonts(); retry() }
-                if !diagnostics.isEmpty { Button("Retry font settings", action: retry) }
-            }.buttonStyle(MacIDEASecondaryButtonStyle())
         }
         .onAppear { settings.loadTerminalFontsIfNeeded() }
         .onChange(of: settings.terminalDisplayConfiguration.fallbackFontNames.count) { count in
@@ -75,27 +116,34 @@ struct TerminalTypographySettingsView: View {
         }
     }
 
+    private var fontSizeBinding: Binding<Double> {
+        Binding(
+            get: { settings.terminalDisplayConfiguration.fontSize },
+            set: { newValue in
+                let clamped = min(max(newValue.rounded(), TerminalDisplayConfiguration.fontSizeRange.lowerBound),
+                                  TerminalDisplayConfiguration.fontSizeRange.upperBound)
+                settings.terminalDisplayConfiguration.fontSize = clamped
+            }
+        )
+    }
+
+    private var lineSpacingBinding: Binding<Double> {
+        Binding(
+            get: { settings.terminalDisplayConfiguration.lineSpacing },
+            set: { newValue in
+                let rounded = (newValue * 10).rounded() / 10
+                let clamped = min(max(rounded, TerminalDisplayConfiguration.lineSpacingRange.lowerBound),
+                                  TerminalDisplayConfiguration.lineSpacingRange.upperBound)
+                settings.terminalDisplayConfiguration.lineSpacing = clamped
+            }
+        )
+    }
+
     private var messages: [String] {
         let preferenceError = settings.terminalDisplayConfigurationLoadError
             ?? settings.terminalDisplayConfiguration.validationMessage
         let availability = settings.terminalFontAvailabilityDiagnostic.map { [$0] } ?? []
         return Array(Set((preferenceError.map { [$0] } ?? []) + diagnostics + availability)).sorted()
-    }
-
-    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 12) {
-            Text(LocalizedStringKey(title)).frame(width: 145, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
-        }.frame(minHeight: 30)
-    }
-
-    private func numberField(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double) -> some View {
-        Stepper(value: value, in: range, step: step) {
-            TextField(LocalizedStringKey(title), value: value, format: .number.precision(.fractionLength(0...1)))
-                .textFieldStyle(.roundedBorder).frame(width: 90)
-                .accessibilityLabel(Text(LocalizedStringKey(title)))
-        }.fixedSize()
     }
 
     private func fallbackIndex(_ id: UUID) -> Int? {

@@ -89,7 +89,9 @@ struct QuickSwitchSchemeView: View {
                 },
                 SwitchRow(
                     id: "view-mode", number: 5, title: "View Mode",
-                    subtitle: settings.editorSoftWrapEnabled ? "Soft Wrap On" : "Soft Wrap Off",
+                    subtitle: settings.compactModeEnabled
+                        ? "Compact Mode On"
+                        : (settings.editorSoftWrapEnabled ? "Soft Wrap On" : "Default Density"),
                     isActive: false, hasSubmenu: true, onPreview: nil
                 ) { submenu = .viewMode; selectedIndex = 0 },
                 SwitchRow(

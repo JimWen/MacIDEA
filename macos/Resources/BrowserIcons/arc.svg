@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="arc-outer" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#3B66FF"/>
+      <stop offset="100%" stop-color="#5B5CE6"/>
+    </linearGradient>
+    <linearGradient id="arc-coral" x1="0.2" y1="0.1" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#FF6B7D"/>
+      <stop offset="100%" stop-color="#FF3B5C"/>
+    </linearGradient>
+    <linearGradient id="arc-cyan" x1="0.2" y1="0.2" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#arc-outer)" d="M 2.3 19.7 C 2.0 20.5 2.6 21.3 3.5 21.3 L 6.3 21.3 C 6.9 21.3 7.4 20.9 7.6 20.3 C 8.4 17.6 9.9 15.7 12.0 15.7 C 14.1 15.7 15.6 17.6 16.4 20.3 C 16.6 20.9 17.1 21.3 17.7 21.3 L 20.5 21.3 C 21.4 21.3 22.0 20.5 21.7 19.7 L 15.8 4.4 C 15.1 2.7 13.7 1.8 12.0 1.8 C 10.3 1.8 8.9 2.7 8.2 4.4 Z"/>
+  <path fill="none" stroke="url(#arc-coral)" stroke-width="2.3" stroke-linecap="round" d="M 6.9 17.6 C 7.9 11.4 9.7 7.1 12.0 7.1 C 14.3 7.1 16.1 11.4 17.1 17.6"/>
+  <path fill="none" stroke="url(#arc-cyan)" stroke-width="2.1" stroke-linecap="round" d="M 6.9 19.1 C 8.0 14.5 9.8 12.0 12.0 12.0 C 14.2 12.0 16.0 14.5 17.1 19.1"/>
+</svg>

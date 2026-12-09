@@ -159,12 +159,14 @@ extension AppModel {
 
     func requestEditorFold(_ kind: EditorFoldCommandKind) {
         guard let document = activeDocument else { return }
-        editorFoldRequest = EditorFoldCommandRequest(documentID: document.id, kind: kind)
+        let request = EditorFoldCommandRequest(documentID: document.id, kind: kind)
+        pendingFoldRequest = request
+        editorFoldRequests.send(request)
     }
 
     func consumeEditorFoldRequest(id: UUID) -> Bool {
-        guard editorFoldRequest?.id == id else { return false }
-        editorFoldRequest = nil
+        guard pendingFoldRequest?.id == id else { return false }
+        pendingFoldRequest = nil
         return true
     }
 
