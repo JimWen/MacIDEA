@@ -339,7 +339,7 @@ final class MacIDEMCPServer: IDEMCPServing {
                 "id": id,
                 "result": [
                     "protocolVersion": "2024-11-05",
-                    "serverInfo": ["name": "macidea-ide-mcp", "version": "0.4.0"],
+                    "serverInfo": ["name": "macidea-ide-mcp", "version": "0.4.1"],
                     "capabilities": ["tools": [:]]
                 ]
             ])

@@ -93,7 +93,7 @@ public enum ACPJSONRPCBuilder {
                 "clientCapabilities": [String: Any](),
                 "clientInfo": [
                     "name": "MacIDEA",
-                    "version": "0.4.0"
+                    "version": "0.4.1"
                 ]
             ]
         ])

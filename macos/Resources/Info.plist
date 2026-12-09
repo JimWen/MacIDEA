@@ -76,11 +76,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.0</string>
+    <string>0.4.1</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>MacIDEAReleaseDate</key>
-    <string>2026-12-07</string>
+    <string>2026-12-09</string>
     <key>ATSApplicationFontsPath</key>
     <string>Fonts</string>
     <key>LSMinimumSystemVersion</key>

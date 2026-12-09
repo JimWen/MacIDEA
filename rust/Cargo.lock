@@ -1875,7 +1875,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "macidea-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "macidea-db-common"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde_json",
  "sqlparser",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "macidea-db-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "macidea-db-common",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "macidea-db-sidecar"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "macidea-git-host"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "rand 0.8.7",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "macidea-http-sidecar"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "regex",
