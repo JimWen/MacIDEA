@@ -25,6 +25,48 @@ extension AppModel {
         )
     }
 
+    func withCoalescedObjectWillChangeRelay<T>(_ body: () throws -> T) rethrows -> T {
+        relayCoalesceDepth += 1
+        defer {
+            relayCoalesceDepth -= 1
+            if relayCoalesceDepth == 0 && hasPendingCoalescedRelay {
+                hasPendingCoalescedRelay = false
+                scheduleObjectWillChangeRelay()
+            }
+        }
+        return try body()
+    }
+
+    func scheduleCodeVisionRefreshIfNeeded(for document: EditorDocument) {
+        let documentID = document.id
+        codeVisionRefreshTasks.removeValue(forKey: documentID)?.task.cancel()
+        guard javaFeature.handles(fileURL: document.url) else { return }
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self, weak document] in
+            defer {
+                if self?.codeVisionRefreshTasks[documentID]?.id == taskID {
+                    self?.codeVisionRefreshTasks.removeValue(forKey: documentID)
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let self, let document else { return }
+            guard self.javaFeature.handles(fileURL: document.url) else { return }
+            await self.refreshCodeVision(for: document.url)
+        }
+        codeVisionRefreshTasks[documentID] = (id: taskID, task: task)
+    }
+
+    func cancelCodeVisionRefresh(for documentID: UUID) {
+        codeVisionRefreshTasks.removeValue(forKey: documentID)?.task.cancel()
+    }
+
+    func cancelAllCodeVisionRefreshes() {
+        for entry in codeVisionRefreshTasks.values {
+            entry.task.cancel()
+        }
+        codeVisionRefreshTasks.removeAll()
+    }
+
     func refreshCodeVision(for fileURL: URL) async {
         let normalizedURL = fileURL.standardizedFileURL
         guard normalizedURL.pathExtension.lowercased() == "java",
@@ -78,6 +120,7 @@ extension AppModel {
     }
 
     func releaseClosedDocumentCaches(for document: EditorDocument) {
+        cancelCodeVisionRefresh(for: document.id)
         let normalizedURL = document.url.standardizedFileURL
         services.workspaceTextEditUndoController.handleDocumentClosed(document)
         languageToolingSessionsIfActive?.closeDocument(normalizedURL)

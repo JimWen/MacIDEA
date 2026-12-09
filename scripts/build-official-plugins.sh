@@ -105,6 +105,11 @@ for plugin_source in "$ROOT_DIR"/Plugins/mac/Official/*(/N); do
     mkdir -p "$executable_dir"
     cp "$info_plist" "$bundle_dir/Contents/Info.plist"
 
+    plugin_opt_flags=()
+    if [[ "$CONFIGURATION" == "release" ]]; then
+        plugin_opt_flags=(-O -whole-module-optimization)
+    fi
+
     "$SWIFT_COMPILER" \
         -emit-library \
         -parse-as-library \
@@ -113,6 +118,7 @@ for plugin_source in "$ROOT_DIR"/Plugins/mac/Official/*(/N); do
         -target "$TARGET" \
         -sdk "$SDK_PATH" \
         -I "$MODULE_DIR" \
+        "${plugin_opt_flags[@]}" \
         -Xlinker -undefined \
         -Xlinker dynamic_lookup \
         "${source_files[@]}" \

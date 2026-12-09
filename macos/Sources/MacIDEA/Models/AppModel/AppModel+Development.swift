@@ -1676,6 +1676,7 @@ extension AppModel {
     }
 
     func cancelJavaWorkspaceWorkflows() {
+        cancelAllCodeVisionRefreshes()
         cancelJavaLanguageServerPreparation()
         cancelJavaTestWorkflows()
     }

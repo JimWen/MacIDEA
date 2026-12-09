@@ -4,8 +4,19 @@ import MacIDEACoreContracts
 import MacIDEAModuleAPI
 import Security
 
-protocol PluginPackageSignatureVerifying {
+protocol PluginPackageSignatureVerifying: Sendable {
     func verify(packageAt packageURL: URL, manifest: PluginManifest) throws
+    /// Verifies a bundled official plugin during host startup. Defaults to full
+    /// `verify(packageAt:manifest:)`; implementations may defer sidecar Mach-O
+    /// signature checks until lazy sidecar spawn while still validating `sidecars.json`
+    /// schema, path containment, and executable existence plus live bundle signatures.
+    func verifyBundledStartup(packageAt packageURL: URL, manifest: PluginManifest) throws
+}
+
+extension PluginPackageSignatureVerifying {
+    func verifyBundledStartup(packageAt packageURL: URL, manifest: PluginManifest) throws {
+        try verify(packageAt: packageURL, manifest: manifest)
+    }
 }
 
 enum PluginPackageStoreError: Error, Equatable, LocalizedError {
@@ -207,7 +218,6 @@ final class MacPluginPackageStore {
     }
 
     private func scanBundledPlugins(at bundledRootURL: URL) -> PluginPackageScanResult {
-        var installed: [InstalledPluginPackage] = []
         var issues: [PluginPackageScanIssue] = []
         let directories: [URL]
         do {
@@ -219,6 +229,9 @@ final class MacPluginPackageStore {
             )
         }
 
+        // Phase 1 (sequential, deterministic): parse manifests and check per-package schema/version
+        // in sorted order before dispatching live signature checks across cores.
+        var candidates: [(packageURL: URL, manifest: PluginManifest)] = []
         for packageURL in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             var issuePluginID: PluginID?
             do {
@@ -229,23 +242,89 @@ final class MacPluginPackageStore {
                 guard packageURL.lastPathComponent == manifest.id.rawValue else {
                     throw PluginPackageStoreError.manifestDoesNotMatchInstallation
                 }
-                _ = try ValidatedPluginCatalog(
-                    manifests: installed.map(\.manifest) + [manifest],
-                    hostVersion: hostVersion
-                )
-                try verifier.verify(packageAt: packageURL, manifest: manifest)
-                installed.append(InstalledPluginPackage(
-                    manifest: manifest,
-                    installation: PluginInstallationRecord(
-                        pluginID: manifest.id,
-                        activeVersion: manifest.version,
-                        origin: .bundled
-                    ),
-                    packageURL: packageURL
-                ))
+                _ = try ValidatedPluginCatalog(manifests: [manifest], hostVersion: hostVersion)
+                candidates.append((packageURL, manifest))
             } catch {
                 issues.append(PluginPackageScanIssue(
                     pluginID: issuePluginID,
+                    message: error.localizedDescription
+                ))
+            }
+        }
+
+        guard !candidates.isEmpty else {
+            return PluginPackageScanResult(packages: [], issues: issues)
+        }
+
+        // Phase 2 (parallel, zero signature cache / zero TOCTOU): run live SecStaticCodeCheckValidity
+        // across all bundled plugin packages concurrently while preserving deterministic output order.
+        let verifier = self.verifier
+        let lock = NSLock()
+        var verifiedPackages = [InstalledPluginPackage?](repeating: nil, count: candidates.count)
+        var verifiedIssues = [PluginPackageScanIssue?](repeating: nil, count: candidates.count)
+
+        if candidates.count == 1 {
+            let candidate = candidates[0]
+            do {
+                try verifier.verifyBundledStartup(packageAt: candidate.packageURL, manifest: candidate.manifest)
+                verifiedPackages[0] = InstalledPluginPackage(
+                    manifest: candidate.manifest,
+                    installation: PluginInstallationRecord(
+                        pluginID: candidate.manifest.id,
+                        activeVersion: candidate.manifest.version,
+                        origin: .bundled
+                    ),
+                    packageURL: candidate.packageURL
+                )
+            } catch {
+                verifiedIssues[0] = PluginPackageScanIssue(
+                    pluginID: candidate.manifest.id,
+                    message: error.localizedDescription
+                )
+            }
+        } else {
+            DispatchQueue.concurrentPerform(iterations: candidates.count) { index in
+                let candidate = candidates[index]
+                do {
+                    try verifier.verifyBundledStartup(packageAt: candidate.packageURL, manifest: candidate.manifest)
+                    let package = InstalledPluginPackage(
+                        manifest: candidate.manifest,
+                        installation: PluginInstallationRecord(
+                            pluginID: candidate.manifest.id,
+                            activeVersion: candidate.manifest.version,
+                            origin: .bundled
+                        ),
+                        packageURL: candidate.packageURL
+                    )
+                    lock.withLock { verifiedPackages[index] = package }
+                } catch {
+                    let issue = PluginPackageScanIssue(
+                        pluginID: candidate.manifest.id,
+                        message: error.localizedDescription
+                    )
+                    lock.withLock { verifiedIssues[index] = issue }
+                }
+            }
+        }
+
+        // Phase 3 (sequential, deterministic): enforce cumulative catalog collision rules only
+        // against packages that passed verification, matching sequential scan semantics exactly.
+        var installed: [InstalledPluginPackage] = []
+        for index in 0..<candidates.count {
+            if let issue = verifiedIssues[index] {
+                issues.append(issue)
+                continue
+            }
+            guard let candidate = verifiedPackages[index] else { continue }
+            do {
+                _ = try ValidatedPluginCatalog(
+                    manifests: installed.map(\.manifest) + [candidate.manifest],
+                    hostVersion: hostVersion
+                )
+                installed.append(candidate)
+            } catch {
+                issues.append(PluginPackageScanIssue(
+                    pluginID: candidate.manifest.id,
                     message: error.localizedDescription
                 ))
             }
@@ -584,7 +663,42 @@ final class MacPluginPackageStore {
 }
 
 struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
+    private struct HostSigningIdentity: Sendable {
+        let teamID: String?
+        let bundlePathPrefix: String
+    }
+
+    /// Reads the host app's immutable signing Team ID and canonical bundle path once per process.
+    /// Plugin bundles and sidecar executables are ALWAYS verified live via `SecStaticCodeCheckValidity`
+    /// (zero disk signature caching, zero TOCTOU bypass).
+    private static let cachedHostSigningIdentity: Result<HostSigningIdentity, Error> = {
+        do {
+            let hostCode = try staticCode(at: Bundle.main.bundleURL)
+            let hostTeam = try teamIdentifier(for: hostCode)
+            let hostBundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            return .success(HostSigningIdentity(teamID: hostTeam, bundlePathPrefix: hostBundlePath))
+        } catch {
+            return .failure(error)
+        }
+    }()
+
     func verify(packageAt packageURL: URL, manifest: PluginManifest) throws {
+        try verify(packageAt: packageURL, manifest: manifest, verifySidecarSignatures: true)
+    }
+
+    func verifyBundledStartup(packageAt packageURL: URL, manifest: PluginManifest) throws {
+        // Bundled official sidecars (e.g. `macidea-http-sidecar`) are always verified live
+        // in `MacPluginSidecarService.execute` prior to spawning, so startup validates the
+        // manifest schema, path containment, and executable existence without blocking
+        // cold startup on an unused 5+ MiB sidecar binary.
+        try verify(packageAt: packageURL, manifest: manifest, verifySidecarSignatures: false)
+    }
+
+    private func verify(
+        packageAt packageURL: URL,
+        manifest: PluginManifest,
+        verifySidecarSignatures: Bool
+    ) throws {
         _ = try MacPluginPackageStore.loadSyntaxProfiles(at: packageURL, manifest: manifest)
         if manifest.entrypoint.kind == .declarative {
             let loadedPack = try MacPluginPackageStore.loadLocalizationPack(at: packageURL, manifest: manifest)
@@ -611,14 +725,22 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
             throw PluginPackageStoreError.invalidBundlePath(manifest.id)
         }
         try Self.verifyCodeObject(at: pluginBundleURL)
-        try verifyDeclaredSidecars(in: canonicalPackageRoot, manifest: manifest)
+        try Self.verifyDeclaredSidecars(
+            in: canonicalPackageRoot,
+            manifest: manifest,
+            verifySignatures: verifySidecarSignatures
+        )
     }
 
     static func verifySidecarExecutable(at executableURL: URL) throws {
         try verifyCodeObject(at: executableURL.resolvingSymlinksInPath().standardizedFileURL)
     }
 
-    private func verifyDeclaredSidecars(in canonicalPackageRoot: URL, manifest: PluginManifest) throws {
+    static func verifyDeclaredSidecars(
+        in canonicalPackageRoot: URL,
+        manifest: PluginManifest,
+        verifySignatures: Bool
+    ) throws {
         let sidecarsManifestURL = canonicalPackageRoot
             .appendingPathComponent("sidecars.json")
             .resolvingSymlinksInPath()
@@ -646,13 +768,15 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
                   FileManager.default.isExecutableFile(atPath: executableURL.path) else {
                 throw PluginPackageStoreError.invalidBundlePath(manifest.id)
             }
-            try Self.verifyCodeObject(at: executableURL)
+            if verifySignatures {
+                try Self.verifyCodeObject(at: executableURL)
+            }
         }
     }
 
     private static func verifyCodeObject(at targetURL: URL) throws {
         let pluginCode = try staticCode(at: targetURL)
-        let hostCode = try staticCode(at: Bundle.main.bundleURL)
+        let hostIdentity = try cachedHostSigningIdentity.get()
         let validationFlags = SecCSFlags(
             rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSStrictValidate)
         )
@@ -660,17 +784,16 @@ struct MacOfficialPluginSignatureVerifier: PluginPackageSignatureVerifying {
             throw PluginPackageStoreError.invalidCodeSignature(targetURL)
         }
         let pluginTeam = try teamIdentifier(for: pluginCode)
-        let hostTeam = try teamIdentifier(for: hostCode)
+        let hostTeam = hostIdentity.teamID
         if let pluginTeam, let hostTeam {
             guard pluginTeam == hostTeam else {
                 throw PluginPackageStoreError.signingTeamMismatch
             }
             return
         }
-        let hostBundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         guard pluginTeam == nil,
               hostTeam == nil,
-              targetURL.path.hasPrefix(hostBundlePath) else {
+              targetURL.path.hasPrefix(hostIdentity.bundlePathPrefix) else {
             throw PluginPackageStoreError.signingTeamMismatch
         }
     }

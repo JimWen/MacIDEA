@@ -393,7 +393,12 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         moduleFeatureObservations[moduleID, default: []].append(observation)
     }
 
+    var codeVisionRefreshTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+    var relayCoalesceDepth = 0
+    var hasPendingCoalescedRelay = false
+
     func scheduleObjectWillChangeRelay() {
+        if relayCoalesceDepth > 0 { hasPendingCoalescedRelay = true; return }
         guard !isObjectWillChangeRelayScheduled else { return }
         isObjectWillChangeRelayScheduled = true
         let signpost = MacIDEASignpost.begin("appmodel.relay")
@@ -1087,6 +1092,10 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
 
     func openProjectDirectly(_ url: URL) {
         guard !deferProjectChangeUntilLanguageEditCompletes({ [weak self] in self?.openProjectDirectly(url) }) else { return }
+        withCoalescedObjectWillChangeRelay { openProjectDirectlyBody(url) }
+    }
+
+    private func openProjectDirectlyBody(_ url: URL) {
         acceptsLanguageEdits = true
         languageEditGeneration &+= 1
         languageEditContexts.removeAll()
@@ -1120,12 +1129,12 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         javaFeature.stop()
         workspaceFeature.reset()
         searchFeatureIfActive?.reset()
-        isTerminalVisible = false
-        isReferencesVisible = false
-        isProblemsVisible = false
-        isRunVisible = false
-        isTestsVisible = false
-        isDebugVisible = false
+        if isTerminalVisible { isTerminalVisible = false }
+        if isReferencesVisible { isReferencesVisible = false }
+        if isProblemsVisible { isProblemsVisible = false }
+        if isRunVisible { isRunVisible = false }
+        if isTestsVisible { isTestsVisible = false }
+        if isDebugVisible { isDebugVisible = false }
         editorChrome.reset()
         editorDiagnosticsStore.reset()
         resetInlineAIForProjectOpen()
@@ -1237,12 +1246,12 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         workspaceFeature.reset()
         gitFeatureIfActive?.reset()
         isGitLogVisible = false
-        isTerminalVisible = false
-        isReferencesVisible = false
-        isProblemsVisible = false
-        isRunVisible = false
-        isTestsVisible = false
-        isDebugVisible = false
+        if isTerminalVisible { isTerminalVisible = false }
+        if isReferencesVisible { isReferencesVisible = false }
+        if isProblemsVisible { isProblemsVisible = false }
+        if isRunVisible { isRunVisible = false }
+        if isTestsVisible { isTestsVisible = false }
+        if isDebugVisible { isDebugVisible = false }
         stopTerminalSessions()
         cancelJavaWorkspaceWorkflows()
         sessionLanguageIntelligenceModeOverride = nil
@@ -1540,12 +1549,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         if effectiveLanguageIntelligenceMode == .lsp {
             activateLanguageServerIfAvailable(for: document)
         }
-        Task { @MainActor [weak self, weak document] in
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled, let self, let document else { return }
-            guard self.javaFeature.handles(fileURL: document.url) else { return }
-            await self.refreshCodeVision(for: document.url)
-        }
+        scheduleCodeVisionRefreshIfNeeded(for: document)
     }
 
     private func handleDocumentClosed(_ document: EditorDocument) {
