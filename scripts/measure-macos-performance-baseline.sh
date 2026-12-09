@@ -182,7 +182,7 @@ signpost_stats() {
         }
         END {
             if (count == 0) {
-                print "0\tNA\tNA\tNA"
+                print "0\tNA\tNA\tNA\tNA"
                 exit
             }
             for (i = 1; i <= count; i++) {
@@ -202,7 +202,15 @@ signpost_stats() {
             p95_index = int(count * 0.95)
             if (count * 0.95 > p95_index) p95_index++
             if (p95_index < 1) p95_index = 1
-            printf "%d\t%.3f\t%.3f\t%.3f\n", count, p50, durations[p95_index], durations[count]
+            if (count >= 100) {
+                p99_index = int(count * 0.99)
+                if (count * 0.99 > p99_index) p99_index++
+                if (p99_index < 1) p99_index = 1
+                p99_str = sprintf("%.3f", durations[p99_index])
+            } else {
+                p99_str = "NA"
+            }
+            printf "%d\t%.3f\t%.3f\t%s\t%.3f\n", count, p50, durations[p95_index], p99_str, durations[count]
         }
     ' "$output_file"
 }
@@ -272,7 +280,7 @@ if "$interactive" && [[ ! -t 0 ]]; then
 fi
 
 mkdir -p "${output_path:h}"
-printf 'scenario\tfixture\trun\tready_ms\tready_rss_kib\tstable_rss_kib\teditor_input_count\teditor_input_p50_ms\teditor_input_p95_ms\teditor_input_max_ms\tappmodel_relay_count\tappmodel_relay_p50_ms\tappmodel_relay_p95_ms\tappmodel_relay_max_ms\tsplit_drag_count\tsplit_drag_p50_ms\tsplit_drag_p95_ms\tsplit_drag_max_ms\tsearch_everywhere_count\tsearch_everywhere_p50_ms\tsearch_everywhere_p95_ms\tsearch_everywhere_max_ms\n' > "$output_path"
+printf 'scenario\tfixture\trun\tready_ms\tready_rss_kib\tstable_rss_kib\teditor_input_count\teditor_input_p50_ms\teditor_input_p95_ms\teditor_input_p99_ms\teditor_input_max_ms\tappmodel_relay_count\tappmodel_relay_p50_ms\tappmodel_relay_p95_ms\tappmodel_relay_p99_ms\tappmodel_relay_max_ms\tsplit_drag_count\tsplit_drag_p50_ms\tsplit_drag_p95_ms\tsplit_drag_p99_ms\tsplit_drag_max_ms\tsearch_everywhere_count\tsearch_everywhere_p50_ms\tsearch_everywhere_p95_ms\tsearch_everywhere_p99_ms\tsearch_everywhere_max_ms\n' > "$output_path"
 cd "$project_root"
 scripts/build-macos.sh \
     --configuration release \
@@ -309,20 +317,20 @@ for (( run = 1; run <= runs; run++ )); do
         sleep "$sample_seconds"
     fi
     stable_rss_kib=$(ps -o rss= -p "$app_pid" | tr -d ' ')
-    read -r editor_input_count editor_input_p50 editor_input_p95 editor_input_max \
+    read -r editor_input_count editor_input_p50 editor_input_p95 editor_input_p99 editor_input_max \
         <<< "$(signpost_stats editor.input "$output_file")"
-    read -r appmodel_relay_count appmodel_relay_p50 appmodel_relay_p95 appmodel_relay_max \
+    read -r appmodel_relay_count appmodel_relay_p50 appmodel_relay_p95 appmodel_relay_p99 appmodel_relay_max \
         <<< "$(signpost_stats appmodel.relay "$output_file")"
-    read -r split_drag_count split_drag_p50 split_drag_p95 split_drag_max \
+    read -r split_drag_count split_drag_p50 split_drag_p95 split_drag_p99 split_drag_max \
         <<< "$(signpost_stats split.drag "$output_file")"
-    read -r search_everywhere_count search_everywhere_p50 search_everywhere_p95 search_everywhere_max \
+    read -r search_everywhere_count search_everywhere_p50 search_everywhere_p95 search_everywhere_p99 search_everywhere_max \
         <<< "$(signpost_stats search.everywhere "$output_file")"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$scenario" "$fixture_label" "$run" "$ready_ms" "$ready_rss_kib" "$stable_rss_kib" \
-        "$editor_input_count" "$editor_input_p50" "$editor_input_p95" "$editor_input_max" \
-        "$appmodel_relay_count" "$appmodel_relay_p50" "$appmodel_relay_p95" "$appmodel_relay_max" \
-        "$split_drag_count" "$split_drag_p50" "$split_drag_p95" "$split_drag_max" \
-        "$search_everywhere_count" "$search_everywhere_p50" "$search_everywhere_p95" "$search_everywhere_max" \
+        "$editor_input_count" "$editor_input_p50" "$editor_input_p95" "$editor_input_p99" "$editor_input_max" \
+        "$appmodel_relay_count" "$appmodel_relay_p50" "$appmodel_relay_p95" "$appmodel_relay_p99" "$appmodel_relay_max" \
+        "$split_drag_count" "$split_drag_p50" "$split_drag_p95" "$split_drag_p99" "$split_drag_max" \
+        "$search_everywhere_count" "$search_everywhere_p50" "$search_everywhere_p95" "$search_everywhere_p99" "$search_everywhere_max" \
         >> "$output_path"
     stable_samples+=("$stable_rss_kib")
     terminate_app
