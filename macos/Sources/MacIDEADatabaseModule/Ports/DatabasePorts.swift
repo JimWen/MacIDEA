@@ -25,8 +25,38 @@ package struct DatabaseProcessResult: Sendable {
     }
 }
 
+package enum DatabasePersistentSessionError: Error, Equatable, Sendable {
+    case launchFailed(String)
+    case timedOut
+    case closed
+    case payloadTooLarge
+    case writeFailed(String)
+}
+
+package protocol DatabasePersistentSession: AnyObject, Sendable {
+    var isAlive: Bool { get }
+    func writeLine(_ payload: Data, timeoutMilliseconds: Int) throws
+    func readLine(timeoutMilliseconds: Int, maxBytes: Int) throws -> Data
+    func terminate()
+}
+
 package protocol DatabaseProcessRunning: Sendable {
     func runDatabaseProcess(_ request: DatabaseProcessRequest) -> DatabaseProcessResult
+    func startPersistentDatabaseSession(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]?
+    ) throws -> (any DatabasePersistentSession)?
+}
+
+package extension DatabaseProcessRunning {
+    func startPersistentDatabaseSession(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]?
+    ) throws -> (any DatabasePersistentSession)? {
+        nil
+    }
 }
 
 package protocol DatabasePreferenceStore: Sendable {

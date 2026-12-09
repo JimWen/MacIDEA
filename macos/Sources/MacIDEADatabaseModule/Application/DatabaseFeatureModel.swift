@@ -127,6 +127,25 @@ package final class DatabaseFeatureModel: ObservableObject {
     }
 
     package func prepareForModuleRelease() {
+        resetLocalStateForRelease()
+        let ops = operations
+        DispatchQueue.global(qos: .utility).async {
+            ops.shutdown()
+        }
+    }
+
+    package func shutdownForModuleRelease() async {
+        resetLocalStateForRelease()
+        let ops = operations
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                ops.shutdown()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func resetLocalStateForRelease() {
         backupTimer?.invalidate()
         backupTimer = nil
         profileGeneration &+= 1
@@ -141,6 +160,9 @@ package final class DatabaseFeatureModel: ObservableObject {
         nacosConfigDetailRequestID = nil
         nacosServiceListRequestID = nil
         nacosInstanceRequestID = nil
+        // Mark the sidecar service draining synchronously without blocking MainActor;
+        // actual pipe drain and process teardown run off-actor.
+        operations.beginShutdown()
     }
 
     package func add(_ profile: DatabaseProfile, password: String) async -> Bool {

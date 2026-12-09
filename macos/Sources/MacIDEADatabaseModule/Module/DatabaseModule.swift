@@ -53,8 +53,8 @@ public final class DatabaseModule: MacIDEAModule {
         guard capability?.feature.hasActiveModuleWork != true else { throw DatabaseModuleSleepError.activeWork }
     }
 
-    public func sleep() async { releaseFeature() }
-    public func shutdown() async { releaseFeature() }
+    public func sleep() async { await releaseFeature() }
+    public func shutdown() async { await releaseFeature() }
 
     public func exportedCapabilities() -> [ModuleCapabilityID: AnyObject] {
         guard let capability else { return [:] }
@@ -65,9 +65,10 @@ public final class DatabaseModule: MacIDEAModule {
         Self.moduleContributions
     }
 
-    private func releaseFeature() {
-        capability?.feature.prepareForModuleRelease()
+    private func releaseFeature() async {
+        let feature = capability?.feature
         capability = nil
+        await feature?.shutdownForModuleRelease()
     }
 }
 
@@ -82,5 +83,5 @@ private final class DatabaseFeatureResource: ModuleResource {
     init(feature: DatabaseFeatureModel) { self.feature = feature }
     var moduleResourceKind: String { "database-timer-and-operations" }
     var isModuleResourceActive: Bool { feature.hasActiveModuleWork }
-    func stopModuleResource() async { feature.prepareForModuleRelease() }
+    func stopModuleResource() async { await feature.shutdownForModuleRelease() }
 }

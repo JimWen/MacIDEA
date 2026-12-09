@@ -417,9 +417,13 @@ package protocol DatabaseOperations: Sendable {
     func nacosDeleteConfig(connection: DatabaseConnection, dataId: String, group: String, confirmed: Bool, allowWrite: Bool) throws
     func nacosListServices(connection: DatabaseConnection, serviceName: String, group: String, page: Int, pageSize: Int) throws -> NacosServiceList
     func nacosListInstances(connection: DatabaseConnection, serviceName: String, group: String) throws -> [NacosInstanceSummary]
+    func beginShutdown()
+    func shutdown()
 }
 
 package extension DatabaseOperations {
+    func beginShutdown() {}
+    func shutdown() {}
     func listDatabases(connection: DatabaseConnection) throws -> [String] { throw DatabaseSidecarError.requestFailed(code: "unsupported_operation", message: "Database selection is not available for this database service.") }
     func redisScan(connection: DatabaseConnection, cursor: String, pattern: String, count: Int) throws -> RedisScanResult {
         try redisScan(connection: connection, cursor: cursor, pattern: pattern, count: count, includeSize: true)
@@ -463,17 +467,117 @@ package enum DatabaseSidecarError: LocalizedError, Equatable {
     }
 }
 
-/// Executes the independently packaged database core only on demand. Connection
-/// secrets are sent over stdin and are never included in arguments or logs.
+package enum DatabaseSidecarExecutionMode: String, Sendable, Equatable {
+    case persistent
+    case oneShot
+}
+
+package enum DatabaseSidecarWorkerState: String, Sendable, Equatable {
+    case idle
+    case starting
+    case ready
+    case busy
+    case draining
+    case crashed
+    case restartBackoff
+    case terminated
+}
+
+/// Executes the independently packaged database core via a persistent `--serve`
+/// NDJSON worker (with automatic one-shot fallback). Connection secrets are sent
+/// over stdin and are never included in arguments or logs.
 package final class DatabaseSidecarService: DatabaseOperations, @unchecked Sendable {
+    private static let maxResponseLineBytes = 32 * 1024 * 1024
+    private static let crashWindowSeconds: Double = 5.0
+    private static let maxCrashesInWindow = 3
+    private static let restartBackoffSeconds: Double = 2.0
+
     private let processRunner: any DatabaseProcessRunning
     private let executableURL: URL?
     private let environment: [String: String]?
+    package let executionMode: DatabaseSidecarExecutionMode
 
-    package init(processRunner: any DatabaseProcessRunning, executableURL: URL?, environment: [String: String]? = nil) {
+    private let workerLock = NSLock()
+    private let stateLock = NSLock()
+    private var state: DatabaseSidecarWorkerState = .idle
+    private var activeSession: (any DatabasePersistentSession)?
+    private var recentCrashInstants: [ContinuousClock.Instant] = []
+    private var backoffUntil: ContinuousClock.Instant?
+    private var persistentUnsupported = false
+
+    package var workerState: DatabaseSidecarWorkerState {
+        stateLock.withLock { state }
+    }
+
+    package init(
+        processRunner: any DatabaseProcessRunning,
+        executableURL: URL?,
+        environment: [String: String]? = nil,
+        mode: DatabaseSidecarExecutionMode? = nil
+    ) {
         self.processRunner = processRunner
         self.executableURL = executableURL
         self.environment = environment
+        if let mode {
+            self.executionMode = mode
+        } else {
+            let envMode = (environment?["MACIDEA_DB_SIDECAR_MODE"]
+                ?? ProcessInfo.processInfo.environment["MACIDEA_DB_SIDECAR_MODE"])?.lowercased()
+            self.executionMode = (envMode == "oneshot" || envMode == "one_shot") ? .oneShot : .persistent
+        }
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    /// Marks the service as draining without blocking so `@MainActor` callers can
+    /// immediately reject late requests before awaiting off-actor `shutdown()`.
+    package func beginShutdown() {
+        stateLock.withLock {
+            if state != .terminated {
+                state = .draining
+            }
+        }
+    }
+
+    package func shutdown() {
+        // Phase 1: Atomically mark draining and capture any live session.
+        let initialSession: (any DatabasePersistentSession)? = stateLock.withLock {
+            if state == .terminated && activeSession == nil {
+                return nil
+            }
+            state = .draining
+            return activeSession
+        }
+
+        // Fast path when no request is currently running: perform graceful NDJSON shutdown.
+        if workerLock.try() {
+            defer { workerLock.unlock() }
+            if let session = stateLock.withLock({ activeSession }) ?? initialSession {
+                sendGracefulShutdown(to: session)
+                session.terminate()
+            }
+            stateLock.withLock {
+                activeSession = nil
+                state = .terminated
+            }
+            return
+        }
+
+        // A request or session startup holds `workerLock`. Wake any blocked poll() immediately
+        // by terminating the currently active session, then serialize on `workerLock` so any
+        // concurrent `startPersistentDatabaseSession` finishes and tears down before we return.
+        initialSession?.terminate()
+        workerLock.lock()
+        defer { workerLock.unlock() }
+        if let leftover = stateLock.withLock({ activeSession }) {
+            leftover.terminate()
+        }
+        stateLock.withLock {
+            activeSession = nil
+            state = .terminated
+        }
     }
 
     package func capabilities() throws -> DatabaseCapabilities {
@@ -664,12 +768,64 @@ package final class DatabaseSidecarService: DatabaseOperations, @unchecked Senda
 
     private func request<Params: Encodable, Result: Decodable>(method: String, params: Params, timeoutMilliseconds: Int = 30_000) throws -> Result {
         guard let executableURL else { throw DatabaseSidecarError.executableNotFound }
+        let isShutDown = stateLock.withLock { state == .terminated || state == .draining }
+        if isShutDown {
+            throw DatabaseSidecarError.requestFailed(
+                code: "service_terminated",
+                message: "Database helper has been shut down"
+            )
+        }
         let requestID = UUID().uuidString
-        let body = RequestEnvelope(id: requestID, method: method, params: params)
+        let body = RequestEnvelope(
+            id: requestID,
+            method: method,
+            params: params,
+            timeoutMs: UInt64(max(50, timeoutMilliseconds))
+        )
         let input: Data
         do { input = try JSONEncoder().encode(body) }
         catch { throw DatabaseSidecarError.invalidResponse(error.localizedDescription) }
 
+        if executionMode == .persistent {
+            if let data = try executePersistentIfAvailable(
+                executableURL: executableURL,
+                requestID: requestID,
+                input: input,
+                timeoutMilliseconds: timeoutMilliseconds
+            ) {
+                do {
+                    return try decodeResponseEnvelope(from: data, expectedID: requestID, processExitCode: nil, rawOutput: nil)
+                } catch DatabaseSidecarError.invalidResponse(let message) {
+                    // Desynchronized or malformed NDJSON stream: recycle the worker so the next call starts clean.
+                    recycleWorkerAfterFramingError()
+                    throw DatabaseSidecarError.invalidResponse(message)
+                }
+            }
+        }
+
+        return try executeOneShot(
+            executableURL: executableURL,
+            requestID: requestID,
+            input: input,
+            timeoutMilliseconds: timeoutMilliseconds
+        )
+    }
+
+    private func executeOneShot<Result: Decodable>(
+        executableURL: URL,
+        requestID: String,
+        input: Data,
+        timeoutMilliseconds: Int
+    ) throws -> Result {
+        workerLock.lock()
+        defer { workerLock.unlock() }
+        let isShutDown = stateLock.withLock { state == .terminated || state == .draining }
+        if isShutDown {
+            throw DatabaseSidecarError.requestFailed(
+                code: "service_terminated",
+                message: "Database helper has been shut down"
+            )
+        }
         let process = processRunner.runDatabaseProcess(DatabaseProcessRequest(
             executablePath: executableURL.path,
             environment: environment,
@@ -677,18 +833,300 @@ package final class DatabaseSidecarService: DatabaseOperations, @unchecked Senda
             timeoutMilliseconds: timeoutMilliseconds
         ))
         let data = Data(process.output.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        return try decodeResponseEnvelope(
+            from: data,
+            expectedID: requestID,
+            processExitCode: process.succeeded ? nil : process.exitCode,
+            rawOutput: process.output
+        )
+    }
+
+    private func decodeResponseEnvelope<Result: Decodable>(
+        from data: Data,
+        expectedID: String,
+        processExitCode: Int32?,
+        rawOutput: String?
+    ) throws -> Result {
         let envelope: ResponseEnvelope<Result>
         do { envelope = try JSONDecoder().decode(ResponseEnvelope<Result>.self, from: data) }
         catch {
-            if !process.succeeded { throw DatabaseSidecarError.processFailed(exitCode: process.exitCode, output: process.output) }
+            if let processExitCode {
+                throw DatabaseSidecarError.processFailed(exitCode: processExitCode, output: rawOutput ?? "")
+            }
             throw DatabaseSidecarError.invalidResponse(error.localizedDescription)
         }
-        guard envelope.id == requestID else { throw DatabaseSidecarError.invalidResponse("Response ID did not match request") }
+        guard envelope.id == expectedID else { throw DatabaseSidecarError.invalidResponse("Response ID did not match request") }
         if let error = envelope.error { throw DatabaseSidecarError.requestFailed(code: error.code, message: error.message) }
         guard envelope.ok, let result = envelope.result else { throw DatabaseSidecarError.invalidResponse("Missing result") }
         return result
     }
 
+    /// Executes `input` over the persistent `--serve` NDJSON worker.
+    /// Returns `nil` when persistent sessions are unsupported by the runner or
+    /// currently in bounded restart backoff (caller falls back to one-shot).
+    private func executePersistentIfAvailable(
+        executableURL: URL,
+        requestID: String,
+        input: Data,
+        timeoutMilliseconds: Int
+    ) throws -> Data? {
+        workerLock.lock()
+        defer { workerLock.unlock() }
+
+        enum PersistentGate {
+            case proceed
+            case fallbackOneShot
+            case terminated
+        }
+        let gate: PersistentGate = stateLock.withLock {
+            if state == .terminated || state == .draining {
+                return .terminated
+            }
+            if persistentUnsupported {
+                return .fallbackOneShot
+            }
+            if let backoffUntil {
+                if ContinuousClock.now < backoffUntil {
+                    state = .restartBackoff
+                    return .fallbackOneShot
+                }
+                self.backoffUntil = nil
+                recentCrashInstants.removeAll()
+                state = .idle
+            }
+            return .proceed
+        }
+        switch gate {
+        case .terminated:
+            throw DatabaseSidecarError.requestFailed(
+                code: "service_terminated",
+                message: "Database helper has been shut down"
+            )
+        case .fallbackOneShot:
+            return nil
+        case .proceed:
+            break
+        }
+
+        // Attempt up to 2 tries ONLY if a previously idle session died before writeLine completed.
+        var session: (any DatabasePersistentSession)?
+        var didReuseExisting = false
+        for attempt in 0..<2 {
+            let ensured = try ensurePersistentSessionLocked(executableURL: executableURL)
+            guard let liveSession = ensured.session else {
+                return nil
+            }
+            session = liveSession
+            didReuseExisting = ensured.reused
+            stateLock.withLock { state = .busy }
+            do {
+                try liveSession.writeLine(input, timeoutMilliseconds: min(timeoutMilliseconds, 5_000))
+                break
+            } catch DatabasePersistentSessionError.closed where attempt == 0 && didReuseExisting {
+                // Idle worker exited before receiving our request; respawn cleanly once.
+                tearDownCrashedSessionLocked(liveSession, recordCrash: false)
+                continue
+            } catch {
+                tearDownCrashedSessionLocked(liveSession, recordCrash: true)
+                throw mapTransportFailure(error, timeoutMilliseconds: timeoutMilliseconds)
+            }
+        }
+
+        guard let liveSession = session else { return nil }
+        // Give Rust's server-side timeout (`timeoutMs`) a small margin to fire and
+        // evict poisoned pools cleanly before the client escalates to cancel/kill.
+        let readTimeoutMs = timeoutMilliseconds + 300
+        do {
+            let line = try liveSession.readLine(
+                timeoutMilliseconds: readTimeoutMs,
+                maxBytes: Self.maxResponseLineBytes
+            )
+            stateLock.withLock {
+                if activeSession === liveSession && state == .busy {
+                    state = .ready
+                }
+            }
+            return line
+        } catch DatabasePersistentSessionError.timedOut {
+            handleTimedOutRequestLocked(
+                session: liveSession,
+                requestID: requestID
+            )
+            throw DatabaseSidecarError.requestFailed(
+                code: "request_timeout",
+                message: "Database request timed out after \(timeoutMilliseconds)ms"
+            )
+        } catch {
+            tearDownCrashedSessionLocked(liveSession, recordCrash: true)
+            throw mapTransportFailure(error, timeoutMilliseconds: timeoutMilliseconds)
+        }
+    }
+
+    private func ensurePersistentSessionLocked(
+        executableURL: URL
+    ) throws -> (session: (any DatabasePersistentSession)?, reused: Bool) {
+        if let existing = stateLock.withLock({ activeSession }), existing.isAlive {
+            return (existing, true)
+        }
+        if let stale = stateLock.withLock({ activeSession }) {
+            stale.terminate()
+            stateLock.withLock { activeSession = nil }
+        }
+        let alreadyStopped = stateLock.withLock { () -> Bool in
+            if state == .draining || state == .terminated { return true }
+            state = .starting
+            return false
+        }
+        if alreadyStopped {
+            throw DatabaseSidecarError.requestFailed(
+                code: "service_terminated",
+                message: "Database helper has been shut down"
+            )
+        }
+        do {
+            guard let started = try processRunner.startPersistentDatabaseSession(
+                executablePath: executableURL.path,
+                arguments: ["--serve"],
+                environment: environment
+            ) else {
+                stateLock.withLock {
+                    persistentUnsupported = true
+                    if state != .draining && state != .terminated {
+                        state = .idle
+                    }
+                }
+                return (nil, false)
+            }
+            let rejectedForShutdown: Bool = stateLock.withLock {
+                if state == .draining || state == .terminated {
+                    return true
+                }
+                activeSession = started
+                state = .ready
+                return false
+            }
+            if rejectedForShutdown {
+                started.terminate()
+                throw DatabaseSidecarError.requestFailed(
+                    code: "service_terminated",
+                    message: "Database helper has been shut down"
+                )
+            }
+            return (started, false)
+        } catch {
+            recordCrashLocked()
+            throw mapTransportFailure(error, timeoutMilliseconds: 5_000)
+        }
+    }
+
+    private func handleTimedOutRequestLocked(
+        session: any DatabasePersistentSession,
+        requestID: String
+    ) {
+        // Send cooperative cancel so Rust evicts the timed-out connection pool cleanly.
+        let cancelID = "cancel-\(UUID().uuidString)"
+        let cancelFrame = CancelEnvelope(id: cancelID, targetId: requestID)
+        if let encoded = try? JSONEncoder().encode(cancelFrame),
+           (try? session.writeLine(encoded, timeoutMilliseconds: 200)) != nil {
+            // Expect up to 2 NDJSON replies: request_cancelled + cancel ack.
+            var sawCancelAck = false
+            for _ in 0..<2 {
+                guard let line = try? session.readLine(timeoutMilliseconds: 300, maxBytes: 64 * 1024),
+                      let ack = try? JSONDecoder().decode(EnvelopeHeader.self, from: line) else {
+                    break
+                }
+                if ack.id == cancelID {
+                    sawCancelAck = true
+                    break
+                }
+            }
+            if sawCancelAck && session.isAlive {
+                stateLock.withLock {
+                    if activeSession === session { state = .ready }
+                }
+                return
+            }
+        }
+        // Stream could be desynchronized or worker wedged: terminate & recycle cleanly.
+        tearDownCrashedSessionLocked(session, recordCrash: true)
+    }
+
+    private func recycleWorkerAfterFramingError() {
+        workerLock.lock()
+        defer { workerLock.unlock() }
+        if let current = stateLock.withLock({ activeSession }) {
+            tearDownCrashedSessionLocked(current, recordCrash: true)
+        }
+    }
+
+    private func sendGracefulShutdown(to session: any DatabasePersistentSession) {
+        guard session.isAlive else { return }
+        let frame = ShutdownEnvelope(id: "shutdown-\(UUID().uuidString)")
+        guard let encoded = try? JSONEncoder().encode(frame) else { return }
+        if (try? session.writeLine(encoded, timeoutMilliseconds: 150)) != nil {
+            _ = try? session.readLine(timeoutMilliseconds: 200, maxBytes: 16 * 1024)
+        }
+    }
+
+    private func tearDownCrashedSessionLocked(
+        _ session: any DatabasePersistentSession,
+        recordCrash: Bool
+    ) {
+        session.terminate()
+        stateLock.withLock {
+            if activeSession === session {
+                activeSession = nil
+            }
+        }
+        if recordCrash {
+            recordCrashLocked()
+        } else {
+            stateLock.withLock {
+                if state != .terminated && state != .draining {
+                    state = .idle
+                }
+            }
+        }
+    }
+
+    private func recordCrashLocked() {
+        let now = ContinuousClock.now
+        stateLock.withLock {
+            guard state != .terminated && state != .draining else { return }
+            recentCrashInstants = recentCrashInstants.filter {
+                $0.duration(to: now) < .seconds(Self.crashWindowSeconds)
+            }
+            recentCrashInstants.append(now)
+            if recentCrashInstants.count >= Self.maxCrashesInWindow {
+                backoffUntil = now.advanced(by: .seconds(Self.restartBackoffSeconds))
+                state = .restartBackoff
+            } else {
+                state = .crashed
+            }
+        }
+    }
+
+    private func mapTransportFailure(_ error: Error, timeoutMilliseconds: Int) -> DatabaseSidecarError {
+        if let sidecarError = error as? DatabaseSidecarError {
+            return sidecarError
+        }
+        if let sessionError = error as? DatabasePersistentSessionError {
+            switch sessionError {
+            case .timedOut:
+                return .requestFailed(
+                    code: "request_timeout",
+                    message: "Database request timed out after \(timeoutMilliseconds)ms"
+                )
+            case .payloadTooLarge:
+                return .invalidResponse("Database helper response exceeded maximum line size")
+            case .closed:
+                return .processFailed(exitCode: 1, output: "Persistent database helper terminated unexpectedly")
+            case let .launchFailed(msg), let .writeFailed(msg):
+                return .processFailed(exitCode: 1, output: msg)
+            }
+        }
+        return .processFailed(exitCode: 1, output: error.localizedDescription)
+    }
 }
 
 private struct EmptyParams: Codable {}
@@ -859,6 +1297,28 @@ private struct NacosParams: Codable {
     package var confirmed = false
     package var allowWrite = false
 }
-private struct RequestEnvelope<Params: Encodable>: Encodable { let id: String; let method: String; let params: Params }
+private struct RequestEnvelope<Params: Encodable>: Encodable {
+    let id: String
+    let method: String
+    let params: Params
+    let timeoutMs: UInt64?
+}
+private struct CancelEnvelope: Encodable {
+    struct CancelParams: Encodable { let targetId: String }
+    let id: String
+    let method = "cancel"
+    let params: CancelParams
+    init(id: String, targetId: String) {
+        self.id = id
+        self.params = CancelParams(targetId: targetId)
+    }
+}
+private struct ShutdownEnvelope: Encodable {
+    struct Empty: Encodable {}
+    let id: String
+    let method = "shutdown"
+    let params = Empty()
+}
+private struct EnvelopeHeader: Decodable { let id: String }
 private struct ResponseEnvelope<Result: Decodable>: Decodable { let id: String; let ok: Bool; let result: Result?; let error: ResponseError? }
 private struct ResponseError: Decodable { let code: String; let message: String }

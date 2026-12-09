@@ -220,7 +220,10 @@ final class MacServiceContainer {
             })
             try moduleRegistry.register(ModuleFactory(manifest: DatabaseModule.moduleManifest, contributions: DatabaseModule.moduleContributions) {
                 DatabaseModule(
-                    processRunner: processRunner,
+                    processRunner: MacDatabaseProcessRunner(
+                        runner: processRunner,
+                        processRegistry: processRegistry
+                    ),
                     executableURL: databaseSidecarURL,
                     preferenceStore: MacDatabasePreferenceStore(store: store),
                     secureStore: MacKeychainSecureStore(

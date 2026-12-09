@@ -1,5 +1,5 @@
 [workspace]
-members = ["macidea-core", "macidea-git-host", "macidea-db-sidecar", "macidea-db-mcp", "macidea-http-sidecar"]
+members = ["macidea-core", "macidea-git-host", "macidea-db-common", "macidea-db-sidecar", "macidea-db-mcp", "macidea-http-sidecar"]
 resolver = "2"
 
 [profile.release]

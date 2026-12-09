@@ -3,18 +3,15 @@ mod sqlserver_adapter;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::TryStreamExt;
+use macidea_db_common::{
+    ensure_read_only_query, is_dangerous_sql, parse_sql_statements, redact,
+    strip_sql_comments_and_strings,
+};
 use redis::AsyncCommands;
 use reqwest::{Client as HttpClient, Method as HttpMethod, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use sqlparser::{
-    ast::{SetExpr, Statement as SqlAstStatement, With},
-    dialect::{
-        Dialect, GenericDialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect,
-    },
-    parser::Parser as SqlParser,
-};
 use sqlx::{
     any::AnyPoolOptions,
     mysql::{MySqlPoolOptions, MySqlRow},
@@ -471,6 +468,8 @@ const DEFAULT_SERVE_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const MIN_SERVE_REQUEST_TIMEOUT_MS: u64 = 50;
 const MAX_SERVE_REQUEST_TIMEOUT_MS: u64 = 300_000;
 const MAX_PENDING_SERVE_LINES: usize = 64;
+const MAX_SERVE_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING_SERVE_BYTES: usize = 64 * 1024 * 1024;
 const POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn serve_request_timeout_ms(request: &Request) -> u64 {
@@ -546,8 +545,58 @@ async fn run_ndjson_server() {
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(32);
     std::thread::spawn(move || {
         let stdin = io::stdin();
-        for line_result in stdin.lock().lines() {
-            let Ok(line) = line_result else { break };
+        let mut reader = stdin.lock();
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let mut oversized = false;
+            loop {
+                let available = match reader.fill_buf() {
+                    Ok(chunk) => chunk,
+                    Err(_) => return,
+                };
+                if available.is_empty() {
+                    if buf.is_empty() {
+                        return;
+                    }
+                    break;
+                }
+                if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if !oversized {
+                        if buf.len() + pos > MAX_SERVE_LINE_BYTES {
+                            oversized = true;
+                            buf.clear();
+                        } else {
+                            buf.extend_from_slice(&available[..pos]);
+                        }
+                    }
+                    reader.consume(take);
+                    break;
+                }
+                let len = available.len();
+                if !oversized {
+                    if buf.len() + len > MAX_SERVE_LINE_BYTES {
+                        oversized = true;
+                        buf.clear();
+                    } else {
+                        buf.extend_from_slice(available);
+                    }
+                }
+                reader.consume(len);
+            }
+            if oversized {
+                if tx.blocking_send("__oversized_frame__".to_string()).is_err() {
+                    break;
+                }
+                continue;
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let Ok(line) = String::from_utf8(std::mem::take(&mut buf)) else {
+                continue;
+            };
             if tx.blocking_send(line).is_err() {
                 break;
             }
@@ -569,10 +618,12 @@ async fn run_ndjson_server_with_channel<F>(
 {
     let mut cache = ServerPoolCache::default();
     let mut pending: VecDeque<String> = VecDeque::new();
+    let mut pending_bytes: usize = 0;
     let mut input_closed = false;
 
     loop {
         let next_line = if let Some(queued) = pending.pop_front() {
+            pending_bytes = pending_bytes.saturating_sub(queued.len());
             queued
         } else if input_closed {
             break;
@@ -585,6 +636,17 @@ async fn run_ndjson_server_with_channel<F>(
 
         let trimmed = next_line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "__oversized_frame__" || trimmed.len() > MAX_SERVE_LINE_BYTES {
+            let resp = Response::failure(
+                "unknown",
+                "payload_too_large",
+                format!("NDJSON request exceeded maximum size of {MAX_SERVE_LINE_BYTES} bytes"),
+            );
+            if write_line(&serde_json::to_string(&resp).unwrap_or_default()).is_err() {
+                break;
+            }
             continue;
         }
         let request: Request = match serde_json::from_str(trimmed) {
@@ -642,7 +704,10 @@ async fn run_ndjson_server_with_channel<F>(
                                         shutdown_after,
                                     };
                                 }
-                                if pending.len() >= MAX_PENDING_SERVE_LINES {
+                                if pending.len() >= MAX_PENDING_SERVE_LINES
+                                    || pending_bytes.saturating_add(line.len())
+                                        > MAX_PENDING_SERVE_BYTES
+                                {
                                     let overflow_id = serde_json::from_str::<Request>(line.trim())
                                         .map(|req| req.id)
                                         .unwrap_or_else(|_| "unknown".to_string());
@@ -650,7 +715,7 @@ async fn run_ndjson_server_with_channel<F>(
                                         overflow_id,
                                         "server_overloaded",
                                         format!(
-                                            "Pending NDJSON request queue exceeded {MAX_PENDING_SERVE_LINES} items"
+                                            "Pending NDJSON request queue exceeded limit ({MAX_PENDING_SERVE_LINES} items / {MAX_PENDING_SERVE_BYTES} bytes)"
                                         ),
                                     );
                                     if write_line(
@@ -661,6 +726,7 @@ async fn run_ndjson_server_with_channel<F>(
                                         break InFlightOutcome::OutputBroken;
                                     }
                                 } else {
+                                    pending_bytes = pending_bytes.saturating_add(line.len());
                                     pending.push_back(line);
                                 }
                             }
@@ -3613,320 +3679,6 @@ fn ensure_transaction_allowed(
     Ok(())
 }
 
-fn parse_sql_statements(sql: &str, kind: &str) -> Option<Vec<SqlAstStatement>> {
-    let dialects: Vec<Box<dyn Dialect>> = match kind {
-        "postgresql" => vec![Box::new(PostgreSqlDialect {}), Box::new(GenericDialect {})],
-        "mysql" => vec![Box::new(MySqlDialect {}), Box::new(GenericDialect {})],
-        "sqlite" => vec![Box::new(SQLiteDialect {}), Box::new(GenericDialect {})],
-        "sqlserver" => vec![Box::new(MsSqlDialect {}), Box::new(GenericDialect {})],
-        _ => vec![
-            Box::new(GenericDialect {}),
-            Box::new(PostgreSqlDialect {}),
-            Box::new(MySqlDialect {}),
-            Box::new(SQLiteDialect {}),
-            Box::new(MsSqlDialect {}),
-        ],
-    };
-    for dialect in dialects {
-        if let Ok(statements) = SqlParser::parse_sql(dialect.as_ref(), sql) {
-            return Some(statements);
-        }
-    }
-    None
-}
-
-fn with_contains_mutation(with: Option<&With>) -> bool {
-    let Some(with) = with else {
-        return false;
-    };
-    with.cte_tables.iter().any(|cte| {
-        matches!(
-            cte.query.body.as_ref(),
-            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
-        ) || with_contains_mutation(cte.query.with.as_ref())
-    })
-}
-
-fn with_contains_unqualified_mutation(with: Option<&With>) -> bool {
-    let Some(with) = with else {
-        return false;
-    };
-    with.cte_tables.iter().any(|cte| {
-        let dangerous_body = match cte.query.body.as_ref() {
-            SetExpr::Update(statement) => is_ast_statement_dangerous(statement),
-            SetExpr::Delete(statement) => is_ast_statement_dangerous(statement),
-            _ => false,
-        };
-        dangerous_body || with_contains_unqualified_mutation(cte.query.with.as_ref())
-    })
-}
-
-fn is_ast_statement_read_only(statement: &SqlAstStatement) -> bool {
-    match statement {
-        SqlAstStatement::Query(query) => {
-            if with_contains_mutation(query.with.as_ref()) {
-                return false;
-            }
-            match query.body.as_ref() {
-                SetExpr::Insert(_)
-                | SetExpr::Update(_)
-                | SetExpr::Delete(_)
-                | SetExpr::Merge(_) => false,
-                SetExpr::Select(select) => select.into.is_none(),
-                _ => true,
-            }
-        }
-        SqlAstStatement::Explain {
-            statement, analyze, ..
-        } => !*analyze || is_ast_statement_read_only(statement),
-        SqlAstStatement::ExplainTable { .. }
-        | SqlAstStatement::ShowTables { .. }
-        | SqlAstStatement::ShowColumns { .. }
-        | SqlAstStatement::ShowDatabases { .. }
-        | SqlAstStatement::ShowSchemas { .. }
-        | SqlAstStatement::ShowCreate { .. }
-        | SqlAstStatement::ShowFunctions { .. }
-        | SqlAstStatement::ShowVariable { .. }
-        | SqlAstStatement::ShowVariables { .. }
-        | SqlAstStatement::ShowStatus { .. }
-        | SqlAstStatement::ShowCollation { .. }
-        | SqlAstStatement::ShowViews { .. }
-        | SqlAstStatement::ShowObjects { .. } => true,
-        SqlAstStatement::Pragma { value, .. } => value.is_none(),
-        _ => false,
-    }
-}
-
-fn ensure_read_only_query(sql: &str, kind: &str) -> Result<(), (String, String)> {
-    if let Some(statements) = parse_sql_statements(sql, kind) {
-        if statements.is_empty() {
-            return Err(("invalid_sql".into(), "SQL statement is required".into()));
-        }
-        if statements.iter().all(is_ast_statement_read_only) {
-            return Ok(());
-        }
-        return Err((
-            "read_only_violation".into(),
-            "Query endpoint only permits read-only statements; use execute for writes".into(),
-        ));
-    }
-    // Dialect-specific read-only introspection (e.g. EXPLAIN QUERY PLAN, PRAGMA) may not parse
-    // under sqlparser; reject anything containing mutating keywords outside comments/strings.
-    let stripped = strip_sql_comments_and_strings(sql);
-    let mut non_empty_count = 0usize;
-    for stmt in stripped.split(';') {
-        let upper = stmt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase();
-        if upper.is_empty() {
-            continue;
-        }
-        non_empty_count += 1;
-        let starts_read_only = upper.starts_with("SELECT ")
-            || upper == "SELECT"
-            || upper.starts_with("WITH ")
-            || upper.starts_with("SHOW ")
-            || upper.starts_with("DESCRIBE ")
-            || upper.starts_with("DESC ")
-            || upper.starts_with("EXPLAIN ")
-            || (upper.starts_with("PRAGMA ") && !upper.contains('='))
-            || upper.starts_with("VALUES ");
-        let has_mutation_token = upper
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| {
-                matches!(
-                    tok,
-                    "INSERT"
-                        | "UPDATE"
-                        | "DELETE"
-                        | "MERGE"
-                        | "REPLACE"
-                        | "DROP"
-                        | "ALTER"
-                        | "CREATE"
-                        | "TRUNCATE"
-                        | "GRANT"
-                        | "REVOKE"
-                        | "ATTACH"
-                        | "DETACH"
-                        | "VACUUM"
-                        | "REINDEX"
-                        | "COPY"
-                        | "CALL"
-                )
-            });
-        if !starts_read_only || has_mutation_token {
-            return Err((
-                "read_only_violation".into(),
-                "Query endpoint only permits read-only statements; use execute for writes".into(),
-            ));
-        }
-    }
-    if non_empty_count == 0 {
-        return Err(("invalid_sql".into(), "SQL statement is required".into()));
-    }
-    Ok(())
-}
-
-fn is_ast_statement_dangerous(statement: &SqlAstStatement) -> bool {
-    match statement {
-        SqlAstStatement::Drop { .. }
-        | SqlAstStatement::DropFunction { .. }
-        | SqlAstStatement::DropProcedure { .. }
-        | SqlAstStatement::DropDomain(_)
-        | SqlAstStatement::DropTrigger { .. }
-        | SqlAstStatement::DropOperator { .. }
-        | SqlAstStatement::DropOperatorClass { .. }
-        | SqlAstStatement::DropOperatorFamily { .. }
-        | SqlAstStatement::DropExtension { .. }
-        | SqlAstStatement::Truncate { .. } => true,
-        SqlAstStatement::Update(update) => update.selection.is_none(),
-        SqlAstStatement::Delete(delete) => delete.selection.is_none(),
-        SqlAstStatement::Query(query) => {
-            if with_contains_unqualified_mutation(query.with.as_ref()) {
-                return true;
-            }
-            match query.body.as_ref() {
-                SetExpr::Update(inner) | SetExpr::Delete(inner) => {
-                    is_ast_statement_dangerous(inner)
-                }
-                _ => false,
-            }
-        }
-        SqlAstStatement::Explain { statement, .. } => is_ast_statement_dangerous(statement),
-        _ => false,
-    }
-}
-
-fn is_dangerous_sql(sql: &str) -> bool {
-    let trimmed = sql.trim();
-    if trimmed.eq_ignore_ascii_case("RESTORE") {
-        return true;
-    }
-    if let Some(statements) = parse_sql_statements(sql, "") {
-        if !statements.is_empty() {
-            return statements.iter().any(is_ast_statement_dangerous);
-        }
-    }
-    let stripped = strip_sql_comments_and_strings(sql);
-    for statement in stripped.split(';') {
-        let normalized = statement
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase();
-        if normalized.is_empty() {
-            continue;
-        }
-        if normalized == "RESTORE"
-            || normalized.starts_with("DROP ")
-            || normalized.starts_with("TRUNCATE ")
-            || (normalized.starts_with("UPDATE ") && !normalized.contains(" WHERE "))
-            || (normalized.starts_with("DELETE ") && !normalized.contains(" WHERE "))
-            || (normalized.starts_with("WITH ")
-                && ((normalized.contains(" DELETE ") || normalized.contains(" UPDATE "))
-                    && !normalized.contains(" WHERE ")))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
-    if start >= bytes.len() || bytes[start] != b'$' {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'$' {
-            return Some(i + 1 - start);
-        }
-        if !(b.is_ascii_alphanumeric() || b == b'_') {
-            return None;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn strip_sql_comments_and_strings(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        if bytes[i] == b'$' {
-            if let Some(tag_len) = dollar_quote_tag(bytes, i) {
-                let tag = &bytes[i..i + tag_len];
-                out.push(' ');
-                i += tag_len;
-                while i + tag_len <= bytes.len() {
-                    if &bytes[i..i + tag_len] == tag {
-                        i += tag_len;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        if bytes[i] == b'\'' {
-            out.push(' ');
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(ch) = sql[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 async fn apply_changes(
     pool: &DirectPool,
     kind: &str,
@@ -5486,12 +5238,6 @@ fn db_error(error: sqlx::Error) -> (String, String) {
 }
 fn csv_error(error: csv::Error) -> (String, String) {
     ("export_failed".into(), error.to_string())
-}
-fn redact(mut message: String, password: &str) -> String {
-    if !password.is_empty() {
-        message = message.replace(password, "***");
-    }
-    message
 }
 
 impl Response {

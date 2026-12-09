@@ -1913,12 +1913,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "macidea-db-common"
+version = "0.4.0"
+dependencies = [
+ "serde_json",
+ "sqlparser",
+]
+
+[[package]]
 name = "macidea-db-mcp"
 version = "0.4.0"
 dependencies = [
  "libc",
+ "macidea-db-common",
  "serde_json",
- "sqlparser",
  "uuid",
 ]
 
@@ -1932,6 +1940,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "macidea-db-common",
  "mongodb",
  "redis",
  "reqwest",
@@ -1939,7 +1948,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sqlparser",
  "sqlx",
  "tiberius",
  "tokio",
