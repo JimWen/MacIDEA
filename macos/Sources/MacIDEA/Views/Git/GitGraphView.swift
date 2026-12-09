@@ -812,28 +812,63 @@ private struct GitReferenceTagIcon: View {
     let color: Color
 
     var body: some View {
-        Canvas { context, size in
-            let scale = min(size.width, size.height) / 6.25
-            let origin = CGPoint(
-                x: (size.width - 5.25 * scale) / 2,
-                y: (size.height - 5 * scale) / 2
-            )
-            var path = Path()
-            path.move(to: CGPoint(x: origin.x, y: origin.y))
-            path.addLine(to: CGPoint(x: origin.x + 2 * scale, y: origin.y))
-            path.addLine(to: CGPoint(x: origin.x + 5 * scale, y: origin.y + 3 * scale))
-            path.addLine(to: CGPoint(x: origin.x + 3 * scale, y: origin.y + 5 * scale))
-            path.addLine(to: CGPoint(x: origin.x, y: origin.y + 2 * scale))
-            path.closeSubpath()
-            path.addEllipse(in: CGRect(
-                x: origin.x + scale,
-                y: origin.y + scale,
-                width: scale,
-                height: scale
-            ))
-            context.fill(path, with: .color(color), style: FillStyle(eoFill: true))
+        GitReferenceTagIconRepresentable(color: color)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct GitReferenceTagIconRepresentable: NSViewRepresentable {
+    let color: Color
+
+    func makeNSView(context: Context) -> GitReferenceTagIconNSView {
+        let view = GitReferenceTagIconNSView()
+        view.color = color
+        return view
+    }
+
+    func updateNSView(_ nsView: GitReferenceTagIconNSView, context: Context) {
+        nsView.color = color
+        nsView.needsDisplay = true
+    }
+}
+
+private final class GitReferenceTagIconNSView: NSView {
+    var color: Color = .secondary
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let size = bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+
+        let scale = min(size.width, size.height) / 6.25
+        let origin = CGPoint(
+            x: (size.width - 5.25 * scale) / 2,
+            y: (size.height - 5 * scale) / 2
+        )
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: origin.x, y: origin.y))
+        path.addLine(to: CGPoint(x: origin.x + 2 * scale, y: origin.y))
+        path.addLine(to: CGPoint(x: origin.x + 5 * scale, y: origin.y + 3 * scale))
+        path.addLine(to: CGPoint(x: origin.x + 3 * scale, y: origin.y + 5 * scale))
+        path.addLine(to: CGPoint(x: origin.x, y: origin.y + 2 * scale))
+        path.closeSubpath()
+        path.addEllipse(in: CGRect(
+            x: origin.x + scale,
+            y: origin.y + scale,
+            width: scale,
+            height: scale
+        ))
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            context.saveGState()
+            context.setFillColor(NSColor(color).cgColor)
+            context.addPath(path)
+            context.fillPath(using: .evenOdd)
+            context.restoreGState()
         }
-        .accessibilityHidden(true)
     }
 }
 

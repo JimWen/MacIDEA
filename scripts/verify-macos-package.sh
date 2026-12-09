@@ -4,22 +4,73 @@ set -euo pipefail
 ROOT_DIR="${0:A:h:h}"
 cd "$ROOT_DIR"
 
-temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/macidea-package-verification.XXXXXX")
-trap 'rm -rf -- "$temporary_directory"' EXIT
-dist_root="$temporary_directory/dist"
-package_log="$temporary_directory/package.log"
-dmg_log="$temporary_directory/dmg.log"
+verify_existing=0
+app_path=""
+dmg_path=""
+if [[ "${1:-}" == "--verify-existing" ]]; then
+    if (( $# != 3 )); then
+        print -u2 -- "Usage: $0 [--verify-existing <app_path> <dmg_path>]"
+        exit 2
+    fi
+    verify_existing=1
+    app_path="$2"
+    dmg_path="$3"
+elif (( $# != 0 )); then
+    print -u2 -- "Usage: $0 [--verify-existing <app_path> <dmg_path>]"
+    exit 2
+fi
 
-env -u MACIDEA_ARCH -u MACIDEA_JDK_ROOT \
-    MACIDEA_DIST_ROOT="$dist_root" \
-    MACIDEA_CODESIGN_IDENTITY="-" \
-    scripts/package-app.sh | tee "$package_log"
+arch="${MACIDEA_ARCH:-universal}"
+case "$arch" in
+    universal) expected_arches=(arm64 x86_64) ;;
+    arm64|x86_64) expected_arches=("$arch") ;;
+    *)
+        print -u2 -- "Unsupported verification architecture: $arch"
+        exit 1
+        ;;
+esac
 
-app_path="$(tail -n 1 "$package_log")"
-expected_app_path="$dist_root/MacIDEA.app"
-if [[ "$app_path" != "$expected_app_path" ]]; then
-    print -u2 -- "Unexpected packaged app path: $app_path"
-    exit 1
+if (( verify_existing == 0 )); then
+    temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/macidea-package-verification.XXXXXX")
+    trap 'rm -rf -- "$temporary_directory"' EXIT
+    dist_root="$temporary_directory/dist"
+    package_log="$temporary_directory/package.log"
+    dmg_log="$temporary_directory/dmg.log"
+
+    env -u MACIDEA_JDK_ROOT \
+        MACIDEA_ARCH="$arch" \
+        MACIDEA_DIST_ROOT="$dist_root" \
+        MACIDEA_CODESIGN_IDENTITY="-" \
+        scripts/package-app.sh | tee "$package_log"
+
+    app_path="$(tail -n 1 "$package_log")"
+    suffix="-$arch"
+    if [[ "$arch" == "universal" ]]; then suffix=""; fi
+    expected_app_path="$dist_root/MacIDEA${suffix}.app"
+    if [[ "$app_path" != "$expected_app_path" ]]; then
+        print -u2 -- "Unexpected packaged app path: $app_path"
+        exit 1
+    fi
+
+    MACIDEA_ARCH="$arch" \
+        MACIDEA_DIST_ROOT="$dist_root" \
+        MACIDEA_VERSION="ci-smoke" \
+        scripts/create-dmg.sh | tee "$dmg_log"
+    dmg_path="$(tail -n 1 "$dmg_log")"
+    expected_dmg_path="$dist_root/MacIDEA-ci-smoke${suffix}.dmg"
+    if [[ "$dmg_path" != "$expected_dmg_path" || ! -s "$dmg_path" ]]; then
+        print -u2 -- "Disk image was not created at the expected path: $dmg_path"
+        exit 1
+    fi
+else
+    if [[ ! -d "$app_path" ]]; then
+        print -u2 -- "Packaged app bundle is missing: $app_path"
+        exit 1
+    fi
+    if [[ ! -s "$dmg_path" ]]; then
+        print -u2 -- "Disk image is missing or empty: $dmg_path"
+        exit 1
+    fi
 fi
 
 required_executables=(
@@ -51,7 +102,16 @@ for resource in "${required_resources[@]}"; do
         exit 1
     fi
 done
-/usr/bin/lipo "$app_path/Contents/MacOS/MacIDEA" -verify_arch arm64 x86_64
+
+for arch_checked_executable in \
+    "$app_path/Contents/MacOS/MacIDEA" \
+    "$app_path/Contents/Frameworks/Sparkle.framework/Sparkle" \
+    "$app_path/Contents/Helpers/macidea-db-sidecar" \
+    "$app_path/Contents/Helpers/macidea-db-mcp" \
+    "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar"; do
+    /usr/bin/lipo "$arch_checked_executable" -verify_arch "${expected_arches[@]}"
+done
+
 # Java resources must remain absent even when old preparation caches exist.
 for retired_resource in "$app_path/Contents/Resources/LanguageServers"/jdk*(N) \
     "$app_path/Contents/Resources/LanguageServers/jdtls" \
@@ -61,8 +121,7 @@ for retired_resource in "$app_path/Contents/Resources/LanguageServers"/jdk*(N) \
         exit 1
     fi
 done
-/usr/bin/lipo "$app_path/Contents/Frameworks/Sparkle.framework/Sparkle" -verify_arch arm64 x86_64
-/usr/bin/lipo "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar" -verify_arch arm64 x86_64
+
 /usr/bin/otool -l "$app_path/Contents/MacOS/MacIDEA" | /usr/bin/grep -F '@executable_path/../Frameworks' >/dev/null
 if [[ ! -d "$app_path/Contents/Resources/en.lproj" || -d "$app_path/Contents/Resources/zh-Hans.lproj" ]]; then
     print -u2 -- "Packaged host app must ship en.lproj only (without zh-Hans.lproj)"
@@ -73,6 +132,18 @@ if [[ ! -f "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.lang
     exit 1
 fi
 
+for official_native_bundle in \
+    dev.macidea.plugin.go-support/GoSupport.bundle \
+    dev.macidea.plugin.rust-support/RustSupport.bundle \
+    dev.macidea.plugin.python-support/PythonSupport.bundle \
+    dev.macidea.plugin.web-support/WebSupport.bundle \
+    dev.macidea.plugin.http-client/HTTPSupport.bundle; do
+    if [[ ! -d "$app_path/Contents/Resources/OfficialPlugins/$official_native_bundle" ]]; then
+        print -u2 -- "Packaged app is missing official native plugin bundle: $official_native_bundle"
+        exit 1
+    fi
+done
+
 plugin_manifests=("$app_path/Contents/Resources/OfficialPlugins"/*/plugin.json(N))
 if (( ${#plugin_manifests[@]} == 0 )); then
     print -u2 -- "Packaged app does not contain any official plugin manifests"
@@ -80,25 +151,14 @@ if (( ${#plugin_manifests[@]} == 0 )); then
 fi
 
 /usr/bin/codesign --verify --deep --strict "$app_path"
-
-env -u MACIDEA_ARCH \
-    MACIDEA_DIST_ROOT="$dist_root" \
-    MACIDEA_VERSION="ci-smoke" \
-    scripts/create-dmg.sh | tee "$dmg_log"
-dmg_path="$(tail -n 1 "$dmg_log")"
-expected_dmg_path="$dist_root/MacIDEA-ci-smoke.dmg"
-if [[ "$dmg_path" != "$expected_dmg_path" || ! -s "$dmg_path" ]]; then
-    print -u2 -- "Disk image was not created at the expected path: $dmg_path"
-    exit 1
-fi
 hdiutil imageinfo "$dmg_path" > /dev/null
 
 /usr/bin/ruby -e '
   require "find"
   bytes = 0
   Find.find(ARGV.fetch(0)) { |path| bytes += File.size(path) if File.file?(path) && !File.symlink?(path) }
-  puts "Universal app file bytes: #{bytes}"
-  puts "Universal DMG bytes: #{File.size(ARGV.fetch(1))}"
-' "$app_path" "$dmg_path"
+  puts "#{ARGV.fetch(2)} app file bytes: #{bytes}"
+  puts "#{ARGV.fetch(2)} DMG bytes: #{File.size(ARGV.fetch(1))}"
+' "$app_path" "$dmg_path" "$arch"
 
-print -- "macOS package and disk image verification passed for the default universal architecture"
+print -- "macOS package and disk image verification passed for architecture: $arch"

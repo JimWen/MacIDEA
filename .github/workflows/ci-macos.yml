@@ -252,9 +252,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Exercise the default universal assembly path and its negative checks on main/manual runs.
+        # Mirror release-macos.yml by building and verifying arm64 and x86_64 in parallel
+        # so 3-core macos-15-intel runners stay well below the 90-minute job timeout.
         architecture:
-          - universal
+          - arm64
+          - x86_64
 
     steps:
       - name: Check out source
@@ -292,29 +294,20 @@ jobs:
           ruby scripts/test-macos-update-manifest.rb
           plutil -lint macos/Resources/Info.plist
 
-      - name: Build and verify default universal package
-        if: matrix.architecture == 'universal'
-        env:
-          # Temporary: capture disk image state around create-dmg.sh while the
-          # intermittent "hdiutil: create failed - Resource busy" is diagnosed.
-          MACIDEA_DMG_DIAGNOSTICS: "1"
-        run: |
-          ./scripts/verify-macos-package.sh
-
       - name: Verify Sparkle update packaging
         run: |
           sparkle_tools=$(zsh scripts/prepare-sparkle-tools.sh)
           ruby scripts/test-sparkle-update.rb "$sparkle_tools"
 
-      - name: Build complete macOS test package
+      - name: Build and verify macOS test package
         id: package
         env:
           MACIDEA_ARCH: ${{ matrix.architecture }}
           MACIDEA_BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+          MACIDEA_DMG_DIAGNOSTICS: "1"
         shell: bash
         run: |
-          # Assemble the distributable app after validation, reusing the
-          # compiled Swift/Rust outputs from the architecture-specific lane.
+          # Build, package, and run all positive/negative bundle checks once per architecture.
           ./scripts/package-app.sh
           ./scripts/create-dmg.sh
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Resources/Info.plist)
@@ -322,23 +315,7 @@ jobs:
           if [[ "$MACIDEA_ARCH" == "universal" ]]; then suffix=""; fi
           app_path="dist/MacIDEA${suffix}.app"
           dmg_name="MacIDEA-${version}${suffix}.dmg"
-          codesign --verify --deep --strict "$app_path"
-          architectures=("$MACIDEA_ARCH")
-          if [[ "$MACIDEA_ARCH" == "universal" ]]; then architectures=(arm64 x86_64); fi
-          for executable in \
-            "$app_path/Contents/MacOS/MacIDEA" \
-            "$app_path/Contents/Frameworks/Sparkle.framework/Sparkle" \
-            "$app_path/Contents/Helpers/macidea-db-sidecar" \
-            "$app_path/Contents/Helpers/macidea-db-mcp" \
-            "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.http-client/bin/macidea-http-sidecar"; do
-            test -x "$executable"
-            lipo "$executable" -verify_arch "${architectures[@]}"
-          done
-          test -f "$app_path/Contents/Resources/OfficialPlugins/dev.macidea.plugin.langpack-zh-hans/Resources/messages.json"
-          test -d "$app_path/Contents/Resources/en.lproj"
-          test ! -d "$app_path/Contents/Resources/zh-Hans.lproj"
-          hdiutil imageinfo "dist/$dmg_name" > /dev/null
-          test -s "dist/$dmg_name"
+          MACIDEA_ARCH="$MACIDEA_ARCH" ./scripts/verify-macos-package.sh --verify-existing "$app_path" "dist/$dmg_name"
           (cd dist && shasum -a 256 "$dmg_name" > "$dmg_name.sha256" && shasum -a 256 -c "$dmg_name.sha256")
           echo "dmg=dist/$dmg_name" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"

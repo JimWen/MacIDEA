@@ -1117,74 +1117,86 @@ struct DiffConnectorOverlay: View {
     }
 
     var body: some View {
-        Canvas { context, _ in
-            let gutterWidth = DiffLayoutMetrics.centerGutterWidth
-            guard contentWidth > gutterWidth else { return }
-            let blocks = differenceBlocks()
-            let paneWidth = (contentWidth - gutterWidth) / 2
-            let standardGutterStart = paneWidth
-            let standardGutterEnd = paneWidth + gutterWidth
+        DiffReviewConnectorCanvasView(shapes: connectorShapes())
+            .frame(
+                width: contentWidth,
+                height: DiffLayoutMetrics.contentHeight(rows: rows, kinds: kinds),
+                alignment: .topLeading
+            )
+            .allowsHitTesting(false)
+    }
 
-            for block in blocks {
-                let top = yPosition(forRow: block.start)
-                let bottom = yPosition(forRow: block.end)
-                guard bottom > top else { continue }
+    fileprivate struct ConnectorShape {
+        let path: CGPath
+        let color: Color
+        let fillOpacity: CGFloat
+        let strokeOpacity: CGFloat
+        let lineWidth: CGFloat
+    }
 
-                let isCompactAddition = compactsOneSidedRows && block.hasRightText && !block.hasLeftText
-                let isCompactRemoval = compactsOneSidedRows && block.hasLeftText && !block.hasRightText
-                let gutterStart: CGFloat
-                let gutterEnd: CGFloat
-                if isCompactAddition {
-                    gutterStart = paneWidth - 1
-                    gutterEnd = standardGutterEnd + 1
-                } else if isCompactRemoval {
-                    gutterStart = standardGutterStart - 1
-                    gutterEnd = standardGutterEnd + 1
-                } else {
-                    gutterStart = standardGutterStart
-                    gutterEnd = standardGutterEnd
-                }
+    private func connectorShapes() -> [ConnectorShape] {
+        let gutterWidth = DiffLayoutMetrics.centerGutterWidth
+        guard contentWidth > gutterWidth else { return [] }
+        let blocks = differenceBlocks()
+        let paneWidth = (contentWidth - gutterWidth) / 2
+        let standardGutterStart = paneWidth
+        let standardGutterEnd = paneWidth + gutterWidth
+        var result: [ConnectorShape] = []
+        result.reserveCapacity(blocks.count)
 
-                if block.hasRightText {
-                    let path = rightConnectorPath(
-                        gutterStart: gutterStart,
-                        gutterEnd: gutterEnd,
-                        top: top,
-                        bottom: bottom,
-                        isCompact: isCompactAddition
-                    )
-                    context.fill(
-                        path,
-                        with: .color(MacIDEATheme.success.opacity(isCompactAddition ? 0.08 : (block.hasLeftText ? 0.19 : 0.23)))
-                    )
-                    context.stroke(
-                        path,
-                        with: .color(MacIDEATheme.success.opacity(isCompactAddition ? 0.58 : 0.34)),
-                        style: StrokeStyle(lineWidth: isCompactAddition ? 1.15 : 1, lineCap: .round, lineJoin: .round)
-                    )
-                } else if block.hasLeftText {
-                    let path = leftConnectorPath(
-                        gutterStart: gutterStart,
-                        gutterEnd: gutterEnd,
-                        top: top,
-                        bottom: bottom,
-                        isCompact: isCompactRemoval
-                    )
-                    context.fill(path, with: .color(MacIDEATheme.error.opacity(isCompactRemoval ? 0.08 : 0.21)))
-                    context.stroke(
-                        path,
-                        with: .color(MacIDEATheme.error.opacity(isCompactRemoval ? 0.54 : 0.32)),
-                        style: StrokeStyle(lineWidth: isCompactRemoval ? 1.15 : 1, lineCap: .round, lineJoin: .round)
-                    )
-                }
+        for block in blocks {
+            let top = yPosition(forRow: block.start)
+            let bottom = yPosition(forRow: block.end)
+            guard bottom > top else { continue }
+
+            let isCompactAddition = compactsOneSidedRows && block.hasRightText && !block.hasLeftText
+            let isCompactRemoval = compactsOneSidedRows && block.hasLeftText && !block.hasRightText
+            let gutterStart: CGFloat
+            let gutterEnd: CGFloat
+            if isCompactAddition {
+                gutterStart = paneWidth - 1
+                gutterEnd = standardGutterEnd + 1
+            } else if isCompactRemoval {
+                gutterStart = standardGutterStart - 1
+                gutterEnd = standardGutterEnd + 1
+            } else {
+                gutterStart = standardGutterStart
+                gutterEnd = standardGutterEnd
+            }
+
+            if block.hasRightText {
+                let path = rightConnectorPath(
+                    gutterStart: gutterStart,
+                    gutterEnd: gutterEnd,
+                    top: top,
+                    bottom: bottom,
+                    isCompact: isCompactAddition
+                )
+                result.append(ConnectorShape(
+                    path: path.cgPath,
+                    color: MacIDEATheme.success,
+                    fillOpacity: isCompactAddition ? 0.08 : (block.hasLeftText ? 0.19 : 0.23),
+                    strokeOpacity: isCompactAddition ? 0.58 : 0.34,
+                    lineWidth: isCompactAddition ? 1.15 : 1
+                ))
+            } else if block.hasLeftText {
+                let path = leftConnectorPath(
+                    gutterStart: gutterStart,
+                    gutterEnd: gutterEnd,
+                    top: top,
+                    bottom: bottom,
+                    isCompact: isCompactRemoval
+                )
+                result.append(ConnectorShape(
+                    path: path.cgPath,
+                    color: MacIDEATheme.error,
+                    fillOpacity: isCompactRemoval ? 0.08 : 0.21,
+                    strokeOpacity: isCompactRemoval ? 0.54 : 0.32,
+                    lineWidth: isCompactRemoval ? 1.15 : 1
+                ))
             }
         }
-        .frame(
-            width: contentWidth,
-            height: DiffLayoutMetrics.contentHeight(rows: rows, kinds: kinds),
-            alignment: .topLeading
-        )
-        .allowsHitTesting(false)
+        return result
     }
 
     private struct DifferenceBlock {
@@ -1326,6 +1338,56 @@ struct DiffConnectorOverlay: View {
         path.addLine(to: CGPoint(x: outer, y: bottom))
         path.closeSubpath()
         return path
+    }
+}
+
+private struct DiffReviewConnectorCanvasView: NSViewRepresentable {
+    let shapes: [DiffConnectorOverlay.ConnectorShape]
+
+    func makeNSView(context: Context) -> DiffReviewConnectorCanvasNSView {
+        let view = DiffReviewConnectorCanvasNSView()
+        view.update(shapes: shapes)
+        return view
+    }
+
+    func updateNSView(_ nsView: DiffReviewConnectorCanvasNSView, context: Context) {
+        nsView.update(shapes: shapes)
+    }
+}
+
+private final class DiffReviewConnectorCanvasNSView: NSView {
+    private var shapes: [DiffConnectorOverlay.ConnectorShape] = []
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    func update(shapes: [DiffConnectorOverlay.ConnectorShape]) {
+        self.shapes = shapes
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            context.saveGState()
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+
+            for shape in shapes {
+                let nsColor = NSColor(shape.color)
+                context.addPath(shape.path)
+                context.setFillColor(nsColor.withAlphaComponent(shape.fillOpacity).cgColor)
+                context.fillPath()
+
+                context.addPath(shape.path)
+                context.setStrokeColor(nsColor.withAlphaComponent(shape.strokeOpacity).cgColor)
+                context.setLineWidth(shape.lineWidth)
+                context.strokePath()
+            }
+
+            context.restoreGState()
+        }
     }
 }
 

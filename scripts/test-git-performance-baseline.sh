@@ -23,7 +23,7 @@ fi
 ./.agents/skills/write-stable-tests/scripts/test-stability-macos.sh \
     --report .artifacts/test-stability/macos-git-performance.json \
     --warn-seconds "${MACIDEA_GIT_PERFORMANCE_WARN_SECONDS:-1}" \
-    --max-seconds "${MACIDEA_GIT_PERFORMANCE_MAX_SECONDS:-10}" \
+    --max-seconds "${MACIDEA_GIT_PERFORMANCE_MAX_SECONDS:-30}" \
     --stall-timeout-seconds 180 \
     --suite-timeout-seconds 600 \
     -- \
@@ -46,7 +46,7 @@ fi
 # Node runner supplies a local process-tree deadline before the CI timeout.
 set +e
 node scripts/run-git-performance-verifier.mjs \
-    --timeout-seconds 300 \
+    --timeout-seconds "${MACIDEA_GIT_PERFORMANCE_VERIFIER_TIMEOUT_SECONDS:-600}" \
     --benchmark .artifacts/performance/git-graph-baseline.json \
     --report .artifacts/test-stability/macos-git-performance-release.json \
     --log .artifacts/test-stability/macos-git-performance-release.log \

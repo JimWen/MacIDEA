@@ -131,23 +131,93 @@ struct StableRollbackTests {
         try manager.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: root) }
         let app = root.appendingPathComponent("payload/MacIDEA.app")
-        try manager.createDirectory(at: app.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
-        // System executables can be arm64e-only, which is not the product's
-        // arm64 distribution. Build a tiny fixture with the actual target arch.
-        let source = root.appendingPathComponent("main.c")
-        try "int main(void) { return 0; }".write(to: source, atomically: true, encoding: .utf8)
-        try await runFixtureTool("/usr/bin/clang", ["-arch", try #require(UpdateArchitecture.current).rawValue,
-            source.path, "-o", app.appendingPathComponent("Contents/MacOS/MacIDEA").path])
-        let info = ["CFBundleIdentifier": "example.macidea", "CFBundleShortVersionString": "0.2.0",
-                    "CFBundleVersion": "1", "CFBundleExecutable": "MacIDEA", "CFBundlePackageType": "APPL",
-                    "MacIDEAUpdateChannel": "stable"]
-        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        try await createSignedFixtureApp(at: app, root: root)
+        let archive = root.appendingPathComponent("stable.dmg")
+        let archiveData = Data("macidea-signed-rollback-fixture-v0.2.0".utf8)
+        try archiveData.write(to: archive)
+        let checksum = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
+        let publisher = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 1, count: 32))
+        let publicKey = publisher.publicKey.rawRepresentation.base64EncodedString()
+        let signature = try publisher.signature(for: archiveData).base64EncodedString()
+        let target = root.appendingPathComponent("Installed.app")
+        try manager.createDirectory(at: target, withIntermediateDirectories: false)
+        let extractAttempts = LockedCounter()
+        let extractFixtureBundle: StableRollbackPackage.BundleExtractor = { _, destination, _ in
+            extractAttempts.increment()
+            try StableRollbackPackage.run("/usr/bin/ditto", [app.path, destination.path])
+        }
+        // Valid checksum and ad-hoc signature cannot substitute for publisher
+        // authentication, even if the attacker controls the entire manifest.
+        for invalidSignature: String? in [nil, "invalid", Data(repeating: 0, count: 64).base64EncodedString()] {
+            do {
+                _ = try await StableRollbackPackage.prepare(download: archive,
+                    asset: UpdateManifestAsset(url: URL(string: "https://example.com/stable.dmg")!, sha256: checksum, edSignature: invalidSignature),
+                    version: "0.2.0", target: target, identifier: "example.macidea",
+                    architecture: try #require(UpdateArchitecture.current), publicKey: publicKey,
+                    extractBundle: extractFixtureBundle)
+                Issue.record("Missing or forged publisher signatures must fail before mounting")
+            } catch let failure as StableRollbackFailure {
+                guard case .invalidPublisherSignature = failure else { throw failure }
+            }
+        }
+        #expect(extractAttempts.value == 0, "Invalid publisher signatures must never reach archive extraction")
+        let package = try await StableRollbackPackage.prepare(download: archive,
+            asset: UpdateManifestAsset(url: URL(string: "https://example.com/stable.dmg")!, sha256: checksum, edSignature: signature),
+            version: "0.2.0", target: target, identifier: "example.macidea", architecture: try #require(UpdateArchitecture.current),
+            publicKey: publicKey, extractBundle: extractFixtureBundle)
+        #expect(extractAttempts.value == 1)
+        #expect(package.version == "0.2.0")
+        #expect(manager.fileExists(atPath: package.root.appendingPathComponent("new.app/Contents/MacOS/MacIDEA").path))
+        #expect(try manager.contentsOfDirectory(atPath: target.path).isEmpty)
+        try await package.discard()
+        #expect(!manager.fileExists(atPath: package.root.path))
+    }
+
+    @Test
+    func extractionFailureCleansUpStagingDirectoryWithoutTouchingInstalledApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rollback-extract-fail-\(UUID().uuidString)")
+        let manager = FileManager.default
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: root) }
+        let archive = root.appendingPathComponent("stable.dmg")
+        let archiveData = Data("macidea-signed-rollback-extract-failure".utf8)
+        try archiveData.write(to: archive)
+        let checksum = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
+        let publisher = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 2, count: 32))
+        let publicKey = publisher.publicKey.rawRepresentation.base64EncodedString()
+        let signature = try publisher.signature(for: archiveData).base64EncodedString()
+        let target = root.appendingPathComponent("Installed.app")
+        try manager.createDirectory(at: target, withIntermediateDirectories: false)
+
+        do {
+            _ = try await StableRollbackPackage.prepare(download: archive,
+                asset: UpdateManifestAsset(url: URL(string: "https://example.com/stable.dmg")!, sha256: checksum, edSignature: signature),
+                version: "0.2.0", target: target, identifier: "example.macidea",
+                architecture: try #require(UpdateArchitecture.current), publicKey: publicKey,
+                extractBundle: { _, _, _ in throw UpdateCheckError.toolFailed("/usr/bin/hdiutil") })
+            Issue.record("Extraction failure must propagate and abort staging")
+        } catch let error as UpdateCheckError {
+            #expect(error == .toolFailed("/usr/bin/hdiutil"))
+        }
+        let remaining = try manager.contentsOfDirectory(atPath: root.path)
+        #expect(!remaining.contains(where: { $0.hasPrefix(".macidea-stable-") }))
+        #expect(try manager.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    @Test(.enabled(
+        if: ProcessInfo.processInfo.environment["MACIDEA_RUN_HDIUTIL_TESTS"] == "1",
+        "Set MACIDEA_RUN_HDIUTIL_TESTS=1 to exercise real /usr/bin/hdiutil DMG creation and mounting."
+    ))
+    func realDiskImageMountStagesWithoutChangingInstalledApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("rollback-real-dmg-\(UUID().uuidString)")
+        let manager = FileManager.default
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: root) }
+        let app = root.appendingPathComponent("payload/MacIDEA.app")
+        try await createSignedFixtureApp(at: app, root: root)
         let dmg = root.appendingPathComponent("stable.dmg")
-        try await runFixtureTool("/usr/bin/codesign", ["--force", "--sign", "-", app.path])
-        // Keep the fixture uncompressed while retaining the existing local process deadline.
         try await runFixtureTool("/usr/bin/hdiutil", ["create", "-srcfolder", root.appendingPathComponent("payload").path,
-                                                   "-format", "UDRW", dmg.path])
+                                                   "-format", "UDRW", dmg.path], timeoutMilliseconds: 60_000)
         let archiveData = try Data(contentsOf: dmg)
         let checksum = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
         let publisher = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 1, count: 32))
@@ -155,22 +225,10 @@ struct StableRollbackTests {
         let signature = try publisher.signature(for: archiveData).base64EncodedString()
         let target = root.appendingPathComponent("Installed.app")
         try manager.createDirectory(at: target, withIntermediateDirectories: false)
-        // Valid checksum and ad-hoc signature cannot substitute for publisher
-        // authentication, even if the attacker controls the entire manifest.
-        for invalidSignature: String? in [nil, "invalid", Data(repeating: 0, count: 64).base64EncodedString()] {
-            do {
-                _ = try await StableRollbackPackage.prepare(download: dmg,
-                    asset: UpdateManifestAsset(url: URL(string: "https://example.com/stable.dmg")!, sha256: checksum, edSignature: invalidSignature),
-                    version: "0.2.0", target: target, identifier: "example.macidea",
-                    architecture: try #require(UpdateArchitecture.current), publicKey: publicKey)
-                Issue.record("Missing or forged publisher signatures must fail before mounting")
-            } catch let failure as StableRollbackFailure {
-                guard case .invalidPublisherSignature = failure else { throw failure }
-            }
-        }
         let package = try await StableRollbackPackage.prepare(download: dmg,
             asset: UpdateManifestAsset(url: URL(string: "https://example.com/stable.dmg")!, sha256: checksum, edSignature: signature),
-            version: "0.2.0", target: target, identifier: "example.macidea", architecture: try #require(UpdateArchitecture.current), publicKey: publicKey)
+            version: "0.2.0", target: target, identifier: "example.macidea",
+            architecture: try #require(UpdateArchitecture.current), publicKey: publicKey)
         #expect(package.version == "0.2.0")
         #expect(manager.fileExists(atPath: package.root.appendingPathComponent("new.app/Contents/MacOS/MacIDEA").path))
         #expect(try manager.contentsOfDirectory(atPath: target.path).isEmpty)
@@ -265,11 +323,41 @@ struct StableRollbackTests {
     }
 }
 
-private func runFixtureTool(_ executable: String, _ arguments: [String]) async throws {
+private func createSignedFixtureApp(at app: URL, root: URL) async throws {
+    let manager = FileManager.default
+    try manager.createDirectory(at: app.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    // System executables can be arm64e-only, which is not the product's
+    // arm64 distribution. Build a tiny fixture with the actual target arch.
+    let source = root.appendingPathComponent("main.c")
+    try "int main(void) { return 0; }".write(to: source, atomically: true, encoding: .utf8)
+    try await runFixtureTool("/usr/bin/clang", ["-arch", try #require(UpdateArchitecture.current).rawValue,
+        source.path, "-o", app.appendingPathComponent("Contents/MacOS/MacIDEA").path])
+    let info = ["CFBundleIdentifier": "example.macidea", "CFBundleShortVersionString": "0.2.0",
+                "CFBundleVersion": "1", "CFBundleExecutable": "MacIDEA", "CFBundlePackageType": "APPL",
+                "MacIDEAUpdateChannel": "stable"]
+    try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: app.appendingPathComponent("Contents/Info.plist"))
+    try await runFixtureTool("/usr/bin/codesign", ["--force", "--sign", "-", app.path])
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+
+    var value: Int {
+        lock.withLock { count }
+    }
+}
+
+private func runFixtureTool(_ executable: String, _ arguments: [String], timeoutMilliseconds: Int = 10_000) async throws {
     let result: ProcessResult = await withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .utility).async {
             continuation.resume(returning: MacProcessRunner().run(ProcessRequest(executablePath: executable,
-                arguments: arguments, timeoutMilliseconds: 10_000)))
+                arguments: arguments, timeoutMilliseconds: timeoutMilliseconds)))
         }
     }
     #expect(result.succeeded, "\(result.output)")

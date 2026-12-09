@@ -52,9 +52,25 @@ struct TerminalInputFocusTests {
         let content = try #require(window.contentView)
         content.addSubview(terminal)
         content.addSubview(editor)
-        let view = MTKView(frame: terminal.bounds, device: nil)
+        let metalDevice = MTLCreateSystemDefaultDevice()
+        let metalView = metalDevice.map { MTKView(frame: terminal.bounds, device: $0) }
         let renderer = CursorDrawingRecorder()
-        let focusDelegate = TerminalMetalFocusDelegate(view: view, terminalView: terminal, renderer: renderer)
+        let focusDelegate = metalView.map {
+            TerminalMetalFocusDelegate(view: $0, terminalView: terminal, renderer: renderer)
+        }
+        var drawCount = 0
+        func invokeDraw(_ onDraw: @escaping () -> Void) {
+            if let metalView, let focusDelegate {
+                renderer.onDraw = onDraw
+                focusDelegate.draw(in: metalView)
+                drawCount = renderer.drawCount
+            } else {
+                TerminalMetalFocusDelegate.performFocusAwareDraw(for: terminal) {
+                    drawCount += 1
+                    onDraw()
+                }
+            }
+        }
         let requestedColor = NSColor.systemBlue
         terminal.caretColor = requestedColor
 
@@ -64,39 +80,38 @@ struct TerminalInputFocusTests {
             // Even a stale terminal flag must not animate a background panel.
             terminal.hasFocus = true
             #expect(!terminal.hasFocus)
-            renderer.onDraw = {
+            invokeDraw {
                 #expect(terminal.terminal.options.cursorStyle == .steadyBlock)
                 #expect(terminal.caretColor.alphaComponent == 0)
             }
-            focusDelegate.draw(in: view)
             #expect(terminal.terminal.options.cursorStyle == requestedStyle)
             #expect(terminal.caretColor == requestedColor)
 
             #expect(window.makeFirstResponder(terminal))
             #expect(terminal.hasFocus)
-            renderer.onDraw = {
+            invokeDraw {
                 #expect(terminal.terminal.options.cursorStyle == requestedStyle)
                 #expect(terminal.caretColor == requestedColor)
             }
-            focusDelegate.draw(in: view)
         }
-        #expect(renderer.drawCount == 8)
-        let resized = CGSize(width: 640, height: 320)
-        focusDelegate.mtkView(view, drawableSizeWillChange: resized)
-        #expect(renderer.drawableSize == resized)
+        #expect(drawCount == 8)
+        if let metalView, let focusDelegate {
+            let resized = CGSize(width: 640, height: 320)
+            focusDelegate.mtkView(metalView, drawableSizeWillChange: resized)
+            #expect(renderer.drawableSize == resized)
+        }
         window.reportsKeyWindow = false
-        renderer.onDraw = {
+        invokeDraw {
             #expect(terminal.terminal.options.cursorStyle == .steadyBlock)
             #expect(terminal.caretColor.alphaComponent == 0)
         }
-        focusDelegate.draw(in: view)
         #expect(!terminal.hasFocus)
     }
 
     @Test
     func focusChangesInvalidateTheMetalCursorWithoutShellOutput() {
         let terminal = MacIDEATerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
-        let renderer = CursorInvalidationRecordingView(frame: terminal.bounds, device: nil)
+        let renderer = CursorInvalidationRecordingView(frame: terminal.bounds)
         terminal.addSubview(renderer)
         renderer.requestedDisplay = false
 
@@ -111,7 +126,7 @@ struct TerminalInputFocusTests {
     func renderingSurfaceRoutesClicksToTerminal() {
         let terminal = MacIDEATerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
         // Reproduce the renderer's hit-testing hierarchy without requiring a GPU or shell.
-        let renderer = CursorInvalidationRecordingView(frame: terminal.bounds, device: nil)
+        let renderer = CursorInvalidationRecordingView(frame: terminal.bounds)
         terminal.addSubview(renderer)
 
         #expect(terminal.hitTest(NSPoint(x: 100, y: 100)) === terminal)
@@ -121,7 +136,7 @@ struct TerminalInputFocusTests {
     @Test
     func scrollbarRemainsInteractiveAboveRenderer() {
         let terminal = MacIDEATerminalView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
-        terminal.addSubview(MTKView(frame: terminal.bounds, device: nil))
+        terminal.addSubview(CursorInvalidationRecordingView(frame: terminal.bounds))
         let scroller = NSScroller(frame: NSRect(x: 380, y: 0, width: 20, height: 200))
         terminal.addSubview(scroller)
 
@@ -141,7 +156,7 @@ struct TerminalInputFocusTests {
         let editor = CodeTextView(frame: NSRect(x: 0, y: 200, width: 400, height: 50))
         content.addSubview(terminal)
         content.addSubview(editor)
-        let renderer = CursorInvalidationRecordingView(frame: terminal.bounds, device: nil)
+        let renderer = CursorInvalidationRecordingView(frame: terminal.bounds)
         terminal.addSubview(renderer)
         #expect(window.makeFirstResponder(editor))
 
@@ -202,8 +217,12 @@ private final class CursorFocusTestWindow: NSWindow {
 }
 
 @MainActor
-private final class CursorInvalidationRecordingView: MTKView {
+private final class CursorInvalidationRecordingView: NSView, TerminalRenderSurface {
     var requestedDisplay = false
+
+    func requestSurfaceDisplay() {
+        setNeedsDisplay(bounds)
+    }
 
     override func setNeedsDisplay(_ invalidRect: NSRect) {
         requestedDisplay = true

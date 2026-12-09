@@ -172,6 +172,42 @@ if pw_violations:
         + "\n".join(pw_violations) + "\n"
     )
     sys.exit(1)
+# Guard against SwiftUI `Canvas {` in production macOS views, which triggers
+# Metal shader loading (`MTLLoader sliceIDForDevice`) and aborts on headless
+# `macos-15-intel` VMs without a Metal GPU. Use CoreGraphics `NSViewRepresentable`.
+swiftui_canvas_pat = re.compile(r'(?<![A-Za-z0-9_])Canvas\s*(?:\([^)]*\))?\s*\{')
+
+def find_swiftui_canvas_violations(text: str):
+    hits = []
+    for match in swiftui_canvas_pat.finditer(text):
+        line = text.count('\n', 0, match.start()) + 1
+        hits.append((line, match.group(0).strip()))
+    return hits
+
+assert find_swiftui_canvas_violations('Canvas { context, size in }'), \
+    "SwiftUI Canvas detector failed to catch Canvas {"
+assert find_swiftui_canvas_violations('Canvas(opaque: false) { context, size in }'), \
+    "SwiftUI Canvas detector failed to catch parameterized Canvas(...) {"
+assert not find_swiftui_canvas_violations('VirtualizedCodeCanvas(view: v)'), \
+    "SwiftUI Canvas detector produced a false positive on VirtualizedCodeCanvas"
+
+canvas_violations = []
+for root in ('macos/Sources', 'Plugins/mac/Official'):
+    root_path = pathlib.Path(root)
+    if not root_path.exists():
+        continue
+    for swift_file in sorted(root_path.rglob('*.swift')):
+        content = swift_file.read_text(encoding='utf-8', errors='ignore')
+        for line, snippet in find_swiftui_canvas_violations(content):
+            canvas_violations.append(f"{swift_file}:{line}: {snippet}")
+
+if canvas_violations:
+    sys.stderr.write(
+        "Headless Metal safety violation (SwiftUI Canvas):\n"
+        "Use CoreGraphics NSViewRepresentable instead of SwiftUI Canvas { ... } to avoid MTLLoader aborts on headless macOS VMs without a Metal GPU.\n"
+        + "\n".join(canvas_violations) + "\n"
+    )
+    sys.exit(1)
 PY
 
 /usr/bin/ruby -ryaml -e '

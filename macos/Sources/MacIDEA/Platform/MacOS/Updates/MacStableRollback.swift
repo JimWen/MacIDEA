@@ -227,22 +227,29 @@ struct StableRollbackPackage: Sendable {
         }
     }
 
+    typealias BundleExtractor = @Sendable (_ download: URL, _ destination: URL, _ stagingRoot: URL) throws -> Void
+
     nonisolated static func prepare(download: URL, asset: UpdateManifestAsset, version: String,
-                                   target: URL, identifier: String, architecture: UpdateArchitecture, publicKey: String) async throws -> Self {
+                                   target: URL, identifier: String, architecture: UpdateArchitecture, publicKey: String,
+                                   extractBundle: @escaping BundleExtractor = { download, destination, stagingRoot in
+                                       try StableRollbackPackage.extractDiskImageBundle(download: download, into: destination, stagingRoot: stagingRoot)
+                                   }) async throws -> Self {
         // Native filesystem and process work is bounded, but blocking; keep it
         // off both the UI thread and Swift's cooperative executor.
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 continuation.resume(with: Result {
                     try prepareSynchronously(download: download, asset: asset, version: version,
-                        target: target, identifier: identifier, architecture: architecture, publicKey: publicKey)
+                        target: target, identifier: identifier, architecture: architecture, publicKey: publicKey,
+                        extractBundle: extractBundle)
                 })
             }
         }
     }
 
     private static func prepareSynchronously(download: URL, asset: UpdateManifestAsset, version: String,
-                                            target: URL, identifier: String, architecture: UpdateArchitecture, publicKey: String) throws -> Self {
+                                            target: URL, identifier: String, architecture: UpdateArchitecture, publicKey: String,
+                                            extractBundle: BundleExtractor) throws -> Self {
         let data = try Data(contentsOf: download, options: .mappedIfSafe)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard digest == asset.normalizedSHA256 else { throw UpdateCheckError.checksumMismatch }
@@ -257,29 +264,21 @@ struct StableRollbackPackage: Sendable {
         let root = target.deletingLastPathComponent().appendingPathComponent(".macidea-stable-\(UUID().uuidString)")
         try manager.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var succeeded = false
-        let mount = root.appendingPathComponent("mount")
-        var mounted = false
+        var hasUnmountedStuckVolume = false
         defer {
-            if mounted {
-                do {
-                    try run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
-                    mounted = false
-                } catch { NSLog("Stable rollback disk image cleanup failed: %@", error.localizedDescription) }
-            }
             // Never recurse through a mount that macOS refused to detach.
-            if !succeeded && !mounted {
+            if !succeeded && !hasUnmountedStuckVolume {
                 do { try manager.removeItem(at: root) }
                 catch { NSLog("Stable rollback staging cleanup failed: %@", error.localizedDescription) }
             }
         }
-        try manager.createDirectory(at: mount, withIntermediateDirectories: false)
-        try run("/usr/bin/hdiutil", ["attach", download.path, "-readonly", "-nobrowse", "-mountpoint", mount.path])
-        mounted = true
-        let source = mount.appendingPathComponent("MacIDEA.app")
         let destination = root.appendingPathComponent("new.app")
-        try run("/usr/bin/ditto", [source.path, destination.path])
-        try run("/usr/bin/hdiutil", ["detach", mount.path])
-        mounted = false
+        do {
+            try extractBundle(download, destination, root)
+        } catch let detachFailure as DiskImageDetachFailure {
+            hasUnmountedStuckVolume = true
+            throw detachFailure.underlyingError
+        }
         let infoURL = destination.appendingPathComponent("Contents/Info.plist")
         let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil) as? [String: Any] ?? [:]
         try validateBundle(info, identifier: identifier, version: version)
@@ -287,6 +286,40 @@ struct StableRollbackPackage: Sendable {
         try run("/usr/bin/lipo", [destination.appendingPathComponent("Contents/MacOS/MacIDEA").path, "-verify_arch", architecture.rawValue])
         succeeded = true
         return Self(root: root, target: target, version: version)
+    }
+
+    private struct DiskImageDetachFailure: Error {
+        let underlyingError: Error
+    }
+
+    nonisolated static func extractDiskImageBundle(download: URL, into destination: URL, stagingRoot: URL) throws {
+        let manager = FileManager.default
+        let mount = stagingRoot.appendingPathComponent("mount")
+        var mounted = false
+        try manager.createDirectory(at: mount, withIntermediateDirectories: false)
+        do {
+            try run("/usr/bin/hdiutil", ["attach", download.path, "-readonly", "-nobrowse", "-mountpoint", mount.path])
+            mounted = true
+            let source = mount.appendingPathComponent("MacIDEA.app")
+            try run("/usr/bin/ditto", [source.path, destination.path])
+            try run("/usr/bin/hdiutil", ["detach", mount.path])
+            mounted = false
+        } catch {
+            var detachFailed = false
+            if mounted {
+                do {
+                    try run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+                    mounted = false
+                } catch {
+                    detachFailed = true
+                    NSLog("Stable rollback disk image cleanup failed: %@", error.localizedDescription)
+                }
+            }
+            if detachFailed {
+                throw DiskImageDetachFailure(underlyingError: error)
+            }
+            throw error
+        }
     }
 
     static func validateBundle(_ info: [String: Any], identifier: String, version: String) throws {

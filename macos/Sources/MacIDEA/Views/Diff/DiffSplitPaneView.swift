@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import MacIDEAGitModule
 
@@ -601,35 +602,11 @@ struct DiffTransitionOverlay: View {
         let layoutGeometry = geometry
 
         ZStack(alignment: .topLeading) {
-            Canvas { context, _ in
-                for transition in transitions {
-                    let color = transitionColor(transition)
-                    let path = connectorPath(
-                        transition,
-                        leftX: layoutGeometry.gutterStartX,
-                        rightX: layoutGeometry.gutterEndX
-                    )
-                    context.fill(path, with: .color(color.opacity(0.18)))
-                    context.stroke(
-                        path,
-                        with: .color(color.opacity(0.50)),
-                        style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
-                    )
-
-                    if let ruleSpan = layoutGeometry.insertionRuleSpan(for: transition) {
-                        let y = transition.isAddition
-                            ? transition.leftRange.lowerBound
-                            : transition.rightRange.lowerBound
-                        drawInsertionRule(
-                            in: &context,
-                            fromX: ruleSpan.fromX,
-                            toX: ruleSpan.toX,
-                            y: y,
-                            color: transition.isAddition ? MacIDEATheme.success : MacIDEATheme.error
-                        )
-                    }
-                }
-            }
+            DiffSplitConnectorCanvasView(
+                transitions: transitions,
+                geometry: layoutGeometry,
+                contentHeight: contentHeight
+            )
 
             ForEach(transitions) { transition in
                 Image(systemName: transitionSymbol(transition))
@@ -641,48 +618,6 @@ struct DiffTransitionOverlay: View {
         }
         .frame(width: layoutGeometry.totalWidth, height: contentHeight, alignment: .topLeading)
         .allowsHitTesting(false)
-    }
-
-    private func connectorPath(
-        _ transition: DiffSplitLayout.Transition,
-        leftX: CGFloat,
-        rightX: CGFloat
-    ) -> Path {
-        let controlX1 = leftX + (rightX - leftX) * 0.42
-        let controlX2 = leftX + (rightX - leftX) * 0.58
-        var path = Path()
-        path.move(to: CGPoint(x: leftX, y: transition.leftRange.lowerBound))
-        path.addCurve(
-            to: CGPoint(x: rightX, y: transition.rightRange.lowerBound),
-            control1: CGPoint(x: controlX1, y: transition.leftRange.lowerBound),
-            control2: CGPoint(x: controlX2, y: transition.rightRange.lowerBound)
-        )
-        path.addLine(to: CGPoint(x: rightX, y: transition.rightRange.upperBound))
-        path.addCurve(
-            to: CGPoint(x: leftX, y: transition.leftRange.upperBound),
-            control1: CGPoint(x: controlX2, y: transition.rightRange.upperBound),
-            control2: CGPoint(x: controlX1, y: transition.leftRange.upperBound)
-        )
-        path.closeSubpath()
-        return path
-    }
-
-    private func drawInsertionRule(
-        in context: inout GraphicsContext,
-        fromX: CGFloat,
-        toX: CGFloat,
-        y: CGFloat,
-        color: Color
-    ) {
-        let y = max(0.5, min(contentHeight - 0.5, y))
-        var line = Path()
-        line.move(to: CGPoint(x: fromX + 4, y: y))
-        line.addLine(to: CGPoint(x: toX, y: y))
-        context.stroke(
-            line,
-            with: .color(color.opacity(0.66)),
-            style: StrokeStyle(lineWidth: 1, lineCap: .round)
-        )
     }
 
     private func transitionColor(_ transition: DiffSplitLayout.Transition) -> Color {
@@ -703,5 +638,109 @@ struct DiffTransitionOverlay: View {
             (transition.leftRange.lowerBound + transition.leftRange.upperBound) / 2,
             (transition.rightRange.lowerBound + transition.rightRange.upperBound) / 2
         )
+    }
+}
+
+private struct DiffSplitConnectorCanvasView: NSViewRepresentable {
+    let transitions: [DiffSplitLayout.Transition]
+    let geometry: DiffTransitionOverlayGeometry
+    let contentHeight: CGFloat
+
+    func makeNSView(context: Context) -> DiffSplitConnectorCanvasNSView {
+        let view = DiffSplitConnectorCanvasNSView()
+        view.update(transitions: transitions, geometry: geometry, contentHeight: contentHeight)
+        return view
+    }
+
+    func updateNSView(_ nsView: DiffSplitConnectorCanvasNSView, context: Context) {
+        nsView.update(transitions: transitions, geometry: geometry, contentHeight: contentHeight)
+    }
+}
+
+private final class DiffSplitConnectorCanvasNSView: NSView {
+    private var transitions: [DiffSplitLayout.Transition] = []
+    private var layoutGeometry: DiffTransitionOverlayGeometry?
+    private var contentHeight: CGFloat = 0
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    func update(
+        transitions: [DiffSplitLayout.Transition],
+        geometry: DiffTransitionOverlayGeometry,
+        contentHeight: CGFloat
+    ) {
+        self.transitions = transitions
+        self.layoutGeometry = geometry
+        self.contentHeight = contentHeight
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext,
+              let layoutGeometry else { return }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            context.saveGState()
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+
+            for transition in transitions {
+                let nsColor = NSColor(transition.isRemoval ? MacIDEATheme.error : MacIDEATheme.success)
+                let path = connectorPath(
+                    transition,
+                    leftX: layoutGeometry.gutterStartX,
+                    rightX: layoutGeometry.gutterEndX
+                )
+                context.addPath(path)
+                context.setFillColor(nsColor.withAlphaComponent(0.18).cgColor)
+                context.fillPath()
+
+                context.addPath(path)
+                context.setStrokeColor(nsColor.withAlphaComponent(0.50).cgColor)
+                context.setLineWidth(1)
+                context.strokePath()
+
+                if let ruleSpan = layoutGeometry.insertionRuleSpan(for: transition) {
+                    let y = transition.isAddition
+                        ? transition.leftRange.lowerBound
+                        : transition.rightRange.lowerBound
+                    let clampedY = max(0.5, min(contentHeight - 0.5, y))
+                    let ruleColor = NSColor(transition.isAddition ? MacIDEATheme.success : MacIDEATheme.error)
+                    context.beginPath()
+                    context.move(to: CGPoint(x: ruleSpan.fromX + 4, y: clampedY))
+                    context.addLine(to: CGPoint(x: ruleSpan.toX, y: clampedY))
+                    context.setStrokeColor(ruleColor.withAlphaComponent(0.66).cgColor)
+                    context.setLineWidth(1)
+                    context.strokePath()
+                }
+            }
+
+            context.restoreGState()
+        }
+    }
+
+    private func connectorPath(
+        _ transition: DiffSplitLayout.Transition,
+        leftX: CGFloat,
+        rightX: CGFloat
+    ) -> CGPath {
+        let controlX1 = leftX + (rightX - leftX) * 0.42
+        let controlX2 = leftX + (rightX - leftX) * 0.58
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: leftX, y: transition.leftRange.lowerBound))
+        path.addCurve(
+            to: CGPoint(x: rightX, y: transition.rightRange.lowerBound),
+            control1: CGPoint(x: controlX1, y: transition.leftRange.lowerBound),
+            control2: CGPoint(x: controlX2, y: transition.rightRange.lowerBound)
+        )
+        path.addLine(to: CGPoint(x: rightX, y: transition.rightRange.upperBound))
+        path.addCurve(
+            to: CGPoint(x: leftX, y: transition.leftRange.upperBound),
+            control1: CGPoint(x: controlX2, y: transition.rightRange.upperBound),
+            control2: CGPoint(x: controlX1, y: transition.leftRange.upperBound)
+        )
+        path.closeSubpath()
+        return path
     }
 }

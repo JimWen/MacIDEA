@@ -73,6 +73,13 @@ final class MacIDEATerminalView: SwiftTerm.TerminalView {
               !isUsingMetalRenderer,
               currentWindow !== metalActivationFailedWindow else { return }
 
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            // Headless environments without a Metal GPU stay on Core Graphics
+            // without entering MetalKit/SwiftTerm shader initialization.
+            metalActivationFailedWindow = currentWindow
+            return
+        }
+
         do {
             try setUseMetal(true)
             metalActivationFailedWindow = nil
@@ -167,7 +174,7 @@ final class MacIDEATerminalView: SwiftTerm.TerminalView {
         // SwiftTerm's Metal surface only renders pixels. Returning it as the
         // mouse target leaves keyboard focus in the previously active editor.
         // Preserve interactive children such as the scrollbar and find field.
-        return hitView is MTKView ? self : hitView
+        return hitView is any TerminalRenderSurface ? self : hitView
     }
 
     override var hasFocus: Bool {
@@ -206,15 +213,19 @@ final class MacIDEATerminalView: SwiftTerm.TerminalView {
         // SwiftTerm invalidates its Core Graphics caret on focus changes, but
         // its paused Metal surface also needs a frame when no output arrives.
         needsDisplay = true
-        for case let renderer as MTKView in subviews {
-            if !(renderer.delegate is TerminalMetalFocusDelegate), let delegate = renderer.delegate {
-                let focusDelegate = TerminalMetalFocusDelegate(
-                    view: renderer, terminalView: self, renderer: delegate
-                )
-                metalFocusDelegates.append(focusDelegate)
-                renderer.delegate = focusDelegate
+        for subview in subviews {
+            if let renderer = subview as? MTKView {
+                if !(renderer.delegate is TerminalMetalFocusDelegate), let delegate = renderer.delegate {
+                    let focusDelegate = TerminalMetalFocusDelegate(
+                        view: renderer, terminalView: self, renderer: delegate
+                    )
+                    metalFocusDelegates.append(focusDelegate)
+                    renderer.delegate = focusDelegate
+                }
+                renderer.requestSurfaceDisplay()
+            } else if let surface = subview as? any TerminalRenderSurface {
+                surface.requestSurfaceDisplay()
             }
-            renderer.setNeedsDisplay(renderer.bounds)
         }
         metalFocusDelegates.removeAll { $0.view?.superview !== self }
     }
@@ -303,6 +314,20 @@ final class MacIDEATerminalView: SwiftTerm.TerminalView {
 
 extension MacIDEATerminalView: WorkbenchBackgroundRendering {}
 
+/// Abstraction over SwiftTerm's passive rendering subview (`MTKView`) so focus
+/// invalidation and click hit-testing stay verifiable without creating an
+/// `MTKView` on headless hosts lacking a Metal GPU.
+@MainActor
+protocol TerminalRenderSurface: AnyObject {
+    func requestSurfaceDisplay()
+}
+
+extension MTKView: TerminalRenderSurface {
+    func requestSurfaceDisplay() {
+        setNeedsDisplay(bounds)
+    }
+}
+
 /// SwiftTerm 1.15's Metal blink timer ignores focus. Draw the inactive cursor
 /// transparently with a steady style, preserving shell state while hiding both
 /// the caret and its blink animation outside the actual keyboard owner.
@@ -322,8 +347,17 @@ final class TerminalMetalFocusDelegate: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        MainActor.assumeIsolated {
+            Self.performFocusAwareDraw(for: terminalView) {
+                renderer.draw(in: view)
+            }
+        }
+    }
+
+    @MainActor
+    static func performFocusAwareDraw(for terminalView: MacIDEATerminalView?, _ draw: () -> Void) {
         guard let terminalView, !terminalView.hasFocus else {
-            renderer.draw(in: view)
+            draw()
             return
         }
         let requestedStyle = terminalView.terminal.options.cursorStyle
@@ -336,7 +370,7 @@ final class TerminalMetalFocusDelegate: NSObject, MTKViewDelegate {
         }
         // MTKView's paused, event-driven draw is synchronous on the main thread;
         // restore the protocol state before any subsequent shell input is parsed.
-        renderer.draw(in: view)
+        draw()
     }
 }
 
