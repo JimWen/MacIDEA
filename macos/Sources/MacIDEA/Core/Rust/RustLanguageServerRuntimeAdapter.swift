@@ -141,36 +141,40 @@ extension RustCoreBridge: LanguageServerRuntimeCore {
     }
 
     func pollLanguageServerEvents(sessionID: String) -> [LanguageServerRuntimeEvent] {
-        lspPollEvents(sessionID: sessionID).map { event in
-            LanguageServerRuntimeEvent(
-                type: event.type,
-                state: event.state,
-                operationID: event.operationId,
-                uri: event.uri,
-                diagnostics: event.diagnostics?.map { $0.makeModel() },
-                result: event.result,
-                error: event.error.map {
-                    LanguageServerRuntimeError(
-                        code: $0.code,
-                        stage: $0.stage,
-                        message: $0.message,
-                        underlyingMessage: $0.underlyingMessage,
-                        processExitCode: $0.processExitCode
-                    )
-                },
-                capabilities: event.capabilities,
-                serverInfo: event.serverInfo.map {
-                    LanguageServerInfo(name: $0.name, version: $0.version)
-                },
-                level: event.level,
-                message: event.message,
-                detail: event.detail
-            )
-        }
+        lspPollEvents(sessionID: sessionID).map(Self.makeRuntimeEvent)
     }
 
     func destroyLanguageServer(sessionID: String) {
         lspDestroyServer(sessionID: sessionID)
+    }
+
+    private static func makeRuntimeEvent(
+        _ event: LspRuntimeEventPayload
+    ) -> LanguageServerRuntimeEvent {
+        LanguageServerRuntimeEvent(
+            type: event.type,
+            state: event.state,
+            operationID: event.operationId,
+            uri: event.uri,
+            diagnostics: event.diagnostics?.map { $0.makeModel() },
+            result: event.result,
+            error: event.error.map {
+                LanguageServerRuntimeError(
+                    code: $0.code,
+                    stage: $0.stage,
+                    message: $0.message,
+                    underlyingMessage: $0.underlyingMessage,
+                    processExitCode: $0.processExitCode
+                )
+            },
+            capabilities: event.capabilities,
+            serverInfo: event.serverInfo.map {
+                LanguageServerInfo(name: $0.name, version: $0.version)
+            },
+            level: event.level,
+            message: event.message,
+            detail: event.detail
+        )
     }
 
     private static func runtimeFailure(_ error: CoreCallError) -> LanguageServerRuntimeFailure {
@@ -179,6 +183,35 @@ extension RustCoreBridge: LanguageServerRuntimeCore {
             message: error.message,
             details: error.details
         )
+    }
+}
+
+extension RustCoreBridge: WaitableLanguageServerRuntimeCore {
+    func waitLanguageServerEvents(
+        sessionID: String,
+        timeoutMilliseconds: Int,
+        operationID: String
+    ) -> LanguageServerWaitEventsOutcome {
+        switch lspWaitEvents(
+            sessionID: sessionID,
+            timeoutMilliseconds: timeoutMilliseconds,
+            operationID: operationID
+        ) {
+        case .success(let payloads):
+            return .events(payloads.map(Self.makeRuntimeEvent))
+        case .failure(let error):
+            if error.code == "cancelled" || error.code == "timed_out" {
+                return .events([])
+            }
+            if error.code == "process_failed" && error.details == "sessionStopped" {
+                return .sessionEnded
+            }
+            return .failed(Self.runtimeFailure(error))
+        }
+    }
+
+    func cancelLanguageServerCoreOperation(operationID: String) {
+        _ = cancel(operationID: operationID)
     }
 }
 

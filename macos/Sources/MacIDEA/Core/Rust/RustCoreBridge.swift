@@ -1563,6 +1563,11 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
         let sessionId: String
     }
 
+    private struct LspWaitEventsRequest: Encodable {
+        let sessionId: String
+        let timeoutMilliseconds: Int
+    }
+
     private struct LspSyncDocumentRequest: Encodable {
         struct Change: Encodable {
             let range: Range
@@ -3365,6 +3370,24 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
             payload: LspSessionIdentifierRequest(sessionId: sessionID)
         )
         return payload?.events ?? []
+    }
+
+    /// Blocks on Rust Core's session `Condvar` until at least one event is queued
+    /// or `timeoutMilliseconds` elapses, then drains all queued events.
+    func lspWaitEvents(
+        sessionID: String,
+        timeoutMilliseconds: Int,
+        operationID: String
+    ) -> Result<[LspRuntimeEventPayload], CoreCallError> {
+        let outcome: Result<LspPollEventsPayload, CoreCallError> = executeResult(
+            command: "lsp.waitEvents",
+            payload: LspWaitEventsRequest(
+                sessionId: sessionID,
+                timeoutMilliseconds: timeoutMilliseconds
+            ),
+            operationID: operationID
+        )
+        return outcome.map(\.events)
     }
 
     /// Releases a stopped or failed session. A running session is refused, so

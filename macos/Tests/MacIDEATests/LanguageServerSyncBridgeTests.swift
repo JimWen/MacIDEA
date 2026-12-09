@@ -25,4 +25,23 @@ struct LanguageServerSyncBridgeTests {
             #expect(error.message == "Unknown language-server session.")
         }
     }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MACIDEA_RUN_LSP_SYNC_BRIDGE_INTEGRATION"] == "1"))
+    func waitEventsReachesCoreSessionLookupAndReportsSessionEnded() throws {
+        let core = RustCoreBridge()
+        try #require(core.isAvailable)
+        let waitable: any WaitableLanguageServerRuntimeCore = core
+        let outcome = waitable.waitLanguageServerEvents(
+            sessionID: "wait-bridge-test-missing-session",
+            timeoutMilliseconds: 50,
+            operationID: "wait-bridge-test-op-1"
+        )
+        switch outcome {
+        case .failed(let failure):
+            #expect(failure.code == "invalid_request")
+            #expect(failure.message == "Unknown language-server session.")
+        default:
+            Issue.record("Expected explicit runtime failure for missing session, got \(outcome)")
+        }
+    }
 }

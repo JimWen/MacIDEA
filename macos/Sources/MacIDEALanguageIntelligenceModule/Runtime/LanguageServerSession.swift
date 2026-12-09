@@ -4,17 +4,60 @@ import MacIDEAModuleAPI
 
 /// A language-server session projected from the Rust runtime.
 ///
-/// This type starts a session, publishes semantic requests, drains
-/// `lsp.pollEvents`, and turns each event into the UI-facing callbacks and
-/// completion closures the application already expects. The only state it keeps
-/// is the opaque session ID, the last lifecycle state it observed, and the
-/// closures waiting on opaque operation IDs.
+/// This type starts a session, publishes semantic requests, consumes events via
+/// `lsp.waitEvents` (dedicated native Condvar wait worker) or `lsp.pollEvents`
+/// fallback, and turns each event into the UI-facing callbacks and completion
+/// closures the application expects. The only state it keeps is the opaque
+/// session ID, the last lifecycle state it observed, and the closures waiting
+/// on opaque operation IDs.
 @MainActor
 package final class LanguageServerRuntimeSession: LanguageServerSession {
-    /// How often the event queue is drained. Waiting on a completion is worth a
-    /// tighter loop than sitting idle with nothing outstanding.
+    /// Fallback polling intervals when the backing core does not implement
+    /// `WaitableLanguageServerRuntimeCore`.
     private static let activePollNanoseconds: UInt64 = 10_000_000
     private static let idlePollNanoseconds: UInt64 = 50_000_000
+    /// Bounded Condvar wait slice for `lsp.waitEvents` so idle sessions burn
+    /// negligible wakeups while teardown cancellation remains strictly bounded.
+    private static let waitEventsTimeoutMilliseconds: Int = 250
+
+    private final class EventWaitControl: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopped = false
+        private var activeOperationID: String?
+
+        var isStopped: Bool {
+            lock.withLock { stopped }
+        }
+
+        func beginWait() -> String? {
+            lock.withLock {
+                guard !stopped else { return nil }
+                let operationID = UUID().uuidString
+                activeOperationID = operationID
+                return operationID
+            }
+        }
+
+        func endWait(operationID: String) {
+            lock.withLock {
+                if activeOperationID == operationID {
+                    activeOperationID = nil
+                }
+            }
+        }
+
+        func stop(core: any WaitableLanguageServerRuntimeCore) {
+            let operationToCancel: String? = lock.withLock {
+                stopped = true
+                let current = activeOperationID
+                activeOperationID = nil
+                return current
+            }
+            if let operationToCancel {
+                core.cancelLanguageServerCoreOperation(operationID: operationToCancel)
+            }
+        }
+    }
 
     private let providerID: String
     private let executableURL: URL
@@ -35,6 +78,7 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     private var pendingOperations: [String: PendingOperation] = [:]
     private var synchronizedDocuments: [URL: LanguageServerSynchronizedDocumentSnapshot] = [:]
     private var pollTask: Task<Void, Never>?
+    private var eventWaitControl: EventWaitControl?
     private var state: LanguageServerSessionState = .stopped
     private var processID: Int32?
 
@@ -574,13 +618,19 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     // MARK: - Event delivery
 
     private func startPolling() {
-        pollTask?.cancel()
+        stopEventPump()
+        guard let activeSessionID = sessionID else { return }
+        if let waitableCore = core as? any WaitableLanguageServerRuntimeCore {
+            startWaitEventPump(core: waitableCore, sessionID: activeSessionID)
+            return
+        }
+        // Fallback loop for cores/test stubs that only expose `pollLanguageServerEvents`.
         // The task intentionally retains the session: it is what releases the
         // runtime session once the terminal transition arrives, and it has to
         // survive the manager dropping its own reference during shutdown.
         pollTask = Task { @MainActor [self] in
             while !Task.isCancelled {
-                guard let sessionID else { return }
+                guard let sessionID, sessionID == activeSessionID else { return }
                 let events = core.pollLanguageServerEvents(sessionID: sessionID)
                 var reachedTerminalState = false
                 for event in events where handle(event) {
@@ -600,6 +650,93 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
                 }
             }
         }
+    }
+
+    private func startWaitEventPump(
+        core waitableCore: any WaitableLanguageServerRuntimeCore,
+        sessionID activeSessionID: String
+    ) {
+        let control = EventWaitControl()
+        eventWaitControl = control
+
+        // Run each blocking Rust Condvar wait on a dedicated native DispatchQueue
+        // strictly one batch at a time (demand-driven backpressure): the worker
+        // never drains the next batch until `@MainActor` finishes handling the
+        // current one, keeping memory strictly bounded while never blocking
+        // `@MainActor` or Swift's cooperative thread pool.
+        let waitQueue = DispatchQueue(
+            label: "dev.macidea.lsp.wait.\(activeSessionID)",
+            qos: .userInitiated
+        )
+        let timeoutMilliseconds = Self.waitEventsTimeoutMilliseconds
+
+        // The task intentionally retains the session until terminal delivery or
+        // explicit backend termination, matching the fallback lifecycle contract.
+        pollTask = Task { @MainActor [self] in
+            defer { control.stop(core: waitableCore) }
+            while !Task.isCancelled, self.sessionID == activeSessionID, !control.isStopped {
+                let outcome = await withTaskCancellationHandler {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<LanguageServerWaitEventsOutcome, Never>) in
+                        waitQueue.async {
+                            guard let operationID = control.beginWait() else {
+                                continuation.resume(returning: .sessionEnded)
+                                return
+                            }
+                            let result = waitableCore.waitLanguageServerEvents(
+                                sessionID: activeSessionID,
+                                timeoutMilliseconds: timeoutMilliseconds,
+                                operationID: operationID
+                            )
+                            control.endWait(operationID: operationID)
+                            continuation.resume(returning: result)
+                        }
+                    }
+                } onCancel: {
+                    control.stop(core: waitableCore)
+                }
+
+                guard !Task.isCancelled, self.sessionID == activeSessionID else { return }
+                switch outcome {
+                case .events(let events):
+                    var reachedTerminalState = false
+                    for event in events where self.handle(event) {
+                        reachedTerminalState = true
+                    }
+                    if reachedTerminalState {
+                        self.releaseSession()
+                        return
+                    }
+                case .sessionEnded:
+                    if self.isRunning {
+                        self.transition(to: .stopped)
+                    }
+                    self.releaseSession()
+                    return
+                case .failed(let runtimeFailure):
+                    if self.isRunning {
+                        let failure = LanguageServerSessionFailure(
+                            code: runtimeFailure.code,
+                            stage: "eventWait",
+                            message: runtimeFailure.userMessage
+                        )
+                        self.transition(to: .failed(failure))
+                        self.onLog?(.error, "Language server event wait failed", failure.message, nil)
+                    }
+                    self.releaseSession()
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopEventPump() {
+        if let control = eventWaitControl,
+           let waitableCore = core as? any WaitableLanguageServerRuntimeCore {
+            control.stop(core: waitableCore)
+        }
+        eventWaitControl = nil
+        pollTask?.cancel()
+        pollTask = nil
     }
 
     /// Applies one runtime event and reports whether it ended the session.
@@ -688,7 +825,7 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
 
     /// Hands the session back to the runtime once it has reached a terminal state.
     private func releaseSession() {
-        pollTask = nil
+        stopEventPump()
         failPendingOperations(with: LanguageServerRuntimeSessionError.sessionStopped)
         if let sessionID {
             core.destroyLanguageServer(sessionID: sessionID)

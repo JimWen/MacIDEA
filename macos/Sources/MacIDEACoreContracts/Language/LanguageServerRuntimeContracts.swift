@@ -291,6 +291,27 @@ package protocol LanguageServerRuntimeCore: Sendable {
     func destroyLanguageServer(sessionID: String)
 }
 
+/// Outcome of one blocking `lsp.waitEvents` round-trip.
+package enum LanguageServerWaitEventsOutcome: Sendable, Equatable {
+    case events([LanguageServerRuntimeEvent])
+    case sessionEnded
+    case failed(LanguageServerRuntimeFailure)
+}
+
+/// Opt-in push-wait extension backed by Rust Core's `Condvar` (`lsp.waitEvents`).
+///
+/// Callers MUST invoke `waitLanguageServerEvents` on a dedicated native worker
+/// queue — never on `@MainActor` or Swift's cooperative thread pool.
+package protocol WaitableLanguageServerRuntimeCore: LanguageServerRuntimeCore {
+    func waitLanguageServerEvents(
+        sessionID: String,
+        timeoutMilliseconds: Int,
+        operationID: String
+    ) -> LanguageServerWaitEventsOutcome
+
+    func cancelLanguageServerCoreOperation(operationID: String)
+}
+
 package extension LanguageServerRuntimeCore {
 }
 
