@@ -33,6 +33,7 @@ runs:
         {
           echo "CARGO_HOME=$GITHUB_WORKSPACE/.artifacts/cargo-home"
           echo "MACIDEA_SWIFTPM_CACHE_PATH=$GITHUB_WORKSPACE/.artifacts/swiftpm-cache"
+          echo "MACIDEA_USE_TOOLCHAIN_TESTING=1"
         } >> "$GITHUB_ENV"
 
     - name: Restore SwiftPM repositories
@@ -112,6 +113,8 @@ runs:
     - name: Resolve SwiftPM dependencies with fallback
       if: inputs.swiftpm == 'true'
       shell: zsh {0}
+      env:
+        MACIDEA_SWIFTPM_CACHE_WILL_SAVE: ${{ inputs.restore-only != 'true' && steps.swiftpm_cache.outputs.cache-hit != 'true' }}
       run: "$GITHUB_WORKSPACE/scripts/prepare-macos-dependencies.sh"
 
     - name: Resolve Cargo compilation cache identity
@@ -140,8 +143,8 @@ runs:
       continue-on-error: true
       uses: actions/cache@v6
       with:
-        # Core uses target/macos; database helpers use target directly. Include
-        # both layouts, while leaving final executables for Cargo to regenerate.
+        # Include dependency outputs from both the shared packaging directory
+        # and older Core builds. Cargo regenerates the final executables.
         path: |
           rust/target/**/.fingerprint
           rust/target/**/build

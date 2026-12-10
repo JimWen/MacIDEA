@@ -2,6 +2,11 @@
 
 import PackageDescription
 
+// Hosted builds have a clean module search path and Swift Testing in their toolchain.
+// Keep the pinned source dependency for local builds, including Command Line Tools.
+let testingDependencies: [Target.Dependency] = Context.environment["MACIDEA_USE_TOOLCHAIN_TESTING"] == "1"
+    ? [] : [.product(name: "Testing", package: "swift-testing")]
+
 let package = Package(
     name: "MacIDEA",
     platforms: [
@@ -148,7 +153,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MacIDEATests",
-            dependencies: ["MacIDEA", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", "MacIDEAGitModule", "MacIDEADatabaseModule", "MacIDEAAIAgentModule", "MacIDEAAIAssistanceModule", "MacIDEALanguageIntelligenceModule", "MacIDEAGoSupportModule", "MacIDEARustSupportModule", "MacIDEAPythonSupportModule", "MacIDEAHTTPSupportModule", "MacIDEAWebSupportModule", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEA", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", "MacIDEAGitModule", "MacIDEADatabaseModule", "MacIDEAAIAgentModule", "MacIDEAAIAssistanceModule", "MacIDEALanguageIntelligenceModule", "MacIDEAGoSupportModule", "MacIDEARustSupportModule", "MacIDEAPythonSupportModule", "MacIDEAHTTPSupportModule", "MacIDEAWebSupportModule"] + testingDependencies,
             path: "macos/Tests/MacIDEATests",
             resources: [
                 .copy("Fixtures")
@@ -159,13 +164,13 @@ let package = Package(
         ),
         .testTarget(
             name: "MacIDEALanguageExtensionSupportTests",
-            dependencies: ["MacIDEALanguageExtensionSupport", "MacIDEACoreContracts", "MacIDEAModuleAPI", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEALanguageExtensionSupport", "MacIDEACoreContracts", "MacIDEAModuleAPI", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEALanguageExtensionSupportTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEAApplicationKernelTests",
-            dependencies: ["MacIDEAModuleAPI", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEAModuleAPI", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEAApplicationKernelTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -173,37 +178,37 @@ let package = Package(
         ),
         .testTarget(
             name: "MacIDEATerminalModuleTests",
-            dependencies: ["MacIDEATerminalModule", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEATerminalModule"] + testingDependencies,
             path: "macos/Tests/MacIDEATerminalModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEAAIAgentModuleTests",
-            dependencies: ["MacIDEAAIAgentModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEAModuleAPI", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEAAIAgentModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEAModuleAPI"] + testingDependencies,
             path: "macos/Tests/MacIDEAAIAgentModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEAAIAssistanceModuleTests",
-            dependencies: ["MacIDEAAIAssistanceModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEAAIAssistanceModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts"] + testingDependencies,
             path: "macos/Tests/MacIDEAAIAssistanceModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEASearchModuleTests",
-            dependencies: ["MacIDEASearchModule", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEASearchModule", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEASearchModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEALocalHistoryModuleTests",
-            dependencies: ["MacIDEALocalHistoryModule", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEALocalHistoryModule", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEALocalHistoryModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEAGitModuleTests",
-            dependencies: ["MacIDEAGitModule", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEAGitModule", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEAGitModuleTests",
             resources: [.copy("Fixtures")],
             swiftSettings: [.swiftLanguageMode(.v6)]
@@ -219,39 +224,38 @@ let package = Package(
             dependencies: [
                 "MacIDEA",
                 "MacIDEAGitModule",
-                "MacIDEAGitPerformanceSupport",
-                .product(name: "Testing", package: "swift-testing")
-            ],
+                "MacIDEAGitPerformanceSupport"
+            ] + testingDependencies,
             path: "macos/Tests/MacIDEAGitPerformanceTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEADatabaseModuleTests",
-            dependencies: ["MacIDEADatabaseModule", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEADatabaseModule", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEADatabaseModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEALanguageIntelligenceModuleTests",
-            dependencies: ["MacIDEALanguageIntelligenceModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEALanguageIntelligenceModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts"] + testingDependencies,
             path: "macos/Tests/MacIDEALanguageIntelligenceModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEADebugModuleTests",
-            dependencies: ["MacIDEADebugModule", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEADebugModule", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEADebugModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEAExecutionModuleTests",
-            dependencies: ["MacIDEAExecutionModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEAExecutionModule", "MacIDEAApplicationKernel", "MacIDEACoreContracts", "MacIDEALanguageExtensionSupport"] + testingDependencies,
             path: "macos/Tests/MacIDEAExecutionModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
             name: "MacIDEAWorkspaceModuleTests",
-            dependencies: ["MacIDEAWorkspaceModule", "MacIDEAApplicationKernel", .product(name: "Testing", package: "swift-testing")],
+            dependencies: ["MacIDEAWorkspaceModule", "MacIDEAApplicationKernel"] + testingDependencies,
             path: "macos/Tests/MacIDEAWorkspaceModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
@@ -261,9 +265,8 @@ let package = Package(
                 "MacIDEAGoSupportModule",
                 "MacIDEALanguageExtensionSupport",
                 "MacIDEAApplicationKernel",
-                "MacIDEALanguageIntelligenceModule",
-                .product(name: "Testing", package: "swift-testing")
-            ],
+                "MacIDEALanguageIntelligenceModule"
+            ] + testingDependencies,
             path: "Plugins/mac/Official/GoSupport/Tests/MacIDEAGoSupportModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
@@ -272,9 +275,8 @@ let package = Package(
             dependencies: [
                 "MacIDEARustSupportModule",
                 "MacIDEALanguageExtensionSupport",
-                "MacIDEAApplicationKernel",
-                .product(name: "Testing", package: "swift-testing")
-            ],
+                "MacIDEAApplicationKernel"
+            ] + testingDependencies,
             path: "Plugins/mac/Official/RustSupport/Tests/MacIDEARustSupportModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
@@ -282,9 +284,8 @@ let package = Package(
             name: "MacIDEAPythonSupportModuleTests",
             dependencies: [
                 "MacIDEAPythonSupportModule",
-                "MacIDEAApplicationKernel",
-                .product(name: "Testing", package: "swift-testing")
-            ],
+                "MacIDEAApplicationKernel"
+            ] + testingDependencies,
             path: "Plugins/mac/Official/PythonSupport/Tests/MacIDEAPythonSupportModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
@@ -294,9 +295,8 @@ let package = Package(
                 "MacIDEAWebSupportModule",
                 "MacIDEAApplicationKernel",
                 "MacIDEACoreContracts",
-                "MacIDEAModuleAPI",
-                .product(name: "Testing", package: "swift-testing")
-            ],
+                "MacIDEAModuleAPI"
+            ] + testingDependencies,
             path: "Plugins/mac/Official/WebSupport/Tests/MacIDEAWebSupportModuleTests",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),

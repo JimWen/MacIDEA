@@ -22,11 +22,11 @@ esac
 
 cd "$ROOT_DIR"
 if [[ "$ARCH" == "universal" ]]; then
-    scripts/build-macos.sh --configuration release --triple "$ARM64_TRIPLE"
-    scripts/build-macos.sh --configuration release --triple "$X86_64_TRIPLE"
+    scripts/build-macos.sh --product MacIDEA --configuration release --triple "$ARM64_TRIPLE"
+    scripts/build-macos.sh --product MacIDEA --configuration release --triple "$X86_64_TRIPLE"
 else
     triple="$ARCH-apple-macosx"
-    scripts/build-macos.sh --configuration release --triple "$triple"
+    scripts/build-macos.sh --product MacIDEA --configuration release --triple "$triple"
 fi
 
 rm -rf "$APP_DIR"

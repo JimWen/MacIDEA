@@ -85,11 +85,20 @@ struct TodoAndCompactModeTests {
         }
         settings.compactModeEnabled = false
         coordinator.attach(to: window)
-        #expect(coordinator.host.frame.height == normalToolbarHeight)
+        // AppKit sizes the accessory on installation. The coordinator requests
+        // the exact theme heights on subsequent updates without a window resize.
+        let installedHeight = coordinator.host.frame.height
+        #expect(window.titlebarAccessoryViewControllers.contains { $0.view === coordinator.host })
+        #expect(installedHeight <= normalToolbarHeight)
 
         settings.compactModeEnabled = true
         coordinator.update(content: AnyView(Color.clear))
         #expect(coordinator.host.frame.height == MacIDEATheme.Metrics.toolbarHeight)
+        #expect(coordinator.host.frame.height < installedHeight)
+
+        settings.compactModeEnabled = false
+        coordinator.update(content: AnyView(Color.clear))
+        #expect(coordinator.host.frame.height == normalToolbarHeight)
     }
 
     @Test

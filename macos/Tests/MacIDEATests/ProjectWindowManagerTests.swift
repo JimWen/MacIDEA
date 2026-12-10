@@ -595,9 +595,18 @@ struct ProjectWindowManagerTests {
             }
 
             firstCoordinator.attach(to: first, layout: .workspace, title: "alpha")
-            let enlargedFrame = NSRect(x: 20, y: 20, width: 1760, height: 1020)
+            first.makeKeyAndOrderFront(nil)
+            let defaultFrame = first.frame
+            // AppKit constrains a newly selected tab to its screen. Give the
+            // parent a user-sized frame that both native windows can occupy.
+            let visible = try #require(first.screen).visibleFrame
+            let enlargedFrame = NSRect(
+                x: visible.minX, y: visible.minY,
+                width: min(1760, visible.width), height: min(1020, visible.height)
+            )
             first.setFrame(enlargedFrame, display: true)
             let appliedEnlargedFrame = first.frame
+            #expect(appliedEnlargedFrame.size != defaultFrame.size)
 
             let secondID = manager.openProject(fixture.beta, from: firstID, asTab: true)
             let secondSessions = manager.sessions(for: secondID)

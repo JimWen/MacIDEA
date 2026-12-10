@@ -4,11 +4,13 @@ set -euo pipefail
 ROOT_DIR="${0:A:h:h}"
 CONFIGURATION="debug"
 TRIPLE=""
+PRODUCT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --configuration) CONFIGURATION="$2"; shift 2 ;;
         --triple) TRIPLE="$2"; shift 2 ;;
-        *) print -u2 -- "Usage: $0 [--configuration debug|release] [--triple triple]"; exit 2 ;;
+        --product) PRODUCT="$2"; shift 2 ;;
+        *) print -u2 -- "Usage: $0 [--configuration debug|release] [--triple triple] [--product product]"; exit 2 ;;
     esac
 done
 
@@ -33,6 +35,9 @@ fi
 RUST_BUILD_ARGS=()
 if [[ "$CONFIGURATION" == "release" ]]; then
     RUST_BUILD_ARGS+=(--release)
+    if [[ "$PRODUCT" == MacIDEA ]]; then
+        RUST_BUILD_ARGS+=(--app-archive)
+    fi
     # Swift 6.2 can crash while emitting round-trip debug types for the
     # optimized DiffSplitLayout.plan function on the macOS release runner.
     SWIFT_CONFIGURATION_ARGS=(
@@ -68,6 +73,9 @@ if [[ -n "${MACIDEA_SWIFT_BUILD_SYSTEM:-}" ]]; then
     SWIFT_BUILD_SYSTEM_ARGS=(--build-system "$MACIDEA_SWIFT_BUILD_SYSTEM")
 fi
 SWIFT_ARGS=(build --disable-sandbox "${SWIFT_BUILD_SYSTEM_ARGS[@]}")
+if [[ -n "$PRODUCT" ]]; then
+    SWIFT_ARGS+=(--product "$PRODUCT")
+fi
 if [[ -n "$TRIPLE" ]]; then
     # Newer SwiftPM layouts place triple products below a shared .build/out.
     # Give that layout one scratch root per architecture; preserve older layouts.
