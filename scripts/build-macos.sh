@@ -35,9 +35,6 @@ fi
 RUST_BUILD_ARGS=()
 if [[ "$CONFIGURATION" == "release" ]]; then
     RUST_BUILD_ARGS+=(--release)
-    if [[ "$PRODUCT" == MacIDEA ]]; then
-        RUST_BUILD_ARGS+=(--app-archive)
-    fi
     # Swift 6.2 can crash while emitting round-trip debug types for the
     # optimized DiffSplitLayout.plan function on the macOS release runner.
     SWIFT_CONFIGURATION_ARGS=(

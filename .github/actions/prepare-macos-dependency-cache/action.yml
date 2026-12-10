@@ -143,8 +143,8 @@ runs:
       continue-on-error: true
       uses: actions/cache@v6
       with:
-        # Include dependency outputs from both the shared packaging directory
-        # and older Core builds. Cargo regenerates the final executables.
+        # Core uses target/macos; database helpers use target directly. Include
+        # both layouts, while leaving final executables for Cargo to regenerate.
         path: |
           rust/target/**/.fingerprint
           rust/target/**/build
