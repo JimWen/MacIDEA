@@ -38,11 +38,13 @@ async function assertMacDefaultPackageExcludesJavaCaches() {
     "utf8",
   );
   assert.doesNotMatch(action, /^  (?:jdk|jdtls):$/m, "Default macOS CI must not restore Java runtimes");
-  for (const relativePath of [".github/workflows/release-preview-macos.yml", ".github/workflows/release-macos.yml"]) {
-    const workflow = await fs.readFile(path.join(repositoryRoot, relativePath), "utf8");
+  const workflows = path.join(repositoryRoot, ".github/workflows");
+  const releases = (await fs.readdir(workflows)).filter(name => /^release(?:-.*)?-macos\.yml$/.test(name));
+  assert.ok(releases.includes("release-macos.yml"));
+  for (const name of releases) {
+    const workflow = await fs.readFile(path.join(workflows, name), "utf8");
     assert.doesNotMatch(workflow, /^\s+(?:jdk|jdtls): "true"$/m);
   }
-
 }
 
 try {

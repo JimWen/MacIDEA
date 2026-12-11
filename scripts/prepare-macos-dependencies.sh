@@ -51,6 +51,12 @@ if ! resolve_dependencies; then
     resolve_dependencies
 fi
 
+# Restored repositories were verified before resolution. Only a cache that
+# can be published needs a new integrity manifest for the next runner.
+if [[ "${MACIDEA_SWIFTPM_CACHE_WILL_SAVE:-true}" == false ]]; then
+    exit 0
+fi
+
 if ! node "$ROOT_DIR/scripts/verify-download-cache.mjs" \
     --skip-cargo \
     --swiftpm-cache "$CACHE_ROOT" \

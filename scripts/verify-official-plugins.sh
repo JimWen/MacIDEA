@@ -39,6 +39,7 @@ fi
 # every product also recompiles the macOS application and exposes this focused
 # check to unrelated Swift compiler failures.
 swift build "${SWIFT_BUILD_ARGS[@]}" --product MacIDEAOfficialPluginVerifier
+verifier="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)/MacIDEAOfficialPluginVerifier"
 PLUGIN_ROOT=$(scripts/build-official-plugins.sh \
     --configuration debug \
     --triple "$TRIPLE")
@@ -49,16 +50,15 @@ for plugin in "${plugins[@]}"; do
     [[ -f "$plugin/plugin.json" ]] || continue
     entrypoint_kind=$(/usr/bin/plutil -extract entrypoint.kind raw "$plugin/plugin.json")
     if [[ "$entrypoint_kind" == "declarative" ]]; then
-        swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier --declarative "$plugin"
+        "$verifier" --declarative "$plugin"
         declarative_count=$((declarative_count + 1))
     else
-        swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier "$plugin"
+        "$verifier" "$plugin"
         native_count=$((native_count + 1))
     fi
 done
 print "Verified $native_count official native plugin package(s) and $declarative_count declarative language pack(s)"
 if [[ -n "$LEGACY_GO_PACKAGE" ]]; then
     # Use a separate process: old and new bundles share Objective-C class names.
-    swift run "${SWIFT_BUILD_ARGS[@]}" --skip-build MacIDEAOfficialPluginVerifier \
-        --legacy-go-0.3.0 "$LEGACY_GO_PACKAGE"
+    "$verifier" --legacy-go-0.3.0 "$LEGACY_GO_PACKAGE"
 fi
