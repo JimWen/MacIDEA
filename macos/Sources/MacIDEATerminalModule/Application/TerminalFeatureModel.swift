@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import MacIDEAModuleAPI
 
 /// Owns terminal sessions while the platform adapter owns the PTY and surface.
 @MainActor
@@ -11,6 +12,7 @@ public final class TerminalFeatureModel: ObservableObject {
 
     @Published public private(set) var availableShells: [String] = []
 
+    weak var moduleLeases: (any ModuleLeaseManaging)?
     private let terminalFactory: () -> any TerminalTransport
     private let shellDiscovery: () -> [String]
 
@@ -35,6 +37,7 @@ public final class TerminalFeatureModel: ObservableObject {
 
     private func makeSession() -> TerminalSession {
         let session = TerminalSession(transport: terminalFactory())
+        session.moduleLeases = moduleLeases
         session.applyDisplayConfiguration(displayConfiguration)
         return session
     }

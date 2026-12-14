@@ -7,11 +7,12 @@
 //! metadata before reuse.
 
 use crate::project::files::VisibilityRules;
-use crate::project::search_index::{ContentIndexState, IndexedSymbol};
+use crate::project::search_index::{ContentIndexState, IndexedSymbol, IndexedSymbolKind};
 use bincode::Options;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
@@ -19,11 +20,16 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SNAPSHOT_MAGIC: [u8; 8] = *b"MACIDX02";
-const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+const SNAPSHOT_MAGIC: [u8; 8] = *b"MACIDX03";
+const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+// Invalidate snapshots built without C-family symbols even when file stamps match.
+const SYMBOL_EXTRACTOR_VERSION: u32 = 1;
+const MAX_PERSISTED_TRIGRAMS: u64 = 1_000_000;
+const MAX_BITMAP_BYTES_PER_TRIGRAM: u64 = 4 * 1024 * 1024;
 /// Upper bound on decompressed snapshot payload accepted from disk (64 MiB).
 const MAX_DECOMPRESSED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on compressed snapshot file read from disk (32 MiB).
@@ -99,21 +105,19 @@ impl FileStamp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSymbol {
     name: String,
-    kind: String,
+    kind: IndexedSymbolKind,
     line: usize,
     utf16_column: usize,
     signature: String,
-    doc_comment: Option<String>,
 }
 
 #[derive(Serialize)]
 struct PersistedSymbolRef<'a> {
     name: &'a str,
-    kind: &'a str,
+    kind: IndexedSymbolKind,
     line: usize,
     utf16_column: usize,
     signature: &'a str,
-    doc_comment: Option<&'a str>,
 }
 
 struct SymbolSliceRef<'a>(&'a [IndexedSymbol]);
@@ -124,11 +128,10 @@ impl Serialize for SymbolSliceRef<'_> {
         for symbol in self.0 {
             seq.serialize_element(&PersistedSymbolRef {
                 name: &symbol.name,
-                kind: &symbol.kind,
+                kind: symbol.kind,
                 line: symbol.line,
                 utf16_column: symbol.utf16_column,
                 signature: &symbol.signature,
-                doc_comment: symbol.doc_comment.as_deref(),
             })?;
         }
         seq.end()
@@ -140,7 +143,6 @@ impl Serialize for SymbolSliceRef<'_> {
 pub(crate) struct PersistedFileEntryRef<'a> {
     path: &'a str,
     stamp: FileStamp,
-    trigrams: &'a [u32],
     content_state: u8,
     has_ascii_casefold_non_ascii: bool,
     symbols: SymbolSliceRef<'a>,
@@ -151,7 +153,6 @@ impl<'a> PersistedFileEntryRef<'a> {
     pub(crate) fn new(
         path: &'a str,
         stamp: FileStamp,
-        trigrams: &'a [u32],
         content_state: ContentIndexState,
         has_ascii_casefold_non_ascii: bool,
         symbols: &'a [IndexedSymbol],
@@ -159,7 +160,6 @@ impl<'a> PersistedFileEntryRef<'a> {
         Self {
             path,
             stamp,
-            trigrams,
             content_state: encode_content_state(content_state),
             has_ascii_casefold_non_ascii,
             symbols: SymbolSliceRef(symbols),
@@ -169,26 +169,19 @@ impl<'a> PersistedFileEntryRef<'a> {
 
 /// Serialized representation of one indexed workspace file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PersistedFileEntry {
+pub(crate) struct PersistedFileEntryV3 {
     pub(crate) path: String,
     pub(crate) stamp: FileStamp,
-    pub(crate) trigrams: Vec<u32>,
     pub(crate) content_state: u8,
     pub(crate) has_ascii_casefold_non_ascii: bool,
     symbols: Vec<PersistedSymbol>,
 }
 
-impl PersistedFileEntry {
+impl PersistedFileEntryV3 {
     /// Converts a persisted entry back into in-memory extracted components.
     pub(crate) fn into_extracted(
         self,
-    ) -> Option<(
-        String,
-        Vec<u32>,
-        ContentIndexState,
-        Vec<IndexedSymbol>,
-        bool,
-    )> {
+    ) -> Option<(String, ContentIndexState, Vec<IndexedSymbol>, bool)> {
         let state = decode_content_state(self.content_state)?;
         let symbols = self
             .symbols
@@ -199,16 +192,9 @@ impl PersistedFileEntry {
                 line: symbol.line,
                 utf16_column: symbol.utf16_column,
                 signature: symbol.signature,
-                doc_comment: symbol.doc_comment,
             })
             .collect();
-        Some((
-            self.path,
-            self.trigrams,
-            state,
-            symbols,
-            self.has_ascii_casefold_non_ascii,
-        ))
+        Some((self.path, state, symbols, self.has_ascii_casefold_non_ascii))
     }
 }
 
@@ -229,15 +215,17 @@ fn snapshot_bincode_options() -> impl Options + Copy {
 
 /// Loaded persistent snapshot entries keyed by workspace-relative path.
 pub(crate) struct LoadedSnapshot {
-    pub(crate) entries: FxHashMap<String, PersistedFileEntry>,
+    pub(crate) entries: FxHashMap<String, (u32, PersistedFileEntryV3)>,
+    pub(crate) postings: FxHashMap<u32, RoaringBitmap>,
     pub(crate) entry_count: usize,
 }
 
-/// Computes the deterministic SHA-256 fingerprint for visibility rules.
+/// Fingerprints visibility and extraction rules independently of the binary layout.
 pub(crate) fn fingerprint_rules(rules: &VisibilityRules) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(SNAPSHOT_MAGIC);
     hasher.update(SNAPSHOT_SCHEMA_VERSION.to_le_bytes());
+    hasher.update(SYMBOL_EXTRACTOR_VERSION.to_le_bytes());
     let mut dirs = rules.hidden_directories.clone();
     dirs.sort();
     hasher.update((dirs.len() as u64).to_le_bytes());
@@ -321,6 +309,7 @@ pub(crate) fn load_snapshot_in(
     root: &Path,
     rules_fingerprint: &[u8; 32],
     gitignore_fingerprint: &[u8; 32],
+    fresh: impl Fn(&str, FileStamp) -> bool,
 ) -> Option<LoadedSnapshot> {
     let path = snapshot_path_in(cache_dir, root, rules_fingerprint);
     let meta = fs::symlink_metadata(&path).ok()?;
@@ -329,7 +318,8 @@ pub(crate) fn load_snapshot_in(
     }
 
     let file = open_readonly_nofollow(&path)?;
-    let bounded = GzDecoder::new(file).take(MAX_DECOMPRESSED_SNAPSHOT_BYTES + 1);
+    let bounded = GzDecoder::new(file.take(MAX_COMPRESSED_SNAPSHOT_BYTES))
+        .take(MAX_DECOMPRESSED_SNAPSHOT_BYTES + 1);
     let mut reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, bounded);
     let options = snapshot_bincode_options();
 
@@ -351,10 +341,18 @@ pub(crate) fn load_snapshot_in(
         entry_count.min(MAX_INITIAL_ENTRY_PREALLOC),
         Default::default(),
     );
-    for _ in 0..entry_count {
-        let entry: PersistedFileEntry = options.deserialize_from(&mut reader).ok()?;
-        entries.insert(entry.path.clone(), entry);
+    let mut preserved_mask = RoaringBitmap::new();
+    for id in 0..entry_count as u32 {
+        let entry: PersistedFileEntryV3 = options.deserialize_from(&mut reader).ok()?;
+        decode_content_state(entry.content_state)?;
+        if fresh(&entry.path, entry.stamp) {
+            preserved_mask.insert(id);
+            if entries.insert(entry.path.clone(), (id, entry)).is_some() {
+                return None;
+            }
+        }
     }
+    let postings = read_postings(&mut reader, &preserved_mask, declared_count)?;
 
     // Drain to EOF so GzDecoder verifies the gzip CRC32 trailer and rejects
     // truncated or trailing-garbage streams, and enforce the byte ceiling.
@@ -364,8 +362,40 @@ pub(crate) fn load_snapshot_in(
 
     Some(LoadedSnapshot {
         entries,
+        postings,
         entry_count,
     })
+}
+
+fn read_postings(
+    reader: &mut impl Read,
+    preserved_mask: &RoaringBitmap,
+    file_count: u64,
+) -> Option<FxHashMap<u32, RoaringBitmap>> {
+    let options = snapshot_bincode_options();
+    let count: u64 = options.deserialize_from(&mut *reader).ok()?;
+    if count > MAX_PERSISTED_TRIGRAMS {
+        return None;
+    }
+    let mut postings = FxHashMap::default();
+    for _ in 0..count {
+        let key: u32 = options.deserialize_from(&mut *reader).ok()?;
+        let length: u64 = options.deserialize_from(&mut *reader).ok()?;
+        if length > MAX_BITMAP_BYTES_PER_TRIGRAM || key > 0xffffff {
+            return None;
+        }
+        // Read directly through the frame limit, before any payload-sized allocation.
+        let mut frame = reader.take(length);
+        let mut bitmap = RoaringBitmap::deserialize_from(&mut frame).ok()?;
+        if frame.limit() != 0 || bitmap.max().is_some_and(|id| u64::from(id) >= file_count) {
+            return None;
+        }
+        bitmap &= preserved_mask;
+        if !bitmap.is_empty() && postings.insert(key, bitmap).is_some() {
+            return None;
+        }
+    }
+    Some(postings)
 }
 
 struct BoundedWriter<W> {
@@ -403,6 +433,8 @@ pub(crate) fn save_snapshot_streaming_in<'a, I>(
     gitignore_fingerprint: [u8; 32],
     entry_count: usize,
     entries: I,
+    postings: &FxHashMap<u32, RoaringBitmap>,
+    cancelled: &AtomicBool,
 ) where
     I: IntoIterator<Item = PersistedFileEntryRef<'a>>,
 {
@@ -442,7 +474,14 @@ pub(crate) fn save_snapshot_streaming_in<'a, I>(
     let Some(file) = create_private_temp_file(&temp_path) else {
         return;
     };
-    let encoder = GzEncoder::new(file, Compression::fast());
+    let encoder = GzEncoder::new(
+        BoundedWriter {
+            inner: file,
+            written: 0,
+            limit: MAX_COMPRESSED_SNAPSHOT_BYTES,
+        },
+        Compression::fast(),
+    );
     let bounded = BoundedWriter {
         inner: encoder,
         written: 0,
@@ -469,13 +508,32 @@ pub(crate) fn save_snapshot_streaming_in<'a, I>(
 
     let mut written_entries = 0usize;
     for entry in entries {
-        if options.serialize_into(&mut writer, &entry).is_err() {
+        if cancelled.load(Ordering::Relaxed) || options.serialize_into(&mut writer, &entry).is_err()
+        {
             return;
         }
         written_entries += 1;
     }
     if written_entries != entry_count {
         return;
+    }
+
+    let count = postings.len() as u64;
+    if count > MAX_PERSISTED_TRIGRAMS || options.serialize_into(&mut writer, &count).is_err() {
+        return;
+    }
+    let mut keys: Vec<_> = postings.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        let bitmap = &postings[&key];
+        let length = bitmap.serialized_size() as u64;
+        if cancelled.load(Ordering::Relaxed)
+            || length > MAX_BITMAP_BYTES_PER_TRIGRAM
+            || options.serialize_into(&mut writer, &(key, length)).is_err()
+            || bitmap.serialize_into(&mut writer).is_err()
+        {
+            return;
+        }
     }
 
     let Ok(bounded) = writer.into_inner() else {
@@ -489,7 +547,7 @@ pub(crate) fn save_snapshot_streaming_in<'a, I>(
     }
     drop(file);
 
-    if fs::rename(&temp_path, &path).is_ok() {
+    if !cancelled.load(Ordering::Relaxed) && fs::rename(&temp_path, &path).is_ok() {
         guard.0 = None;
         prune_cache_directory(parent, &path);
     }
@@ -633,6 +691,21 @@ mod tests {
     }
 
     #[test]
+    fn section_b_rejects_excessive_counts_and_lengths_before_reading_payload() {
+        for (count, length) in [
+            (MAX_PERSISTED_TRIGRAMS + 1, 0),
+            (1, MAX_BITMAP_BYTES_PER_TRIGRAM + 1),
+        ] {
+            let data = snapshot_bincode_options()
+                .serialize(&(count, 1u32, length))
+                .unwrap();
+            let mut input = data.as_slice();
+            assert!(read_postings(&mut input, &RoaringBitmap::new(), 0).is_none());
+            assert_eq!(input.len(), if count == 1 { 0 } else { 12 });
+        }
+    }
+
+    #[test]
     fn streaming_snapshot_roundtrip_and_corruption_guards() {
         let dir = TempDirGuard::new("roundtrip");
         let root = PathBuf::from("/workspace/sample-project");
@@ -641,22 +714,23 @@ mod tests {
         let symbols = vec![
             IndexedSymbol {
                 name: "AlphaService".to_string(),
-                kind: "struct".to_string(),
+                kind: IndexedSymbolKind::Type,
                 line: 12,
                 utf16_column: 5,
                 signature: "pub struct AlphaService".to_string(),
-                doc_comment: Some("Handles alpha traffic".to_string()),
             },
             IndexedSymbol {
                 name: "run".to_string(),
-                kind: "function".to_string(),
+                kind: IndexedSymbolKind::Symbol,
                 line: 20,
                 utf16_column: 4,
                 signature: "pub fn run(&self)".to_string(),
-                doc_comment: None,
             },
         ];
-        let trigrams = vec![0x616263, 0x646566, 0x78797a];
+        let postings = [0x616263, 0x646566, 0x78797a]
+            .into_iter()
+            .map(|key| (key, RoaringBitmap::from_iter([0])))
+            .collect();
 
         save_snapshot_streaming_in(
             &dir.0,
@@ -667,39 +741,37 @@ mod tests {
             std::iter::once(PersistedFileEntryRef::new(
                 "src/alpha.rs",
                 sample_stamp(),
-                &trigrams,
                 ContentIndexState::Indexed,
                 true,
                 &symbols,
             )),
+            &postings,
+            &AtomicBool::new(false),
         );
 
-        let loaded =
-            load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).expect("load roundtrip");
+        let loaded = load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp, |_, _| true)
+            .expect("load roundtrip");
         assert_eq!(loaded.entry_count, 1);
-        let entry = loaded.entries.get("src/alpha.rs").expect("alpha entry");
+        let (_, entry) = loaded.entries.get("src/alpha.rs").expect("alpha entry");
         assert_eq!(entry.stamp, sample_stamp());
-        let (path, loaded_trigrams, state, loaded_symbols, casefold) = entry
+        let (path, state, loaded_symbols, casefold) = entry
             .clone()
             .into_extracted()
             .expect("decode persisted entry");
         assert_eq!(path, "src/alpha.rs");
-        assert_eq!(loaded_trigrams, trigrams);
+        assert_eq!(loaded.postings, postings);
         assert_eq!(state, ContentIndexState::Indexed);
         assert!(casefold);
         assert_eq!(loaded_symbols.len(), 2);
-        assert_eq!(
-            loaded_symbols[0].doc_comment.as_deref(),
-            Some("Handles alpha traffic")
-        );
-        assert_eq!(loaded_symbols[1].doc_comment, None);
+        assert_eq!(loaded_symbols[0].kind.as_wire_str(), "type");
+        assert_eq!(loaded_symbols[1].kind.as_wire_str(), "symbol");
 
         // Truncating the gzip trailer must be rejected cleanly.
         let snapshot_path = snapshot_path_in(&dir.0, &root, &rules_fp);
         let raw_bytes = fs::read(&snapshot_path).expect("read snapshot bytes");
         assert!(raw_bytes.len() > 8);
         fs::write(&snapshot_path, &raw_bytes[..raw_bytes.len() - 4]).expect("truncate gzip");
-        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).is_none());
+        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp, |_, _| true).is_none());
 
         // A crafted header with declared_count exceeding MAX_SNAPSHOT_ENTRIES must be rejected.
         let options = snapshot_bincode_options();
@@ -718,7 +790,7 @@ mod tests {
             .serialize_into(&mut encoder, &(MAX_SNAPSHOT_ENTRIES + 1))
             .expect("write oversized count");
         encoder.finish().expect("finish crafted gzip");
-        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).is_none());
+        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp, |_, _| true).is_none());
 
         // Unexpected trailing bytes after a valid 0-entry payload must be rejected.
         let file = fs::File::create(&snapshot_path).expect("rewrite trailing-bytes snapshot");
@@ -733,7 +805,7 @@ mod tests {
             .write_all(b"trailing-garbage")
             .expect("write trailing bytes");
         encoder.finish().expect("finish trailing gzip");
-        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp).is_none());
+        assert!(load_snapshot_in(&dir.0, &root, &rules_fp, &gitignore_fp, |_, _| true).is_none());
     }
 
     #[test]

@@ -20,6 +20,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     private var workspaceEditObservation: AnyCancellable?
     @Published private(set) var workspaceURL: URL? {
         didSet {
+            if isProjectSessionActive { updateIndexFocus(workspaceURL) }
             invalidateCargoWorkspace()
             invalidateGoWorkspace()
             invalidateAIAgentWorkspace()
@@ -193,7 +194,9 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     private var workbenchBackgroundFeatureObservation: AnyCancellable?
     private var workspaceActivationTask: Task<Void, Never>?
     var needsActivationRefresh = false
-    private var isProjectSessionActive = true
+    private(set) var isProjectSessionActive = true
+    var sleptModules = Set<ModuleID>()
+    var activityLeases: [ModuleID: ModuleLease] = [:]
     private var fileVisibilityRulesObserverID: UUID?
     private var requestProjectOpen: ((URL) -> Void)?
     private var requestProjectClose: (() -> Void)?
@@ -218,6 +221,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     let workspaceFeature: WorkspaceFeatureModel
     let githubFeature: GitHubFeatureModel
     let editorTabOrderFeature = EditorTabOrderFeatureModel()
+    var deferredTabs: [UUID: URL] = [:]
+    @Published var suppressIdlePreviews = false
     let workbenchDockFeature = WorkbenchDockFeatureModel()
     let mediaFeature = MediaDocumentFeatureModel()
     let terminalPlacementFeature: TerminalPlacementFeatureModel
@@ -257,12 +262,15 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
     let documentFeature: DocumentFeatureModel
     let javaFeature: JavaFeatureModel
-    private var activeDatabaseFeature: DatabaseFeatureModel? {
+    // SwiftUI can evaluate the outgoing subtree after capability invalidation.
+    // Retain its stopped presentation until the next activation or window release.
+    private var retiringDatabaseFeature: DatabaseFeatureModel?
+    var activeDatabaseFeature: DatabaseFeatureModel? {
         let capability: MacIDEADatabaseModule.DatabaseModuleCapability? = cachedModuleCapability(.databaseWorkspace)
         return capability?.feature
     }
     var databaseFeature: DatabaseFeatureModel {
-        guard let activeDatabaseFeature else {
+        guard let activeDatabaseFeature = activeDatabaseFeature ?? retiringDatabaseFeature else {
             preconditionFailure("Database UI accessed before the Database module was activated.")
         }
         return activeDatabaseFeature
@@ -368,6 +376,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     func clearModuleBindings(for moduleID: ModuleID) {
         commandStateFeatureStorage?.observeModule(moduleID, changes: nil)
         moduleFeatureObservations[moduleID] = nil
+        if moduleID == .database, let activeDatabaseFeature { retiringDatabaseFeature = activeDatabaseFeature }
         moduleCapabilities = moduleCapabilities.filter { $0.value.moduleID != moduleID }
         if moduleID == .languageIntelligence {
             languageToolingFeature.updateSessionCatalog(nil)
@@ -485,10 +494,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             handleAIAgentModuleEvent(event)
             handleHTTPClientModuleEvent(event)
             if event.name == "module.sleeping" || event.name == "module.shutdown" {
-                if event.source == .database, selectedSidebar == .database {
-                    selectedSidebar = .project
-                }
-                clearModuleBindings(for: event.source)
+                handleModuleTeardown(event)
             }
             if event.name == ModuleEvent.stateChangedName
                 || event.name == "module.sleeping"
@@ -528,7 +534,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         }
         workspaceFeature.configureProjection(
             documentsProvider: { [weak self] in
-                self?.openDocuments.map { WorkspaceDocumentState(url: $0.url, isDirty: $0.isDirty) } ?? []
+                self?.sessionDocumentStates ?? []
             },
             activeDocumentProvider: { [weak self] in
                 self?.activeDocument.map { WorkspaceDocumentState(url: $0.url, isDirty: $0.isDirty) }
@@ -539,31 +545,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             },
             restoreSession: { [weak self] session, availableFiles in
                 guard let self else { return }
-                let availablePaths = Set(availableFiles.map { $0.standardizedFileURL.path })
-                let restoredSidebar = SidebarDestination(rawValue: session.selectedSidebar) ?? .project
-                self.selectedSidebar = restoredSidebar.isAvailable ? restoredSidebar : .project
-                let paths = session.openPaths.filter { availablePaths.contains($0) }
-                await withTaskGroup(of: Void.self) { group in
-                    for path in paths {
-                        group.addTask { [weak self] in
-                            await self?.documentFeature.openFileAsync(
-                                URL(fileURLWithPath: path),
-                                isReadOnly: false,
-                                displayPath: nil,
-                                activateWhenReady: false
-                            )
-                        }
-                    }
-                }
-                self.documentFeature.reorderDocuments(orderedPaths: paths)
-                if let activePath = session.activePath,
-                   let document = self.openDocuments.first(where: {
-                       $0.url.standardizedFileURL.path == activePath
-                   }) {
-                    self.activeDocumentID = document.id
-                } else {
-                    self.activeDocumentID = self.openDocuments.last?.id
-                }
+                await self.restoreEditorTabs(session, availableFiles: availableFiles)
             },
             openFile: { [weak self] url in self?.openFile(url) },
             notify: { [weak self] message in self?.showNotification(message) },
@@ -663,6 +645,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             notify: { [weak self] message in self?.showNotification(message) },
             onDocumentOpened: { [weak self] document in
                 guard let self else { return }
+                self.updateDeltaTracking(document)
                 self.ensureLightweightLanguageIntelligenceActive()
                 if self.effectiveLanguageIntelligenceMode == .lsp {
                     self.activateLanguageServerIfAvailable(for: document)
@@ -707,8 +690,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             self?.scheduleObjectWillChangeRelay()
         }
         documentTabCollectionObservation = documentFeature.$openDocuments
-            .map { $0.map(\.id) }.removeDuplicates()
-            .sink { [weak self] ids in self?.editorTabOrderFeature.reconcileDocuments(orderedIDs: ids) }
+            .sink { [weak self] documents in self?.reconcileEditorTabs(documents) }
         mediaFeatureObservation = mediaFeature.objectWillChange.sink { [weak self] _ in
             self?.scheduleObjectWillChangeRelay()
         }
@@ -774,11 +756,13 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
                 self?.handleGlobalLanguageIntelligenceModeChanged(mode)
             }
         ideMCPServerSettingObservation = makeIDEMCPServerSettingObservation()
+        services.moduleLifecycleCoordinator.refreshLeases = { [weak self] in self?.refreshActivityLeases() }
         configureMediaViewerRegistry()
         shortcutDetector?.start()
     }
 
     func activateDatabaseModule() async {
+        await awaitModuleRuntimeShutdown()
         do {
             let value = try await services.moduleRuntime.activateCapability(.databaseWorkspace)
             guard let capability = value as? MacIDEADatabaseModule.DatabaseModuleCapability else {
@@ -788,6 +772,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
                 )
             }
             let feature = capability.feature
+            retiringDatabaseFeature = nil
             cacheModuleCapability(capability, id: .databaseWorkspace, moduleID: .database)
             observeModuleFeature(.database, observation: feature.objectWillChange.sink { [weak self] _ in
                 self?.scheduleObjectWillChangeRelay()
@@ -841,7 +826,12 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     func setProjectSessionActive(_ isActive: Bool) {
         guard isProjectSessionActive != isActive else { return }
         isProjectSessionActive = isActive
+        services.moduleLifecycleCoordinator.setFocused(isActive)
+        updateIndexFocus(isActive ? workspaceURL : nil)
+        refreshActivityLeases()
         if isActive {
+            suppressIdlePreviews = false
+            wakeBackgroundModules()
             shortcutDetector?.start()
             refreshObservationIfNeeded()
         } else {
@@ -852,6 +842,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
 
     func shutdownProjectSession() async {
+        updateIndexFocus(nil)
         acceptsLanguageEdits = false
         languageEditGeneration &+= 1
         languageEditTask?.cancel()
@@ -892,6 +883,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             settings.removeFileVisibilityRulesObserver(fileVisibilityRulesObserverID)
             self.fileVisibilityRulesObserverID = nil
         }
+        await services.moduleLifecycleCoordinator.stopAndJoin(timeout: .seconds(2))
         await shutdownModuleRuntime()
     }
 
@@ -902,9 +894,14 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         diagnosticsFeature.dismiss()
         services.workspaceTextEditUndoController.reset()
         guard moduleRuntimeShutdownTask == nil else { return }
+        let coordinator = services.moduleLifecycleCoordinator
+        coordinator.stop()
+        sleptModules.removeAll()
         let moduleRuntime = services.moduleRuntime
         moduleRuntimeShutdownTask = Task { @MainActor [weak self] in
+            await coordinator.stopAndJoin(timeout: .seconds(2))
             await moduleRuntime.shutdownAll()
+            self?.releaseActivityLeases()
             guard let self else { return }
             self.moduleRuntimeShutdownTask = nil
             self.clearModuleBindings(for: .database)
@@ -1176,6 +1173,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         editorSplitRequest = nil
         workbenchDockFeature.resetToDefaults()
         gitFeatureIfActive?.reset()
+        deferredTabs.removeAll()
         documentFeature.reset()
         mediaFeature.reset()
         gitLogSearchQuery = ""
@@ -1207,6 +1205,10 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
             )
             guard workspaceURL == normalizedURL,
                   workspaceFeature.workspaceGeneration == generation else { return }
+            await awaitModuleRuntimeShutdown()
+            guard acceptsLanguageEdits, workspaceURL == normalizedURL,
+                  workspaceFeature.workspaceGeneration == generation else { return }
+            services.moduleLifecycleCoordinator.start()
             scheduleProjectRuntimeEnvironmentPrompt(for: normalizedURL)
         }
     }
@@ -1249,6 +1251,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         reloadLanguageProviderCatalog(for: nil)
         selectedSidebar = .project
         workspaceFeature.reset()
+        deferredTabs.removeAll()
         documentFeature.reset()
         mediaFeature.reset()
         searchFeatureIfActive?.reset()
@@ -1628,9 +1631,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
                 return false
             }
         }
-        if let snapshot = try? services.moduleRuntime.snapshot(for: .languageIntelligence),
-           snapshot.state != .active,
-           snapshot.state != .idle {
+        if languageToolingSessionsIfActive == nil {
             let identity = currentWorkspaceIdentity
             Task { [weak self, weak document] in
                 guard let self, let document else { return }
@@ -1666,12 +1667,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
                 languageToolingFeature.awaitCandidates(providerID: descriptor.id)
                 return false
             }
-            try languageToolingSessions.synchronizeLanguageServer(
-                for: document.url,
-                text: document.text,
-                rootURL: workspaceURL,
-                changes: document.takePendingLanguageServerChanges()
-            )
+            try synchronizeSnapshot(document, in: languageToolingSessions, root: workspaceURL)
             languageToolingFeature.markActivationSucceeded(providerID: descriptor.id)
             if let moduleID = services.pluginCatalog.languageSupport(for: document.url)?
                     .declaration.languageServerModuleID {

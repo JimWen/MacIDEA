@@ -61,7 +61,7 @@ lightweight high-performance open-source IDE with native AI Agent collaboration.
   runtime through `MacIDEALocalizationRuntime` / `L10n` with zero-restart hot
   switching.
 - Retain the native AppKit/`NSTextView` editor with memory-budgeted Warm Tab
-  Pool (16 tabs / 128 MiB), 3-tier large-file engine (`EditorDocumentTier`:
+  Pool (16 views / 24 MiB raw UTF-8 across all windows), 3-tier large-file engine (`EditorDocumentTier`:
   standard / fast-native / Rust `memmap2`+`ropey`+`memchr` virtualized viewer),
   and single-pass syntax lexing; do not migrate the editor to Monaco or
   Electron.
@@ -316,6 +316,18 @@ gates pass:
      `./scripts/verify-official-plugins.sh`
    - `git diff --check`
 2. **Full timed test suites and benchmark baselines**
+   - **v14 Phase 2 working tree** (2026-12-14, based on `d72dc411`). All
+     13 gates and the Rust Core bridge passed. The six Rust suites passed
+     663 cases (608 Core, 6 Git host, 4 DB common, 31 DB sidecar, 6 DB MCP,
+     8 HTTP sidecar). Swift passed 1,962 cases across 235 suites and skipped
+     14 conditional cases. See `.artifacts/test-stability/phase2-full.json`
+     and `.artifacts/phase2/gates`. A quarantined module must reject activation
+     until its original resource scope drains. A queued LSP stop alone does
+     not release process ownership. Wait for the terminal event and destruction.
+     The dirty arm64 run in `.artifacts/phase2/e2e.json` measured 829.6 MiB
+     steady, 85.4% recovery, and zero background LSP or database workers
+     after idle. The 650 MiB target and two marginal budgets were missed.
+     The 65% reduction still needs a matched clean baseline.
    - **Rust workspace timed suites** passed **650/650** on 2026-12-14 at
      `00841105` with the Phase 0 working tree. Across all 6 crates,
      `run-rust-tests-with-timing.mjs` measured `macidea-core` 595,
@@ -349,7 +361,9 @@ gates pass:
      A diagnostic close with the Database workspace still visible triggered
      `AppModel.databaseFeature`'s precondition during SwiftUI teardown. The
      mixed workload switches back to the source editor with SQLite connected
-     before sampling. Closing a visible Database workspace remains an open defect.
+     before sampling. Phase 2 keeps the retired database model readable by outgoing SwiftUI
+     views. The native hosting regression closes the visible workspace after
+     stopping its module and verifies that no database work remains.
    - **macOS full Swift timed suite** passed on 2026-12-14 in the Phase 0
      working tree with `SDKROOT=MacOSX26.5.sdk`, `MACIDEA_SWIFT_BUILD_SYSTEM=native`
      and `-Xlinker -force_load -Xlinker "$RUST_LIB"`. Of 1,935 cases across

@@ -40,6 +40,8 @@ pub enum CoreCommand {
     WorkspaceRepositories,
     /// Builds or reuses the workspace search index (`workspace.searchIndex.warm`).
     WorkspaceSearchIndexWarm,
+    /// Set search cache focus, trim inactive resources, or read policy counters.
+    WorkspaceSearchIndexPolicy,
     /// Applies changed paths to the search index (`workspace.searchIndex.update`).
     WorkspaceSearchIndexUpdate,
     /// Drops a workspace's cached search index (`workspace.searchIndex.invalidate`).
@@ -296,6 +298,7 @@ impl CoreCommand {
             "core.ping" => Some(Self::Ping),
             "workspace.snapshot" => Some(Self::WorkspaceSnapshot),
             "workspace.repositories" => Some(Self::WorkspaceRepositories),
+            "workspace.searchIndex.policy" => Some(Self::WorkspaceSearchIndexPolicy),
             "workspace.searchIndex.warm" => Some(Self::WorkspaceSearchIndexWarm),
             "workspace.searchIndex.update" => Some(Self::WorkspaceSearchIndexUpdate),
             "workspace.searchIndex.invalidate" => Some(Self::WorkspaceSearchIndexInvalidate),

@@ -291,8 +291,16 @@ package final class LanguageToolingSessionManager: ObservableObject,
         for fileURL: URL,
         text: String,
         rootURL: URL,
-        changes: [LanguageServerDocumentChange] = []
+        changes: [LanguageServerDocumentChange] = [],
+        forceFullSync: Bool = false,
+        onComplete: LanguageServerSyncCompletion? = nil
     ) throws {
+        // Before handoff there is no session to report an unsupported provider,
+        // launch failure or missing synchronized snapshot to the caller.
+        var pending = onComplete
+        defer {
+            pending?(.failure(.init(code: "not_ready", message: "No synchronized language server document")))
+        }
         guard let descriptor = catalog.provider(for: fileURL) else {
             throw LanguageToolingSessionError.noProvider(fileExtension: fileURL.pathExtension.lowercased())
         }
@@ -310,11 +318,14 @@ package final class LanguageToolingSessionManager: ObservableObject,
             descriptor: descriptor
         )
         if let incremental = session as? LanguageServerRuntimeSession {
+            pending = nil
             try incremental.synchronize(
                 fileURL: fileURL,
                 text: text,
                 languageID: documentLanguageID,
-                changes: changes
+                changes: changes,
+                forceFullSync: forceFullSync,
+                onComplete: onComplete
             )
         } else {
             try session.synchronize(
@@ -322,6 +333,10 @@ package final class LanguageToolingSessionManager: ObservableObject,
                 text: text,
                 languageID: documentLanguageID
             )
+            if let snapshot = session.synchronizedDocumentSnapshot(for: fileURL) {
+                pending = nil
+                onComplete?(.success(.init(documentVersion: snapshot.version, changed: true)))
+            }
         }
     }
 
@@ -942,7 +957,7 @@ package final class LanguageToolingSessionManager: ObservableObject,
         }
         clearDiagnostics(providerID: providerID)
         languageServerSessionIdentities[providerID] = nil
-        languageServers.removeValue(forKey: providerID)?.stop()
+        retire(languageServers.removeValue(forKey: providerID), stop: true)
         languageServerRoots[providerID] = nil
         languageServerWorkspaceFingerprints[providerID] = nil
         languageServerFeatures[providerID] = nil
@@ -1536,7 +1551,9 @@ package final class LanguageToolingSessionManager: ObservableObject,
             sessionIdentity: sessionIdentity
         )
         extensionLifecycles[descriptor.id]?.value?.attach(
-            isRunning: { [weak created] in created?.isRunning ?? false },
+            isRunning: { [weak created] in
+                (created as? LanguageServerRuntimeSession)?.ownsBackend ?? created?.isRunning ?? false
+            },
             stop: { [weak self] in
                 self?.stopLanguageServer(providerID: descriptor.id)
             }
@@ -1600,7 +1617,25 @@ package final class LanguageToolingSessionManager: ObservableObject,
         languageServerFeatures[providerID] = nil
         languageServerInfos[providerID] = nil
         languageServerFeatureProviders[providerID] = nil
+        retire(session, stop: stop)
+    }
+
+    private var retiringPumps: [UUID: Task<Void, Never>] = [:]
+    package var isDrainingServers: Bool { !retiringPumps.isEmpty }
+
+    private func retire(_ session: (any LanguageServerSession)?, stop: Bool) {
         if stop { session?.stop() }
+        guard let native = session as? LanguageServerRuntimeSession, native.ownsBackend else { return }
+        let id = UUID()
+        retiringPumps[id] = Task { @MainActor [weak self] in
+            await native.waitForTeardown()
+            self?.retiringPumps[id] = nil
+        }
+    }
+
+    package func stopAllAndWait() async {
+        stopAll()
+        while let pending = retiringPumps.values.first { await pending.value }
     }
 
     package func stopAll() {
@@ -1633,7 +1668,7 @@ package final class LanguageToolingSessionManager: ObservableObject,
         )
     }
 
-    private func languageServerSession(for fileURL: URL) -> (any LanguageServerSession)? {
+    package func languageServerSession(for fileURL: URL) -> (any LanguageServerSession)? {
         guard let descriptor = catalog.provider(for: fileURL) else { return nil }
         return languageServers[descriptor.id]
     }

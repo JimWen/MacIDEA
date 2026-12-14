@@ -72,6 +72,7 @@ stable error code and a user-facing message:
 | `editor.compute_intraline_batch` | Compute multi-span UTF-16 intraline word change ranges for a batch of paired lines in one call |
 | `workspace.snapshot` | Enumerate visible workspace nodes and relative file paths. The additive boolean `hasJavaSourceFiles` covers the whole visible tree, including unopened directories |
 | `workspace.repositories` | Discover deterministic Git repository roots for an opened workspace |
+| `workspace.searchIndex.policy` | Optional `focusedRoot` (empty clears focus), `trim` for inactive indexes, `critical` also closes idle Git cursors. Returns `indexCacheBytes` and `evictedStrongReferences`. |
 | `workspace.search` | Search visible file names and UTF-8 text files |
 | `workspace.searchEverywhere` | Search visible file names, Java types/methods, and UTF-8 text files |
 | `workspace.replacePreview` | Return deterministic replacement lines and complete replacement text |
@@ -1231,13 +1232,17 @@ enumeration, revalidation, deletion, and error logging; Core performs no cache
 filesystem I/O. See `shared/fixtures/lsp/jdt-cache-retention-v1.json`.
 
 `lsp.syncDocument` accepts
-`{ sessionId, uri, languageId, text?, contentChanges?, textIsSnapshot? }`.
+`{ sessionId, uri, languageId, text?, contentChanges?, textIsSnapshot?, forceFullSync? }`.
 The first sync emits `didOpen` at version 1. Later syncs emit `didChange` with
 increasing versions. When the server advertised incremental `textDocumentSync`
 and `contentChanges` includes LSP ranges, the notification carries those
 range-based edits and does not require a full document `text` field. Otherwise
 the change is a full-text replacement. The response is
-`{ documentVersion, changed }`; submitting identical full text returns
+`{ documentVersion, changed, wireApplied }`. `forceFullSync` defaults to false.
+When true it bypasses deduplication and uses the full snapshot. `wireApplied`
+is true only after a document notification was sent. Deferred updates report
+version 1 and false. Legacy responses without this field decode as true.
+By default, submitting identical full text returns
 `changed: false`, preserves the version, and emits no LSP notification.
 
 `textIsSnapshot` defaults to `false` for compatibility with delta-only callers.

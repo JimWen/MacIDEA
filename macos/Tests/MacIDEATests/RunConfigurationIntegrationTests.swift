@@ -1837,7 +1837,7 @@ struct RunConfigurationIntegrationTests {
             return
         }
         #expect(failure.message?.contains("initialize failed") == true)
-        #expect(harness.core.destroyedSessionIDs.count == 1)
+        #expect(await Self.waitForMainActorCondition { harness.core.destroyedSessionIDs.count == 1 })
     }
 
     @Test
@@ -2489,8 +2489,9 @@ struct RunConfigurationIntegrationTests {
         manager.closeDocument(source)
         #expect(core.closeCalls.last?.fileURL == source.standardizedFileURL)
         manager.stopLanguageServer(providerID: "swift")
+        try #require(await Self.waitForMainActorCondition { !manager.isDrainingServers })
         #expect(core.stopCalls.count == 1)
-        #expect(await Self.waitForMainActorCondition { core.destroyedSessionIDs.count == 1 })
+        #expect(core.destroyedSessionIDs.count == 1)
     }
 
     @Test
@@ -4734,15 +4735,22 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
     private let providerID: String
     private let sessionID: String
     private var nextOperationNumber = 1
+    // The teardown worker and main-actor poller share this queue and the stop receipts.
+    private let lifecycleLock = NSLock()
+    private func appendEvent(_ event: LanguageServerRuntimeEvent) {
+        lifecycleLock.withLock { events.append(event) }
+    }
     private var events: [LanguageServerRuntimeEvent] = []
 
     private(set) var startCalls: [StartCall] = []
-    private(set) var stopCalls: [String] = []
+    private var stops: [String] = []
+    var stopCalls: [String] { lifecycleLock.withLock { stops } }
     private(set) var syncCalls: [SyncCall] = []
     private(set) var closeCalls: [FileCall] = []
     private(set) var requestCalls: [RequestCall] = []
     private(set) var cancelCalls: [CancelCall] = []
-    private(set) var destroyedSessionIDs: [String] = []
+    private var destroyed: [String] = []
+    var destroyedSessionIDs: [String] { lifecycleLock.withLock { destroyed } }
     var syncFailure: LanguageServerRuntimeFailure?
 
     init(providerID: String = "swift", sessionID: String? = nil) {
@@ -4791,7 +4799,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
     }
 
     func stopLanguageServer(sessionID: String) {
-        stopCalls.append(sessionID)
+        lifecycleLock.withLock { stops.append(sessionID) }
         enqueueEvent(type: "stateChanged", fields: ["state": "stopped"])
     }
 
@@ -4855,12 +4863,14 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
     }
 
     func pollLanguageServerEvents(sessionID _: String) -> [LanguageServerRuntimeEvent] {
-        defer { events.removeAll() }
-        return events
+        lifecycleLock.withLock {
+            defer { events.removeAll() }
+            return events
+        }
     }
 
     func destroyLanguageServer(sessionID: String) {
-        destroyedSessionIDs.append(sessionID)
+        lifecycleLock.withLock { destroyed.append(sessionID) }
     }
 
     func enqueueReady(
@@ -4868,13 +4878,13 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
         serverInfo: (name: String, version: String?)? = nil
     ) {
         if !capabilities.isEmpty {
-            events.append(LanguageServerRuntimeEvent(
+            appendEvent(LanguageServerRuntimeEvent(
                 type: "featuresChanged",
                 capabilities: capabilities
             ))
         }
         if let serverInfo {
-            events.append(LanguageServerRuntimeEvent(
+            appendEvent(LanguageServerRuntimeEvent(
                 type: "serverInfoChanged",
                 serverInfo: LanguageServerInfo(
                     name: serverInfo.name,
@@ -4882,7 +4892,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
                 )
             ))
         }
-        events.append(LanguageServerRuntimeEvent(type: "stateChanged", state: "ready"))
+        appendEvent(LanguageServerRuntimeEvent(type: "stateChanged", state: "ready"))
     }
 
     func enqueueFailure(
@@ -4891,7 +4901,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
         underlyingMessage: String? = nil,
         processExitCode: Int? = nil
     ) {
-        events.append(LanguageServerRuntimeEvent(
+        appendEvent(LanguageServerRuntimeEvent(
             type: "stateChanged",
             state: "failed",
             error: runtimeError(
@@ -4907,7 +4917,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
         guard let call = requestCalls.last(where: { $0.operation == operation }) else {
             preconditionFailure("No recorded request for \(operation.rawValue)")
         }
-        events.append(LanguageServerRuntimeEvent(
+        appendEvent(LanguageServerRuntimeEvent(
             type: "requestCompleted",
             operationID: call.operationID,
             result: Self.jsonValue(result)
@@ -4924,7 +4934,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
         guard let call = requestCalls.last(where: { $0.operation == operation }) else {
             preconditionFailure("No recorded request for \(operation.rawValue)")
         }
-        events.append(LanguageServerRuntimeEvent(
+        appendEvent(LanguageServerRuntimeEvent(
             type: "requestCompleted",
             operationID: call.operationID,
             error: runtimeError(
@@ -4937,7 +4947,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
     }
 
     func enqueueDiagnostics(for fileURL: URL, message: String) {
-        events.append(LanguageServerRuntimeEvent(
+        appendEvent(LanguageServerRuntimeEvent(
             type: "diagnostics",
             uri: fileURL.standardizedFileURL.absoluteString,
             diagnostics: [LanguageServerDiagnostic(
@@ -4954,7 +4964,7 @@ private final class TestLanguageServerRuntimeCore: LanguageServerRuntimeCore, @u
     }
 
     private func enqueueEvent(type: String, fields: [String: Any]) {
-        events.append(LanguageServerRuntimeEvent(
+        appendEvent(LanguageServerRuntimeEvent(
             type: type,
             state: fields["state"] as? String,
             operationID: fields["operationId"] as? String,

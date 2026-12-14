@@ -251,15 +251,17 @@ struct ModuleRuntimeConcurrencyTests {
         }
         try #require(await shutdownGate.waitForEntry(timeout: .seconds(2)))
 
-        // 3. Concurrently activate a brand-new generation while shutdown is suspended.
-        let freshInstance = try await runtime.activate(.languageIntelligence)
-        #expect(runtime.capability(.languageIntelligence) === freshCapability)
-        #expect(freshResource.isModuleResourceActive)
-
-        // 4. Resume and finish the older shutdown: it must NOT clear the fresh instance,
-        //    its capability, its resources, or its .active state.
+        // The old generation must drain before the next factory call.
+        let retry = Task { @MainActor in
+            _ = try await runtime.activate(.languageIntelligence)
+        }
+        defer { retry.cancel() }
+        #expect(counter.creations[.languageIntelligence] == 1)
+        #expect(runtime.capability(.languageIntelligence) == nil)
         shutdownGate.release()
         try await shutdownTask.value
+        try await retry.value
+        let freshInstance = try await runtime.activate(.languageIntelligence)
 
         #expect(counter.creations[.languageIntelligence] == 2)
         #expect(counter.shutdowns[.languageIntelligence] == 1)
@@ -274,7 +276,7 @@ struct ModuleRuntimeConcurrencyTests {
     }
 
     @Test
-    func failedShutdownResourceRemainsOwnedAfterConcurrentFreshActivation() async throws {
+    func failedShutdownResourceRemainsOwnedUntilRetryBeforeFreshActivation() async throws {
         let shutdownGate = ActivationTestGate()
         let counter = ActivationCallCounter()
         let runtime = ModuleRuntime()
@@ -319,11 +321,8 @@ struct ModuleRuntimeConcurrencyTests {
         }
         try #require(await shutdownGate.waitForEntry(timeout: .seconds(2)))
 
-        // Fresh generation activates while shutdown is suspended.
-        _ = try await runtime.activate(.languageIntelligence)
-
-        // Release shutdown: stickyResource refuses its first stop, so shutdown throws
-        // activeResourcesRemain and must transfer stickyResource into the current scope.
+        #expect(counter.creations[.languageIntelligence] == 1)
+        // A refused stop must remain visible and prevent any fresh activation.
         shutdownGate.release()
         await #expect(throws: ModuleRuntimeError.activeResourcesRemain(
             module: .languageIntelligence,
@@ -332,13 +331,169 @@ struct ModuleRuntimeConcurrencyTests {
             try await shutdownTask.value
         }
 
-        // Subsequent shutdown must retry and stop BOTH stickyResource and freshResource.
+        #expect(try runtime.snapshot(for: .languageIntelligence).isQuarantined)
+        await #expect(throws: ModuleRuntimeError.moduleQuarantined(.languageIntelligence)) {
+            _ = try await runtime.activate(.languageIntelligence)
+        }
+        try await runtime.shutdown(.languageIntelligence)
+        _ = try await runtime.activate(.languageIntelligence)
         try await runtime.shutdown(.languageIntelligence)
         #expect(!stickyResource.isModuleResourceActive)
         #expect(stickyResource.stopCount == 2)
         #expect(!freshResource.isModuleResourceActive)
         #expect(freshResource.stopCount == 1)
     }
+    @Test(arguments: [0, 1, 2])
+    func phase2ActivationTimeoutQuarantinesUntilDrain(phase: Int) async throws {
+        let gate = ActivationTestGate()
+        let drained = ActivationTestGate()
+        var forced = 0
+        let runtime = ModuleRuntime(teardownTimeout: .milliseconds(60), terminateProcesses: { _ in forced += 1 })
+        let module = Phase2GatedModule(gate: gate, phase: phase)
+        try runtime.register(ModuleFactory(manifest: module.manifest) { module })
+        try await runtime.activate(.search)
+        let token = runtime.observeEvents { event in
+            if event.name == "module.shutdown" { Task { await drained.enterAndWait() } }
+        }
+        let sleep = Task { @MainActor in try await runtime.sleep(.search) }
+        defer { gate.release(); drained.release(); sleep.cancel(); runtime.removeEventObserver(token) }
+        try #require(await gate.waitForEntry(timeout: .seconds(1)))
+        #expect(try !runtime.snapshot(for: .search).isInstantiated)
+        await #expect(throws: ModuleRuntimeError.moduleQuarantined(.search)) {
+            _ = try await runtime.activate(.search)
+        }
+        #expect(try runtime.snapshot(for: .search).isQuarantined)
+        #expect(module.activations == 1)
+        #expect(forced == 1)
+        gate.release()
+        _ = await sleep.result
+        try #require(await drained.waitForEntry(timeout: .seconds(1)))
+        #expect(try !runtime.snapshot(for: .search).isQuarantined)
+        #expect(module.stops == 1)
+        #expect(module.shutdowns == 1)
+        #expect(!module.overlap)
+        try await runtime.activate(.search)
+        #expect(module.activations == 2)
+        try await runtime.shutdown(.search)
+    }
+
+    @Test(arguments: [false, true])
+    func phase2DeclinedSleepRestoresOnlyWithoutShutdown(upgrade: Bool) async throws {
+        let gate = ActivationTestGate()
+        let module = Phase2GatedModule(gate: gate, phase: 0)
+        module.decline = true
+        let runtime = ModuleRuntime()
+        try runtime.register(ModuleFactory(manifest: module.manifest) { module })
+        try await runtime.activate(.search)
+        let sleep = Task { @MainActor in try await runtime.sleep(.search) }
+        defer { gate.release(); sleep.cancel() }
+        try #require(await gate.waitForEntry(timeout: .seconds(1)))
+        if upgrade {
+            let close = Task { @MainActor in await runtime.shutdownAll() }
+            defer { close.cancel() }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while !runtime.isShuttingDownAll && ContinuousClock.now < deadline { await Task.yield() }
+            try #require(runtime.isShuttingDownAll)
+            gate.release()
+            try await sleep.value
+            await close.value
+            #expect(try !runtime.snapshot(for: .search).isInstantiated)
+        } else {
+            gate.release()
+            await #expect(throws: CancellationError.self) { try await sleep.value }
+            #expect(try runtime.snapshot(for: .search).isInstantiated)
+            #expect(module.shutdowns == 0 && module.stops == 0)
+            await runtime.shutdownAll()
+        }
+        #expect(module.stops == 1 && module.shutdowns == 1)
+    }
+
+    @Test
+    func phase2SealedScopeDrainsLateRegistrationOnce() async throws {
+        let scope = ModuleResourceScope(moduleID: .search)
+        let gate = ActivationTestGate()
+        let resource = Phase2GatedModule(gate: gate, phase: 2)
+        scope.seal()
+        scope.register(resource)
+        scope.register(resource)
+        defer { gate.release() }
+        try #require(await gate.waitForEntry(timeout: .seconds(1)))
+        gate.release()
+        await scope.stopAllResources(timeoutPerResource: .seconds(1))
+        #expect(scope.activeResourceCount == 0)
+        #expect(resource.stops == 1)
+    }
+
+    @Test
+    func phase2CoordinatorJoinAndGlobalShutdownGate() async throws {
+        let gate = ActivationTestGate()
+        let module = Phase2GatedModule(gate: gate, phase: 1)
+        let runtime = ModuleRuntime()
+        try runtime.register(ModuleFactory(manifest: module.manifest) { module })
+        try await runtime.activate(.search)
+        let coordinator = ModuleLifecycleCoordinator(runtime: runtime, evaluationInterval: .milliseconds(1))
+        coordinator.idleIntervalOverride = 0
+        coordinator.start()
+        let lease = try #require(runtime.acquireLease(for: .search, reason: "transaction"))
+        coordinator.setFocused(false)
+        await coordinator.evaluate()
+        #expect(try runtime.snapshot(for: .search).isInstantiated)
+        lease.release()
+        defer { gate.release(); coordinator.stop() }
+        try #require(await gate.waitForEntry(timeout: .seconds(1)))
+        #expect(await coordinator.stopAndJoin(timeout: .milliseconds(20)) == false)
+        let shutdown = Task { @MainActor in await runtime.shutdownAll() }
+        defer { shutdown.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while !runtime.isShuttingDownAll && ContinuousClock.now < deadline { await Task.yield() }
+        try #require(runtime.isShuttingDownAll)
+        await #expect(throws: ModuleRuntimeError.runtimeShuttingDown) { try await runtime.sleep(.search) }
+        await #expect(throws: ModuleRuntimeError.runtimeShuttingDown) { _ = try await runtime.activate(.workspace) }
+        gate.release()
+        await shutdown.value
+        #expect(await coordinator.stopAndJoin())
+        #expect(module.shutdowns == 1 && module.stops == 1)
+        #expect(!module.overlap)
+    }
+}
+
+@MainActor
+private final class Phase2GatedModule: MacIDEAModule, ModuleResource {
+    let manifest = ModuleManifest(id: .search, displayName: "Search", scope: .workspace,
+                                  sleepPolicy: .whenIdle(afterSeconds: 300))
+    let gate: ActivationTestGate
+    let phase: Int
+    var activations = 0
+    var stops = 0
+    var shutdowns = 0
+    var sleeping = false
+    var overlap = false
+    var isModuleResourceActive = true
+    let moduleResourceKind = "phase2"
+    init(gate: ActivationTestGate, phase: Int) { self.gate = gate; self.phase = phase }
+    func activate(context: ModuleContext) async throws {
+        activations += 1
+        isModuleResourceActive = true
+        context.resources.register(self)
+    }
+    var decline = false
+    func prepareForSleep() async throws {
+        if phase == 0 { await gate.enterAndWait() }
+        if decline { throw CancellationError() }
+    }
+    func sleep() async {
+        sleeping = true
+        if phase == 1 { await gate.enterAndWait() }
+        sleeping = false
+    }
+    func shutdown() async { overlap = sleeping; shutdowns += 1 }
+    func stopModuleResource() async {
+        stops += 1
+        if phase == 2 { await gate.enterAndWait() }
+        isModuleResourceActive = false
+    }
+    func exportedCapabilities() -> [ModuleCapabilityID: AnyObject] { [:] }
+
 }
 
 private final class DummyCapabilityObject: NSObject {}

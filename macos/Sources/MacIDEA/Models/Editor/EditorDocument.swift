@@ -91,6 +91,15 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         }
     }
     @Published private(set) var savedText: String
+    var tracksIncrementalLanguageServerDelta: Bool = true {
+        didSet {
+            if !tracksIncrementalLanguageServerDelta, pendingLanguageServerBaseText != nil {
+                pendingLanguageServerBaseText = nil
+                requiresFullLanguageServerResync = true
+            }
+        }
+    }
+    var requiresFullLanguageServerResync: Bool = false
     private var pendingLanguageServerBaseText: String?
     private(set) var nativeHistoryGeneration: UInt64 = 0
     /// Monotonic counter incremented whenever `storedText` mutates so `CodeEditorView`
@@ -262,7 +271,11 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
             offset > 0 && offset < source.length && (0xDC00...0xDFFF).contains(source.character(at: offset))
         }
         guard !splitsSurrogate(replacedRange.location), !splitsSurrogate(NSMaxRange(replacedRange)) else { return false }
-        if pendingLanguageServerBaseText == nil { pendingLanguageServerBaseText = storedText }
+        if !tracksIncrementalLanguageServerDelta {
+            requiresFullLanguageServerResync = true
+        } else if !requiresFullLanguageServerResync, pendingLanguageServerBaseText == nil {
+            pendingLanguageServerBaseText = storedText
+        }
         let nextText = source.replacingCharacters(in: replacedRange, with: replacement)
         applyLiveEditorSnapshot(nextText, counts: lineEndingCounts.replacing(replacedRange, in: source, with: replacement))
         return true

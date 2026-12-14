@@ -126,7 +126,7 @@ extension AppModel {
         case .document(let id):
             if let document = openDocuments.first(where: { $0.id == id }) {
                 selectEditorDocument(document)
-            }
+            } else if let url = deferredTabs[id] { openFile(url) }
         case .media(let id):
             if let media = openMediaDocuments.first(where: { $0.id == id }) {
                 selectMediaDocument(media)

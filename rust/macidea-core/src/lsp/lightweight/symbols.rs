@@ -146,6 +146,7 @@ struct ResolvedSymbol {
     utf16_column: usize,
     signature: String,
     doc_comment: Option<String>,
+    from_disk: bool,
     rank: u8,
 }
 
@@ -305,7 +306,10 @@ pub fn builtin_completions(
                         if !same_lang {
                             continue;
                         }
-                        let kind = completion_kind_for_symbol(&symbol.kind, &symbol.signature);
+                        let kind = completion_kind_for_symbol(
+                            symbol.kind.as_wire_str(),
+                            &symbol.signature,
+                        );
                         let detail = format!("{}  ({})", symbol.signature, rel_path);
                         consider(symbol.name.clone(), kind, detail, 3, symbol.line as i64);
                     }
@@ -369,8 +373,8 @@ pub fn builtin_hover(request: BuiltinRequest) -> Result<BuiltinHoverResponse, Co
         let fence = markdown_fence_for_path(&best.file_path);
         let mut sections = Vec::new();
         sections.push(format!("```{fence}\n{}\n```", best.signature));
-        if let Some(doc) = &best.doc_comment {
-            sections.push(doc.clone());
+        if let Some(doc) = best.documentation() {
+            sections.push(doc);
         }
         let location_label = best
             .display_path
@@ -449,12 +453,13 @@ pub fn builtin_signature_help(
     let mut signatures = Vec::new();
     let mut seen_labels = HashSet::new();
     for symbol in declarations {
-        let Some(parsed) = parse_callable_signature(&symbol) else {
+        let Some(mut parsed) = parse_callable_signature(&symbol) else {
             continue;
         };
         if !seen_labels.insert(parsed.label.clone()) {
             continue;
         }
+        parsed.documentation = symbol.documentation();
         signatures.push(parsed);
         if signatures.len() >= MAX_SIGNATURE_CANDIDATES {
             break;
@@ -700,6 +705,7 @@ fn resolve_declarations(
                 utf16_column: symbol.utf16_column,
                 signature: symbol.signature,
                 doc_comment: symbol.doc_comment,
+                from_disk: false,
                 rank,
             });
         }
@@ -731,6 +737,7 @@ fn resolve_declarations(
                         utf16_column: symbol.utf16_column,
                         signature: symbol.signature,
                         doc_comment: symbol.doc_comment,
+                        from_disk: false,
                         rank,
                     });
                 }
@@ -770,7 +777,8 @@ fn resolve_declarations(
                         line: symbol.line,
                         utf16_column: symbol.utf16_column,
                         signature: symbol.signature.clone(),
-                        doc_comment: symbol.doc_comment.clone(),
+                        doc_comment: None,
+                        from_disk: true,
                         rank,
                     });
                 }
@@ -963,6 +971,18 @@ fn strip_trailing_balanced(text: &str, open: char, close: char) -> Option<&str> 
     None
 }
 
+impl ResolvedSymbol {
+    // Read only selected hover/signature candidates, outside the index guard. An
+    // open buffer without a comment must not inherit its old comment from disk.
+    fn documentation(&self) -> Option<String> {
+        if self.from_disk {
+            crate::project::disk_documentation(Path::new(&self.file_path), self.line)
+        } else {
+            self.doc_comment.clone()
+        }
+    }
+}
+
 fn parse_callable_signature(symbol: &ResolvedSymbol) -> Option<LspSignatureInformationResponse> {
     let sig = symbol.signature.trim().trim_end_matches('{').trim();
     // Anchor search after `symbol.name` so Go receiver `(s *Svc)` is skipped.
@@ -1025,7 +1045,7 @@ fn parse_callable_signature(symbol: &ResolvedSymbol) -> Option<LspSignatureInfor
 
     Some(LspSignatureInformationResponse {
         label: sig.to_string(),
-        documentation: symbol.doc_comment.clone(),
+        documentation: None,
         parameters,
         active_parameter: None,
     })

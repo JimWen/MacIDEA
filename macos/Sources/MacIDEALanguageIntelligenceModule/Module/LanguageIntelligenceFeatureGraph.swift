@@ -17,7 +17,7 @@ package final class LanguageIntelligenceFeatureGraph: NSObject, LanguageIntellig
         self.tools = tools
     }
 
-    package var isActive: Bool { !sessions.activeLanguageServerIDs.isEmpty }
+    package var isActive: Bool { sessions.isDrainingServers || !sessions.activeLanguageServerIDs.isEmpty }
     package var hasActiveLanguageServers: Bool { isActive }
 
     package func activate(context: ModuleContext) {
@@ -79,13 +79,8 @@ package final class LanguageIntelligenceFeatureGraph: NSObject, LanguageIntellig
         }
     }
 
-    package func prepareForSleep() async throws {
-        guard !isActive else {
-            throw LanguageIntelligenceSleepError.activeServers(
-                "Language servers are still active and cannot be put to sleep."
-            )
-        }
-    }
+    // An idle server is a reclaimable resource. Active edits are protected by module leases.
+    package func prepareForSleep() async throws {}
 
     package func stop() async {
         catalogObservation = nil
@@ -98,17 +93,7 @@ package final class LanguageIntelligenceFeatureGraph: NSObject, LanguageIntellig
         discoveryTasks.removeAll()
         discoveryDescriptors.removeAll()
         for task in tasks { await task.value }
-        sessions.stopAll()
+        await sessions.stopAllAndWait()
         sessions.clearDiagnostics()
-    }
-}
-
-private enum LanguageIntelligenceSleepError: LocalizedError {
-    case activeServers(String)
-
-    var errorDescription: String? {
-        switch self {
-        case .activeServers(let message): message
-        }
     }
 }

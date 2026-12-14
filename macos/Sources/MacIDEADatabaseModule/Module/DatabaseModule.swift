@@ -45,12 +45,14 @@ public final class DatabaseModule: MacIDEAModule {
             recoveryStore: recoveryStore,
             fileStorage: fileStorage
         )
+        feature.moduleLeases = context.leases
         context.resources.register(DatabaseFeatureResource(feature: feature))
         capability = DatabaseModuleCapability(feature: feature)
     }
 
     public func prepareForSleep() async throws {
-        guard capability?.feature.hasActiveModuleWork != true else { throw DatabaseModuleSleepError.activeWork }
+        guard capability?.feature.hasActiveModuleWork != true,
+              capability?.feature.hasConnectedTunnel != true else { throw DatabaseModuleSleepError.activeWork }
     }
 
     public func sleep() async { await releaseFeature() }

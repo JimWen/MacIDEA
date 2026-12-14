@@ -62,7 +62,7 @@ struct DocumentPreviewPanes<Editor: View>: View {
         SourcePreviewSplitView(
             editor: editor(sync, mode != .preview),
             preview: ZStack {
-                if let markdown {
+                if let markdown, !model.suppressIdlePreviews {
                     MarkdownPreviewView(
                         document: markdown,
                         workspaceURL: model.workspaceURL,
@@ -74,7 +74,7 @@ struct DocumentPreviewPanes<Editor: View>: View {
                     .allowsHitTesting(showMarkdown)
                     .accessibilityHidden(!showMarkdown)
                 }
-                if mode != .editor {
+                if mode != .editor && !model.suppressIdlePreviews {
                     switch kind {
                     case .html: HTMLPreviewView(document: document, onClosePreview: closePreview)
                     case .svg: SVGPreviewView(document: document, onClosePreview: closePreview)

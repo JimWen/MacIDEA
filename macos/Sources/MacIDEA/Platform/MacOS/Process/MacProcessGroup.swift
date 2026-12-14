@@ -93,3 +93,21 @@ final class MacProcessGroup: MacProcessGroupControlling, @unchecked Sendable {
         return true
     }
 }
+
+/// Capture incarnation at registration, never reconstruct ownership from a stale PID.
+enum MacProcessIdentity {
+    static func capture(_ pid: Int32) -> ManagedProcessRegistry.Termination? {
+        let backend = MacNativeProcessGroupBackend()
+        guard pid > 1, let original = backend.member(pid) else { return nil }
+        return {
+            guard backend.member(pid) == original else { return }
+            if original.groupID == pid {
+                let group = MacProcessGroup(processGroupID: pid)
+                group.prepareForRootReap()
+                _ = group.terminateAndWait()
+            } else {
+                backend.signal(SIGKILL, to: original)
+            }
+        }
+    }
+}

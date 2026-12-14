@@ -977,6 +977,20 @@ fn take_history_session(
     Ok(Some((session, HistorySessionLease::new())))
 }
 
+/// Checked-out cursors are absent from the map. Reap only parked readers outside the lock.
+pub(crate) fn trim_idle_history() {
+    let Some(sessions) = HISTORY_SESSIONS.get() else {
+        return;
+    };
+    let parked = sessions
+        .lock()
+        .ok()
+        .map(|mut registry| std::mem::take(&mut registry.sessions));
+    for (_, session) in parked.unwrap_or_default() {
+        session.stop();
+    }
+}
+
 fn cleanup_expired_history_sessions() {
     let expired = history_sessions().lock().ok().map(|mut registry| {
         take_expired_history_sessions(&mut registry, Instant::now(), HISTORY_CURSOR_IDLE_TTL)

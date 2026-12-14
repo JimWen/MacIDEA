@@ -131,6 +131,7 @@ public extension ModuleEvent {
 public protocol ModuleResource: AnyObject {
     var moduleResourceKind: String { get }
     var isModuleResourceActive: Bool { get }
+    /// Suspend for native teardown. Never block the main actor on child exit, pipes or streams.
     func stopModuleResource() async
 }
 
@@ -260,6 +261,8 @@ public struct ModuleFactory {
 }
 
 public enum ModuleRuntimeError: Error, Equatable, LocalizedError, Sendable {
+    case runtimeShuttingDown
+    case teardownInProgress(ModuleID)
     case duplicateModule(ModuleID)
     case unknownModule(ModuleID)
     case dependencyCycle([ModuleID])
@@ -281,6 +284,8 @@ public enum ModuleRuntimeError: Error, Equatable, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        case .runtimeShuttingDown: "Module runtime is shutting down."
+        case .teardownInProgress(let id): "Module \(id) is stopping."
         case .duplicateModule(let id): "Module \(id) is already registered."
         case .unknownModule(let id): "Module \(id) is not registered."
         case .dependencyCycle(let ids): "Module dependency cycle: \(ids.map(\.rawValue).joined(separator: " -> "))."

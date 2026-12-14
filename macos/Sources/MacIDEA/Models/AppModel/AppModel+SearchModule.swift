@@ -7,6 +7,7 @@ extension AppModel {
     var searchFeatureIfActive: SearchFeatureModel? { searchCapability?.feature }
 
     func activateSearchModule() async -> SearchFeatureModel? {
+        await awaitModuleRuntimeShutdown()
         if let feature = searchFeatureIfActive { return feature }
         do {
             let value = try await services.moduleRuntime.activateCapability(.searchWorkspace)

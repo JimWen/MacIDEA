@@ -162,10 +162,11 @@ struct GoProjectToolsTests {
             await #expect(throws: expectedError) {
                 try await runtime.setEnabled(false, for: moduleID)
             }
-            // The first attempt reuses the failed instance. Its failure then
-            // discards that instance while leaving the scope's owner retained.
+            // A failed resource stop retains its original owner. Only a successful
+            // shutdown retry can release quarantine and allow a new activation.
             for _ in 0..<2 {
-                await #expect(throws: expectedError) {
+                #expect(try runtime.snapshot(for: moduleID).isQuarantined)
+                await #expect(throws: ModuleRuntimeError.moduleQuarantined(moduleID)) {
                     _ = try await runtime.activate(moduleID)
                 }
                 #expect(try runtime.snapshot(for: moduleID).activity.activeResourceCount == 1)

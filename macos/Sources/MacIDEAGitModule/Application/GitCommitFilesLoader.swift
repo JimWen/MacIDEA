@@ -66,6 +66,11 @@ final class GitCommitFilesLoader {
         self.physicalLoadLimit = max(1, physicalLoadLimit)
     }
 
+    func clearCache() {
+        cache.removeAll()
+        cacheRecency.removeAll()
+    }
+
     var hasActiveWork: Bool {
         !activeRequests.isEmpty
             || pendingSelectedRequest != nil

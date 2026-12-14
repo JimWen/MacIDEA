@@ -1133,6 +1133,7 @@ struct CodeEditorView: NSViewRepresentable {
     var previewLine: Int? = nil
     var markdownScrollPosition: MarkdownPreviewScrollChannel? = nil
     let viewportStore: EditorViewportStore
+    var warmPool: WarmEditorTabs? = nil
 
     // Preview commands must not target the workbench's active document.
     private var languageFeatures: LanguageServerFeatureSet {
@@ -1164,9 +1165,16 @@ struct CodeEditorView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: EditorContainerView, coordinator: Coordinator) {
         coordinator.teardown(container: nsView)
+        coordinator.warmDisposal?()
+        coordinator.warmDisposal = nil
     }
 
     func makeNSView(context: Context) -> EditorContainerView {
+        if let warmPool {
+            let id = document.id
+            warmPool.mountedEditor(id)
+            context.coordinator.warmDisposal = { warmPool.dismantledEditor(id) }
+        }
         let isDark = colorScheme == .dark
         let resolvedTheme = MacIDEATheme.resolvedUITheme(isDark: isDark)
         let palette = CodeEditorPalette(
@@ -1801,6 +1809,7 @@ struct CodeEditorView: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
+        var warmDisposal: (@MainActor () -> Void)?
         weak var document: EditorDocument?
         weak var model: AppModel?
         weak var chrome: EditorChromeModel?

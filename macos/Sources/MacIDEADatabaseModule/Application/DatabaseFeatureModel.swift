@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import MacIDEAModuleAPI
 
 private struct DatabaseSQLBatchError: LocalizedError {
     package let statementIndex: Int
@@ -28,7 +29,7 @@ package enum DatabaseConnectionStatus: Equatable, Sendable {
 
 @MainActor
 package final class DatabaseFeatureModel: ObservableObject {
-    @Published package private(set) var profiles: [DatabaseProfile]
+    @Published package private(set) var profiles: [DatabaseProfile] { didSet { updateModuleLease() } }
     @Published package private(set) var folders: [DatabaseConnectionFolder]
     @Published package var selectedProfileID: UUID?
     @Published package private(set) var tables: [String] = []
@@ -51,13 +52,13 @@ package final class DatabaseFeatureModel: ObservableObject {
     @Published package private(set) var auditEntries: [DatabaseAuditEntry]
     @Published package private(set) var executionEvents: [DatabaseExecutionEvent]
     @Published package private(set) var backupSchedules: [DatabaseBackupSchedule]
-    @Published package private(set) var sqlTabs: [DatabaseSQLTab]
+    @Published package private(set) var sqlTabs: [DatabaseSQLTab] { didSet { updateModuleLease() } }
     @Published package var selectedSQLTabID: UUID?
     @Published package var workspaceSection: DatabaseWorkspaceSection = .data
     @Published package private(set) var sqlHistory: [DatabaseSQLHistoryEntry]
-    @Published package private(set) var connectionStatuses: [UUID: DatabaseConnectionStatus] = [:]
-    @Published package private(set) var isLoading = false
-    @Published package private(set) var backupProgress: Double?
+    @Published package private(set) var connectionStatuses: [UUID: DatabaseConnectionStatus] = [:] { didSet { updateModuleLease() } }
+    @Published package private(set) var isLoading = false { didSet { updateModuleLease() } }
+    @Published package private(set) var backupProgress: Double? { didSet { updateModuleLease() } }
     @Published package var errorMessage: String?
     @Published package private(set) var redisKeys: [RedisKeySummary] = []
     @Published package private(set) var redisNextCursor = "0"
@@ -75,7 +76,7 @@ package final class DatabaseFeatureModel: ObservableObject {
     private let recoveryStore: any DatabaseRecoveryStoring
     private let fileStorage: any DatabaseFileStorage
     private var backupTimer: Timer?
-    private var scheduledBackupTasks: [UUID: Task<Void, Never>] = [:]
+    private var scheduledBackupTasks: [UUID: Task<Void, Never>] = [:] { didSet { updateModuleLease() } }
     private var profileGeneration: UInt64 = 0
     private var tableListRequestID: UUID?
     private var databaseListRequestID: UUID?
@@ -119,6 +120,26 @@ package final class DatabaseFeatureModel: ObservableObject {
         refreshBackupTimer()
     }
 
+    weak var moduleLeases: (any ModuleLeaseManaging)? {
+        didSet { updateModuleLease() }
+    }
+    private var operationLease: ModuleLease?
+
+    private func updateModuleLease() {
+        if moduleLeases != nil && (hasActiveModuleWork || hasConnectedTunnel) {
+            if operationLease == nil {
+                operationLease = moduleLeases?.acquireLease(reason: "Database operation or SSH tunnel")
+            }
+        } else {
+            operationLease?.release()
+            operationLease = nil
+        }
+    }
+
+    package var hasConnectedTunnel: Bool {
+        profiles.contains { !$0.sshHost.isEmpty && connectionStatus(for: $0) == .connected }
+    }
+
     package var hasActiveModuleWork: Bool {
         isLoading
             || sqlTabs.contains(where: { $0.isRunning })
@@ -146,6 +167,7 @@ package final class DatabaseFeatureModel: ObservableObject {
     }
 
     private func resetLocalStateForRelease() {
+        moduleLeases = nil
         backupTimer?.invalidate()
         backupTimer = nil
         profileGeneration &+= 1

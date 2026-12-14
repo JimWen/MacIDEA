@@ -1,11 +1,20 @@
 import Combine
 import Foundation
 import MacIDEACoreContracts
+import MacIDEAModuleAPI
 
 @MainActor
 public final class TerminalSession: ObservableObject, Identifiable {
     public let id = UUID()
-    @Published public private(set) var isRunning = false
+    weak var moduleLeases: (any ModuleLeaseManaging)?
+    private var runningLease: ModuleLease?
+    @Published public private(set) var isRunning = false {
+        didSet {
+            guard oldValue != isRunning else { return }
+            runningLease?.release()
+            runningLease = isRunning ? moduleLeases?.acquireLease(reason: "Running terminal") : nil
+        }
+    }
     @Published public private(set) var isReady = false
     @Published public private(set) var isManagedProcess = false
     @Published public private(set) var launchError: String?

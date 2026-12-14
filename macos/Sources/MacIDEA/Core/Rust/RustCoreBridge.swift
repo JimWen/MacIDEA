@@ -9,7 +9,7 @@ import MacIDEARustCore
 /// The JSON request/response shape is also the contract that the future
 /// Windows Qt binding will consume. The bridge stays synchronous at this
 /// layer; callers move filesystem and Git work off the main actor.
-struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
+struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore, FullSnapshotLanguageServerRuntimeCore {
     var gitPreferences: GitExecutionPreferences? = nil
     var gitExecutionJournal: GitExecutionJournal? = nil
 
@@ -1599,6 +1599,7 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
         let text: String
         let contentChanges: [Change]
         let textIsSnapshot = true
+        let forceFullSync: Bool
     }
 
     private struct LspWorkspaceFilesChangedRequest: Encodable {
@@ -1614,6 +1615,16 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
     struct LspSyncDocumentPayload: Decodable, Sendable {
         let documentVersion: Int
         let changed: Bool
+        let wireApplied: Bool
+
+        private enum CodingKeys: String, CodingKey { case documentVersion, changed, wireApplied }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            documentVersion = try container.decode(Int.self, forKey: .documentVersion)
+            changed = try container.decode(Bool.self, forKey: .changed)
+            wireApplied = try container.decodeIfPresent(Bool.self, forKey: .wireApplied) ?? true
+        }
     }
 
     private struct JavaNavigationMarkersRequest: Encodable {
@@ -1996,6 +2007,22 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
                 hiddenFilePatterns: hiddenFilePatterns
             )
         )
+    }
+
+    struct IndexCacheStats: Decodable, Sendable {
+        let indexCacheBytes: Int
+        let evictedStrongReferences: Int
+    }
+
+    func indexPolicy(focusedRoot: String? = nil, trim: Bool = false, critical: Bool = false)
+        -> Result<IndexCacheStats, CoreCallError> {
+        struct Policy: Encodable {
+            let focusedRoot: String?
+            let trim: Bool
+            let critical: Bool
+        }
+        return executeResult(command: "workspace.searchIndex.policy",
+            payload: Policy(focusedRoot: focusedRoot, trim: trim, critical: critical))
     }
 
     func warmSearchIndex(
@@ -3209,7 +3236,8 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
         fileURL: URL,
         languageID: String,
         text: String,
-        changes: [LanguageServerDocumentChange] = []
+        changes: [LanguageServerDocumentChange] = [],
+        forceFullSync: Bool = false
     ) -> Result<LspSyncDocumentPayload, CoreCallError> {
         executeResult(
             command: "lsp.syncDocument",
@@ -3234,7 +3262,8 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
                         ),
                         text: change.text
                     )
-                }
+                },
+                forceFullSync: forceFullSync
             )
         )
     }
@@ -3246,16 +3275,25 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
         text: String,
         changes: [LanguageServerDocumentChange]
     ) -> Result<LanguageServerDocumentSync, LanguageServerRuntimeFailure> {
+        syncLanguageServerDocument(sessionID: sessionID, fileURL: fileURL, languageID: languageID,
+                                   text: text, changes: changes, forceFullSync: false)
+    }
+
+    func syncLanguageServerDocument(
+        sessionID: String, fileURL: URL, languageID: String, text: String,
+        changes: [LanguageServerDocumentChange], forceFullSync: Bool
+    ) -> Result<LanguageServerDocumentSync, LanguageServerRuntimeFailure> {
         lspSyncDocument(
             sessionID: sessionID,
             fileURL: fileURL,
             languageID: languageID,
             text: text,
-            changes: changes
+            changes: changes,
+            forceFullSync: forceFullSync
         ).map {
             LanguageServerDocumentSync(
                 documentVersion: $0.documentVersion,
-                changed: $0.changed
+                changed: $0.changed, wireApplied: $0.wireApplied
             )
         }.mapError { error in
             LanguageServerRuntimeFailure(

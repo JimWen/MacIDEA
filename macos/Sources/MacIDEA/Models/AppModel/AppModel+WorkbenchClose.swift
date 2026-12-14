@@ -43,6 +43,7 @@ extension AppModel {
         guard let item = editorTabItems.last else { return false }
         switch item {
         case .document(let documentID):
+            if deferredTabs[documentID] != nil { closeDeferredTab(documentID); return true }
             guard let document = openDocuments.first(where: { $0.id == documentID }) else {
                 editorTabOrderFeature.remove(item)
                 return true

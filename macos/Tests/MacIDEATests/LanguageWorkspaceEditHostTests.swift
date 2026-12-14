@@ -343,6 +343,27 @@ struct LanguageWorkspaceEditHostTests {
     }
 
     @Test
+    func phase2ReadyAfterIdleReplaysAllLoadedProviderTabs() async throws {
+        try await withFixture { fixture in
+            let model = fixture.model
+            let sibling = fixture.root.appendingPathComponent("helper.go")
+            try "second".write(to: sibling, atomically: true, encoding: .utf8)
+            await model.documentFeature.openFileAsync(sibling, isReadOnly: false, displayPath: nil, activateWhenReady: false)
+            model.setSessionLanguageIntelligenceMode(.lsp)
+            model.setProjectSessionActive(false)
+            try await fixture.runtime.sleep(.languageIntelligence)
+            #expect(!fixture.session.isRunning)
+            let capability = try #require(await fixture.runtime.activateCapability(.languageIntelligence) as? LanguageIntelligenceCapability)
+            model.bindLanguageIntelligenceCapability(capability)
+            try fixture.manager.synchronizeLanguageServer(for: fixture.document.url, text: "old", rootURL: fixture.root)
+            fixture.session.snapshots.removeAll()
+            fixture.session.onStateChange?(.ready)
+            #expect(fixture.session.synchronizedDocumentSnapshot(for: sibling)?.sourceText == "second")
+            #expect(fixture.session.synchronizedDocumentSnapshot(for: fixture.document.url)?.sourceText == "old")
+        }
+    }
+
+    @Test
     func renameSynchronizesUnsynchronizedRestoredSiblingTabBeforePlanning() async throws {
         try await withFixture { fixture in
             let siblingURL = fixture.root.appendingPathComponent("helper.go")

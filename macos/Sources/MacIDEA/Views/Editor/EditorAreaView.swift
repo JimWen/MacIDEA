@@ -43,40 +43,6 @@ enum DocumentPreviewMode: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
-/// Tab order controls eviction. Only membership changes affect mounted editor views.
-@MainActor
-final class WarmEditorTabs: ObservableObject {
-    private static let maxWarmEditorPoolCount = 16
-    static let maxWarmEditorByteCount = 20 * 1024 * 1024
-    private static let maxWarmEditorTotalBytes = 128 * 1024 * 1024
-
-    @Published private(set) var members = Set<UUID>()
-    private var recency: [UUID] = []
-
-    func retain(_ openIDs: Set<UUID>) {
-        recency.removeAll { !openIDs.contains($0) }
-        publishMembership()
-    }
-
-    func record(_ document: EditorDocument?, lookup: (UUID) -> EditorDocument?) {
-        guard let document, !document.documentTier.isVirtualized,
-              document.text.utf8.count <= Self.maxWarmEditorByteCount else { return }
-        recency.removeAll { $0 == document.id }
-        recency.append(document.id)
-        if recency.count > Self.maxWarmEditorPoolCount { recency.removeFirst() }
-        var bytes = recency.reduce(0) { $0 + (lookup($1)?.text.utf8.count ?? 0) }
-        while bytes > Self.maxWarmEditorTotalBytes && recency.count > 1 {
-            bytes -= lookup(recency.removeFirst())?.text.utf8.count ?? 0
-        }
-        publishMembership()
-    }
-
-    private func publishMembership() {
-        let next = Set(recency)
-        if members != next { members = next }
-    }
-}
-
 struct EditorAreaView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
@@ -149,15 +115,18 @@ struct EditorAreaView: View {
             resolvedJavaDocumentIconKinds = resolvedJavaDocumentIconKinds.filter { openPaths.contains($0.key) }
             warmTabs.retain(idSet)
             editorViewportStore.retain(documentIDs: idSet)
+            warmTabs.bind(model.id)
             warmTabs.record(model.activeDocument, lookup: model.documentFeature.document(withID:))
         }
         .onChange(of: model.activeDocumentID) { _ in
+            warmTabs.bind(model.id)
             warmTabs.record(model.activeDocument, lookup: model.documentFeature.document(withID:))
             if let doc = model.activeDocument {
                 model.recordRecentOpenedFile(doc.url)
             }
         }
         .onAppear {
+            warmTabs.bind(model.id)
             warmTabs.record(model.activeDocument, lookup: model.documentFeature.document(withID:))
             if let doc = model.activeDocument {
                 model.recordRecentOpenedFile(doc.url)
@@ -378,6 +347,18 @@ struct EditorAreaView: View {
                 case .document(let documentID):
                     if let index = documentIndices[documentID] {
                         editorTab(model.openDocuments[index], at: index, isHovered: isHovered)
+                    } else if let url = model.deferredTabs[documentID] {
+                        HStack(spacing: 6) {
+                            Button(url.lastPathComponent) { model.openFile(url) }
+                                .lineLimit(1)
+                                .help(url.path)
+                            Button { model.closeDeferredTab(documentID) } label: {
+                                Image(systemName: "xmark").font(.caption)
+                            }
+                            .opacity(isHovered ? 1 : 0.5)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 9)
                     }
                 case .terminal(let sessionID):
                     if let session = sessionsByID[sessionID] {
@@ -1465,7 +1446,8 @@ struct EditorAreaView: View {
                         shouldFocus: isActive,
                         isActiveInPane: isActive,
                         markdownScrollPosition: isActive ? channel : nil,
-                        viewportStore: editorViewportStore
+                        viewportStore: editorViewportStore,
+                        warmPool: warmTabs
                     )
                     .id(pooledDocument.id)
                     .clipped()

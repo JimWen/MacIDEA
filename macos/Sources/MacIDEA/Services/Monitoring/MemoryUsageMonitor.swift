@@ -9,26 +9,47 @@ enum ManagedProcessCategory: String, Sendable {
 
 final class ManagedProcessRegistry: @unchecked Sendable {
     private let lock = NSLock()
+    private let parent: ManagedProcessRegistry?
+    typealias Termination = @Sendable () -> Void
+    private let identity: @Sendable (Int32) -> Termination?
+
+    init(parent: ManagedProcessRegistry? = nil, identity: @escaping @Sendable (Int32) -> Termination? = { _ in nil }) {
+        self.parent = parent
+        self.identity = identity
+    }
+
+    func terminateOwnedProcesses(for id: ModuleID) {
+        let actions = lock.withLock {
+            ownedProcesses.values.filter { $0.moduleID == id }.compactMap(\.terminate)
+                + Array((moduleActions[id] ?? [:]).values)
+        }
+        for action in actions { DispatchQueue.global(qos: .utility).async(execute: action) }
+    }
+
     private var entries: [ManagedProcessCategory: Set<Int32>] = [:]
+    private var moduleActions: [ModuleID: [Int32: Termination]] = [:]
     private var moduleEntries: [ModuleID: Set<Int32>] = [:]
     private struct OwnedProcess {
         let pid: Int32
         let category: ManagedProcessCategory
         let moduleID: ModuleID
+        let terminate: Termination?
     }
     private var ownedProcesses: [UUID: OwnedProcess] = [:]
 
     /// Capture monitoring uses an owner token so an old root's delayed removal
     /// cannot unregister another session after the operating system reuses a PID.
     func registerOwnedProcess(pid: Int32, category: ManagedProcessCategory, moduleID: ModuleID) -> UUID {
-        lock.withLock {
-            let token = UUID()
-            ownedProcesses[token] = OwnedProcess(pid: pid, category: category, moduleID: moduleID)
+        let action = identity(pid)
+        let token = parent?.registerOwnedProcess(pid: pid, category: category, moduleID: moduleID) ?? UUID()
+        return lock.withLock {
+            ownedProcesses[token] = OwnedProcess(pid: pid, category: category, moduleID: moduleID, terminate: action)
             return token
         }
     }
 
     func unregisterOwnedProcess(_ token: UUID) {
+        parent?.unregisterOwnedProcess(token)
         _ = lock.withLock { ownedProcesses.removeValue(forKey: token) }
     }
 
@@ -37,10 +58,14 @@ final class ManagedProcessRegistry: @unchecked Sendable {
     }
 
     func register(pid: Int32, category: ManagedProcessCategory, moduleID: ModuleID?) {
+        parent?.register(pid: pid, category: category, moduleID: moduleID)
         guard pid > 0 else { return }
         lock.lock(); defer { lock.unlock() }
         entries[category, default: []].insert(pid)
-        if let moduleID { moduleEntries[moduleID, default: []].insert(pid) }
+        if let moduleID {
+            moduleEntries[moduleID, default: []].insert(pid)
+            moduleActions[moduleID, default: [:]][pid] = identity(pid)
+        }
     }
 
     func unregister(pid: Int32, category: ManagedProcessCategory) {
@@ -49,11 +74,13 @@ final class ManagedProcessRegistry: @unchecked Sendable {
 
     func unregister(pid: Int32, category: ManagedProcessCategory, moduleID: ModuleID?) {
         lock.lock(); defer { lock.unlock() }
+        parent?.unregister(pid: pid, category: category, moduleID: moduleID)
         entries[category]?.remove(pid)
         if let moduleID {
             moduleEntries[moduleID]?.remove(pid)
+            moduleActions[moduleID]?[pid] = nil
         } else {
-            for id in moduleEntries.keys { moduleEntries[id]?.remove(pid) }
+            for id in moduleEntries.keys { moduleEntries[id]?.remove(pid); moduleActions[id]?[pid] = nil }
         }
     }
 

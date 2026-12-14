@@ -11,7 +11,7 @@ import { attribute, macideaPids, prelaunchWebKit, processTable, sampleFootprint,
 import { bootstrap, checkSLOs, compareReports, markdownReport, memoryMetrics, summarize } from './lib/bench-multi-project-report.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const stages = ['stage0_one', 'stage0_two', 'stage0_three', 'stage0_four', 'stage1_one_preview', 'stage1_steady',
+const standardStages = ['stage0_one', 'stage0_two', 'stage0_three', 'stage0_four', 'stage1_one_preview', 'stage1_steady',
   'stage1_mixed_tools', 'stage2_after_close'];
 const help = [
   'Usage: scripts/bench-multi-project-e2e.mjs [options]',
@@ -27,6 +27,7 @@ const help = [
   '  --keep-fixtures        Retain temporary workspaces, caches, and isolated homes',
   '  --skip-app-launch      Measure only the Rust core',
   '  -h, --help             Show this help',
+  '  Set MACIDEA_BENCH_PRECISION_IDLE=1 to measure background worker teardown.',
   '  Set MACIDEA_BENCH_GOPLS or put gopls on PATH for the mixed-workload LSP capture.',
 ].join('\n');
 
@@ -86,12 +87,15 @@ function signalPid(pid, signal) {
 
 export async function runScenario(app, scenario, fixtures, temp, config, signal) {
   signal.throwIfAborted();
+  const measurePrecisionIdle = scenario === 'memory_5repos' && config.measurePrecisionIdle === true;
+  const stages = measurePrecisionIdle
+    ? [...standardStages.slice(0, -1), 'stage3_precision_idle', 'stage2_after_close'] : standardStages;
   const home = path.join(temp, scenario);
   const handoffDirectory = path.join(home, 'handoff');
   for (const dir of ['Library/Application Support', 'Library/Preferences', 'Library/Logs', 'Library/Caches',
     '.config', '.cache', '.local/share', 'tmp', 'handoff']) mkdirSync(path.join(home, dir), { recursive: true });
   const manifest = path.join(home, 'config.json'), result = path.join(home, 'result.json');
-  output(manifest, JSON.stringify({ ...fixtures, handoffDirectory, warmup: config.warmup, iterations: config.iterations }));
+  output(manifest, JSON.stringify({ ...fixtures, measurePrecisionIdle, handoffDirectory, warmup: config.warmup, iterations: config.iterations }));
   const before = prelaunchWebKit(processTable());
   const known = new Map(), responsible = new Map(), captures = {};
   const env = { ...process.env, HOME: home, CFFIXED_USER_HOME: home, __CFPREFERENCES_AVOID_DAEMON: '1', TMPDIR: path.join(home, 'tmp'),
@@ -214,6 +218,7 @@ export async function main(args) {
     const { signal } = controller;
     const fixtures = await prepareFixtures(temp, opts['repos-dir'] ?? process.env.MACIDEA_BENCH_REPOS_DIR, signal, opts['skip-app-launch']);
     const config = { warmup: opts.warmup, iterations: opts.iterations, workload: fixtures.projectsMetadata,
+      measurePrecisionIdle: process.env.MACIDEA_BENCH_PRECISION_IDLE === '1',
       gopls: opts['skip-app-launch'] ? null : goServer(),
       platform: os.type() + ' ' + os.release() + ' ' + os.arch(), cpu: os.cpus()[0].model, ramBytes: os.totalmem(),
       swift: command('swift', ['--version']), rust: command('rustc', ['--version']),
@@ -240,8 +245,13 @@ export async function main(args) {
       report.releaseBuild = latency.releaseBuild === true && memory.releaseBuild === true;
       report.precisionIdleVerified = memory.precisionIdleVerified;
       report.mixedTools = memory.mixedTools;
-      report.deferred = ['Precision LSP idle expiry and project ownership require the future lease policy.',
-        'Global warm-editor and index-cache budget counters require Phase 2 instrumentation.'];
+      report.policy = memory.policy;
+      const idle = memory.stages.stage3_precision_idle;
+      if (config.measurePrecisionIdle) {
+        report.precisionIdleVerified = memory.precisionIdleVerified === true && idle?.complete === true &&
+          !idle.processes.some(p => p.category === 'LSP' || /macidea-db-sidecar/.test(p.executable ?? ''));
+      }
+      report.deferred = config.measurePrecisionIdle ? [] : ['Precision idle was not requested.'];
     }
     report.memory = memoryMetrics(report.stages);
     report.gates = checkSLOs(report, baseline);

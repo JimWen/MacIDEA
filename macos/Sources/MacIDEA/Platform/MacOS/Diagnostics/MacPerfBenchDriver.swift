@@ -218,17 +218,42 @@ final class MacPerfBenchDriver {
         for index in 1..<config.previews.count { try await showPreview(index) }
         try await focus(0)
         try await handoff("stage1_steady", projects: 5, previews: 3)
+        let budget = GlobalWarmEditorBudgetArbiter.shared
+        let stats = try await Task.detached(priority: .utility) {
+            try RustCoreBridge().indexPolicy().get()
+        }.value
+        let policy = ["warmEditorBytes": budget.warmEditorBytes, "warmEditorViews": budget.warmEditorViews,
+                      "indexCacheBytes": stats.indexCacheBytes, "evictedStrongReferences": stats.evictedStrongReferences]
         let tools = try await openMixedWorkload()
         try await focus(0)
         try await handoff("stage1_mixed_tools", projects: 5, previews: 3)
+        if config.measurePrecisionIdle {
+            guard tools["goplsReady"] as? Bool == true, tools["sqlite"] as? Bool == true else {
+                throw Failure("Precision idle needs a ready Go server and a connected SQLite worker")
+            }
+            let (background, _) = try workspace(3)
+            guard !background.isProjectSessionActive else { throw Failure("Mixed project still focused") }
+            background.stopTerminalSessions()
+            await MacTerminalProcessSession.waitForPendingStops()
+            let coordinator = background.services.moduleLifecycleCoordinator
+            defer { coordinator.idleIntervalOverride = nil }
+            coordinator.idleIntervalOverride = 0
+            await coordinator.evaluate()
+            try await wait("idle database and provider modules", timeout: .seconds(10)) {
+                !background.isDatabaseModuleActive
+                    && (background.languageToolingSessionsIfActive?.activeLanguageServerIDs.isEmpty ?? true)
+                    && !background.moduleSnapshots.contains { $0.isQuarantined }
+            }
+            try await handoff("stage3_precision_idle", projects: 5, previews: 3)
+        }
         for id in projectIDs.dropFirst().reversed() { manager.closeWindow?(id) }
         try await wait("four windows and their module teardown", timeout: .seconds(120), interval: .milliseconds(20)) {
             self.manager.windowIDs == [self.projectIDs[0]] && self.manager.hasFinishedClosingWindows
         }
         try await handoff("stage2_after_close", projects: 1, previews: 1)
         return ["projects": 5, "tabs": 40, "previews": 3, "mixedTools": tools,
-                "precisionIdleVerified": false,
-                "precisionIdleStatus": config.measurePrecisionIdle ? "unsupported_in_phase0" : "not_requested"]
+                "policy": policy, "precisionIdleVerified": config.measurePrecisionIdle,
+                "precisionIdleStatus": config.measurePrecisionIdle ? "modules_drained" : "not_requested"]
     }
 
     /// Keep real workers in a background service project for H-5, after

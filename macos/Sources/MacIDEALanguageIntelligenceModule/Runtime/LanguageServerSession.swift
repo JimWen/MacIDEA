@@ -75,10 +75,29 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     private weak var processRegistry: (any LanguageServerProcessRegistry)?
     private let moduleID: ModuleID
 
+    private static var nextGeneration: UInt64 = 0
+    package private(set) var sessionGeneration: UInt64 = 0
     private var sessionID: String?
     private var pendingOperations: [String: PendingOperation] = [:]
     private var synchronizedDocuments: [URL: LanguageServerSynchronizedDocumentSnapshot] = [:]
     private var pollTask: Task<Void, Never>?
+    private var stopRequest: Task<Void, Never>?
+    package var ownsBackend: Bool { sessionID != nil }
+
+    // The module's bounded join owns the timeout. Keep the pump and registry
+    // entry alive through both the stop request and terminal Rust destruction.
+    package func waitForTeardown() async {
+        await pollTask?.value
+    }
+
+    private nonisolated static func performTeardown(_ body: @escaping @Sendable () -> Void) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                body()
+                continuation.resume()
+            }
+        }
+    }
     private var eventWaitControl: EventWaitControl?
     private var state: LanguageServerSessionState = .stopped
     private var processID: Int32?
@@ -167,6 +186,8 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
             shutdownTimeout: shutdownTimeout
         ) {
         case .success(let payload):
+            Self.nextGeneration &+= 1
+            sessionGeneration = Self.nextGeneration
             sessionID = payload.sessionID
             processID = payload.processID
             if let processID {
@@ -197,49 +218,49 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     }
 
     package func synchronize(fileURL: URL, text: String, languageID: String) throws {
-        guard let sessionID else { throw LanguageServerRuntimeSessionError.notReady }
-        // Documents synced before initialize completes are held by the runtime and
-        // opened once the server is ready, so there is nothing to queue here.
-        switch core.syncLanguageServerDocument(
-            sessionID: sessionID,
-            fileURL: fileURL.standardizedFileURL,
-            languageID: languageID,
-            text: text
-        ) {
-        case .success(let sync):
-            synchronizedDocuments[fileURL.standardizedFileURL] = LanguageServerSynchronizedDocumentSnapshot(
-                sessionIdentity: sessionID, version: sync.documentVersion, sourceText: text
-            )
-        case .failure(let error):
-            throw LanguageServerRuntimeSessionError.documentSyncFailed(error.userMessage)
-        }
+        try synchronize(fileURL: fileURL, text: text, languageID: languageID, changes: [])
     }
 
     package func synchronize(
         fileURL: URL,
         text: String,
         languageID: String,
-        changes: [LanguageServerDocumentChange]
+        changes: [LanguageServerDocumentChange],
+        forceFullSync: Bool = false,
+        onComplete: LanguageServerSyncCompletion? = nil
     ) throws {
-        guard let sessionID else { throw LanguageServerRuntimeSessionError.notReady }
-        guard let incrementalCore = core as? any IncrementalLanguageServerRuntimeCore else {
-            return try synchronize(fileURL: fileURL, text: text, languageID: languageID)
+        guard let sessionID else {
+            onComplete?(.failure(.init(code: "not_ready", message: "Language server is not ready")))
+            throw LanguageServerRuntimeSessionError.notReady
         }
-        switch incrementalCore.syncLanguageServerDocument(
-            sessionID: sessionID,
-            fileURL: fileURL.standardizedFileURL,
-            languageID: languageID,
-            text: text,
-            changes: changes
-        ) {
+        let url = fileURL.standardizedFileURL
+        let result: Result<LanguageServerDocumentSync, LanguageServerRuntimeFailure>
+        if let snapshotCore = core as? any FullSnapshotLanguageServerRuntimeCore {
+            result = snapshotCore.syncLanguageServerDocument(
+                sessionID: sessionID, fileURL: url, languageID: languageID, text: text,
+                changes: forceFullSync ? [] : changes, forceFullSync: forceFullSync
+            )
+        } else if let incremental = core as? any IncrementalLanguageServerRuntimeCore, !forceFullSync {
+            result = incremental.syncLanguageServerDocument(
+                sessionID: sessionID, fileURL: url, languageID: languageID, text: text, changes: changes
+            )
+        } else {
+            result = core.syncLanguageServerDocument(
+                sessionID: sessionID, fileURL: url, languageID: languageID, text: text
+            )
+        }
+        switch result {
         case .success(let sync):
-            synchronizedDocuments[fileURL.standardizedFileURL] = LanguageServerSynchronizedDocumentSnapshot(
+            synchronizedDocuments[url] = LanguageServerSynchronizedDocumentSnapshot(
                 sessionIdentity: sessionID, version: sync.documentVersion, sourceText: text
             )
+            onComplete?(result)
         case .failure(let error):
+            onComplete?(result)
             throw LanguageServerRuntimeSessionError.documentSyncFailed(error.userMessage)
         }
     }
+
     package func notifyWorkspaceFilesChanged(
         _ changes: [LanguageServerWorkspaceFileChange]
     ) throws {
@@ -574,8 +595,11 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
         // The runtime sends the shutdown, force-terminates on its own deadline,
         // and publishes the terminal transition. The poll loop releases the
         // session when that arrives, so nothing here waits on the server.
-        core.stopLanguageServer(sessionID: sessionID)
-        if isRunning { transition(to: .stopping) }
+        guard stopRequest == nil, isRunning else { return }
+        stopRequest = Task { [core] in
+            await Self.performTeardown { core.stopLanguageServer(sessionID: sessionID) }
+        }
+        transition(to: .stopping)
     }
 
     // MARK: - Requests
@@ -638,7 +662,7 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
                     reachedTerminalState = true
                 }
                 if reachedTerminalState {
-                    releaseSession()
+                    await releaseSession()
                     return
                 }
                 let isIdle = events.isEmpty && pendingOperations.isEmpty
@@ -704,14 +728,14 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
                         reachedTerminalState = true
                     }
                     if reachedTerminalState {
-                        self.releaseSession()
+                        await self.releaseSession()
                         return
                     }
                 case .sessionEnded:
                     if self.isRunning {
                         self.transition(to: .stopped)
                     }
-                    self.releaseSession()
+                    await self.releaseSession()
                     return
                 case .failed(let runtimeFailure):
                     if self.isRunning {
@@ -723,7 +747,7 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
                         self.transition(to: .failed(failure))
                         self.onLog?(.error, "Language server event wait failed", failure.message, nil)
                     }
-                    self.releaseSession()
+                    await self.releaseSession()
                     return
                 }
             }
@@ -825,12 +849,14 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     }
 
     /// Hands the session back to the runtime once it has reached a terminal state.
-    private func releaseSession() {
-        stopEventPump()
+    private func releaseSession() async {
         failPendingOperations(with: LanguageServerRuntimeSessionError.sessionStopped)
+        await stopRequest?.value
         if let sessionID {
-            core.destroyLanguageServer(sessionID: sessionID)
+            await Self.performTeardown { [core] in core.destroyLanguageServer(sessionID: sessionID) }
         }
+        stopEventPump()
+        stopRequest = nil
         sessionID = nil
         synchronizedDocuments = [:]
         if let processID {

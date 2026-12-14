@@ -120,6 +120,7 @@ extension AppModel {
         case .lightweight:
             cancelJavaLanguageServerPreparation()
             languageToolingSessionsIfActive?.stopAllLanguageServers()
+            openDocuments.forEach(updateDeltaTracking)
             languageToolingFeature.resetWorkspaceState()
             editorDiagnosticsStore.reset()
             ensureLightweightLanguageIntelligenceActive()
@@ -133,6 +134,7 @@ extension AppModel {
             }
         case .lsp:
             scheduleObjectWillChangeRelay()
+            openDocuments.forEach(updateDeltaTracking)
             activateOpenDocumentsForPrecisionLSP()
             if showNotificationBanner {
                 showNotification(

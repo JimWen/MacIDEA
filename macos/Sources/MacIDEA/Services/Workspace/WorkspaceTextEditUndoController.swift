@@ -76,6 +76,7 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         var selection: SelectionRestoration?
         var history: [URL: WorkspaceTextEditBufferSnapshot]?
         var wasInvalidatedByDocumentClose = false
+        let bytes: Int
 
         init(
             edits: [WorkspaceTextEdit],
@@ -85,6 +86,8 @@ final class WorkspaceTextEditUndoController: ObservableObject {
             self.edits = edits
             self.selection = selection
             self.history = history
+            bytes = edits.reduce(0) { $0 + $1.sourceText.utf8.count + $1.replacementText.utf8.count }
+                + (history?.values.reduce(0) { $0 + $1.text.utf8.count } ?? 0)
         }
 
         /// Releases full-buffer text copies immediately when a referenced document closes
@@ -111,6 +114,22 @@ final class WorkspaceTextEditUndoController: ObservableObject {
     @Published private(set) var isApplying = false
 
     private static let defaultUndoLevelsLimit = 100
+    nonisolated static let snapshotByteLimit = 32 * 1024 * 1024
+    private let byteLimit: Int
+    private var transitions: [TransitionPayload] = []
+    private(set) var snapshotBytes = 0
+
+    private func forget(_ payload: TransitionPayload) {
+        guard let index = transitions.firstIndex(where: { $0 === payload }) else { return }
+        transitions.remove(at: index)
+        snapshotBytes -= payload.bytes
+        if let history = payload.history {
+            for key in history.keys {
+                openDocumentTransitionPayloads[key]?.removeAll { $0 === payload }
+                if openDocumentTransitionPayloads[key]?.isEmpty == true { openDocumentTransitionPayloads[key] = nil }
+            }
+        }
+    }
 
     var sharedUndoManager: UndoManager { undoManager }
     var canUndo: Bool { canTraverseNativeHistory && undoManager.canUndo }
@@ -121,7 +140,9 @@ final class WorkspaceTextEditUndoController: ObservableObject {
     }
 
     init(undoManager: UndoManager, coordinator: WorkspaceTextEditCoordinator,
-         operations: any WorkspaceTextEditFileOperations) {
+         operations: any WorkspaceTextEditFileOperations,
+         snapshotByteLimit: Int = WorkspaceTextEditUndoController.snapshotByteLimit) {
+        byteLimit = max(0, snapshotByteLimit)
         if undoManager.levelsOfUndo == 0 {
             undoManager.levelsOfUndo = Self.defaultUndoLevelsLimit
         }
@@ -149,6 +170,8 @@ final class WorkspaceTextEditUndoController: ObservableObject {
             for payload in payloads { payload.invalidateForClosedDocument() }
         }
         openDocumentTransitionPayloads.removeAll()
+        transitions.removeAll()
+        snapshotBytes = 0
     }
 
     func recordNativeEdit(_ edit: NativeTextEdit, in document: EditorDocument) {
@@ -176,6 +199,7 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         let normalizedURL = document.url.standardizedFileURL
         if let payloads = openDocumentTransitionPayloads.removeValue(forKey: normalizedURL) {
             for payload in payloads {
+                forget(payload)
                 payload.invalidateForClosedDocument()
             }
             // Drop references to invalidated payloads stored under sibling URLs too.
@@ -284,16 +308,27 @@ final class WorkspaceTextEditUndoController: ObservableObject {
                 }
             }
         }
+        transitions.append(payload)
+        snapshotBytes += payload.bytes
+        while snapshotBytes > byteLimit || transitions.count > Self.defaultUndoLevelsLimit {
+            let oldest = transitions[0]
+            forget(oldest)
+            // Each workspace action has its own target. Typing actions target the document.
+            undoManager.removeAllActions(withTarget: oldest)
+            oldest.invalidateForClosedDocument()
+        }
+        guard !payload.wasInvalidatedByDocumentClose else { return }
         // Separate the workspace operation from the current native typing group.
         // During undo/redo AppKit owns this group and the inverse must join it.
         let ownsGroup = !undoManager.isUndoing && !undoManager.isRedoing
         if ownsGroup { undoManager.beginUndoGrouping() }
-        undoManager.registerUndo(withTarget: self) { target in
+        undoManager.registerUndo(withTarget: payload) { [weak self, payload] _ in
             MainActor.assumeIsolated {
-                guard !target.isApplying else { return }
+                guard let target = self, !target.isApplying else { return }
+                target.forget(payload)
                 guard !payload.wasInvalidatedByDocumentClose,
                       target.matchesHistory(payload.history) else {
-                    target.undoManager.removeAllActions(withTarget: target)
+                    target.removeWorkspaceActions()
                     target.notifyFailure("Could not undo or redo because the original document was closed or reloaded.")
                     return
                 }
@@ -307,7 +342,7 @@ final class WorkspaceTextEditUndoController: ObservableObject {
                     let result = target.applyOpenDocumentEdits(capturedEdits, at: workspaceURL,
                         expectedBuffers: current, selection: capturedSelection)
                     if result.state != .applied {
-                        target.undoManager.removeAllActions(withTarget: target)
+                        target.removeWorkspaceActions()
                         target.notifyFailure("Could not undo or redo the replacement because files changed. Review the current files.")
                     }
                     return
@@ -321,7 +356,7 @@ final class WorkspaceTextEditUndoController: ObservableObject {
                     if result.state != .applied {
                         // Neither the failed transition nor its optimistic inverse
                         // may overwrite a later external/user edit on the next click.
-                        target.undoManager.removeAllActions(withTarget: target)
+                        target.removeWorkspaceActions()
                         target.notifyFailure("Could not undo or redo the replacement because files changed. Review the current files.")
                     }
                     target.isApplying = false
@@ -331,6 +366,13 @@ final class WorkspaceTextEditUndoController: ObservableObject {
         }
         undoManager.setActionName("Replace Text")
         if ownsGroup { undoManager.endUndoGrouping() }
+    }
+
+    private func removeWorkspaceActions() {
+        for payload in transitions { undoManager.removeAllActions(withTarget: payload) }
+        transitions.removeAll()
+        openDocumentTransitionPayloads.removeAll()
+        snapshotBytes = 0
     }
 
     private func matchesHistory(_ history: [URL: WorkspaceTextEditBufferSnapshot]?) -> Bool {

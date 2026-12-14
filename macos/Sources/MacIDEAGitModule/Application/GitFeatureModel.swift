@@ -280,6 +280,7 @@ package final class GitFeatureModel: ObservableObject {
     private var executionJournalSubscription: AnyCancellable?
     private var journalEntryIDs: Set<UUID> = []
     private let commitFilesLoader: GitCommitFilesLoader
+    package func clearCommitFilesCache() { commitFilesLoader.clearCache() }
     private var gitIdentity: GitIdentity?
     private var commitPathsByHash: [String: Set<String>] = [:]
     private var selectedGitCommitFilesGeneration: UInt64 = 0

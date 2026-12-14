@@ -1,5 +1,10 @@
 {
   "schemaVersion": 1,
+  "wireCases": [
+    {"forceFullSync": true, "ready": false, "documentVersion": 1, "changed": true, "wireApplied": false},
+    {"forceFullSync": false, "ready": true, "identical": true, "changed": false, "wireApplied": false},
+    {"forceFullSync": true, "ready": true, "identical": true, "changed": true, "wireApplied": true}
+  ],
   "cases": [
     {
       "name": "valid-utf16-delta",

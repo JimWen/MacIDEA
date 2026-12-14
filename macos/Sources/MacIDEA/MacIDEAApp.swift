@@ -303,6 +303,7 @@ struct MacIDEAApp: App {
     @NSApplicationDelegateAdaptor(MacIDEAAppDelegate.self) private var appDelegate
     @StateObject private var settings: AppSettings
     private let projectWindows: ProjectWindowManager
+    private let pressureCoordinator: MacMemoryPressureCoordinator
     @StateObject private var windowPresentation: ProjectWindowPresentation
     // Keep monitor identity stable without observing frequent samples at the
     // app root: rebuilding Scene commands interrupts native submenu tracking.
@@ -384,6 +385,7 @@ struct MacIDEAApp: App {
             projectWindows.activeSessions.openStartupProject(startupProjectURL)
         }
         self.projectWindows = projectWindows
+        pressureCoordinator = MacMemoryPressureCoordinator(windows: projectWindows)
         let windowPresentation = ProjectWindowPresentation(manager: projectWindows)
         _windowPresentation = StateObject(wrappedValue: windowPresentation)
         NSWindow.allowsAutomaticWindowTabbing = false

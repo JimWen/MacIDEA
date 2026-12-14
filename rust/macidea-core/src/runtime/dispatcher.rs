@@ -170,6 +170,11 @@ fn execute(request: &str) -> CoreResponse {
             "workspace repositories should encode",
             git::workspace_repositories,
         ),
+        CoreCommand::WorkspaceSearchIndexPolicy => ctx.run(
+            "Invalid search index policy request",
+            "search index policy should encode",
+            project::cache_policy,
+        ),
         CoreCommand::WorkspaceSearchIndexWarm => ctx.run(
             "Invalid search index request",
             "search index status should encode",

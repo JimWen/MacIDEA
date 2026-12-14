@@ -40,6 +40,19 @@ final class EditorTabOrderFeatureModel: ObservableObject {
         items = next
     }
 
+    func restoreDocuments(_ ids: [UUID]) {
+        let nonDocuments = items.filter {
+            if case .document = $0 { return false }
+            return true
+        }
+        items = ids.map(EditorTabItem.document) + nonDocuments
+    }
+
+    func replaceDocument(_ id: UUID, with replacement: UUID) {
+        guard let index = items.firstIndex(of: .document(id)) else { return }
+        items[index] = .document(replacement)
+    }
+
     func remove(_ item: EditorTabItem) {
         items.removeAll { $0 == item }
     }

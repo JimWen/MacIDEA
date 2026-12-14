@@ -37,7 +37,7 @@ private struct MacDirectoryWatcherFactory: DirectoryWatcherFactory {
 final class MacServiceContainer {
     let services: AppServices
     let runConfigurationStore: MacRunConfigurationStore
-    let moduleLifecycleCoordinator: ModuleLifecycleCoordinator
+    var moduleLifecycleCoordinator: ModuleLifecycleCoordinator { services.moduleLifecycleCoordinator }
 
     static func makeCommandEnvironmentObserver() -> MacCommandEnvironmentObserver {
         MacCommandEnvironmentObserver(feature: CommandEnvironmentFeatureModel())
@@ -76,7 +76,7 @@ final class MacServiceContainer {
     init(
         store: any KeyValueStore,
         settings: AppSettings,
-        processRegistry: ManagedProcessRegistry = ManagedProcessRegistry(),
+        processRegistry applicationRegistry: ManagedProcessRegistry = ManagedProcessRegistry(),
         moduleLaunchMode: ModuleLaunchMode = .normal,
         moduleStore providedModuleStore: MacModuleConfigurationStore? = nil,
         fileOperations: any WorkspaceFileOperations = MacWorkspaceFileOperations(),
@@ -90,6 +90,7 @@ final class MacServiceContainer {
         commandProjectionScheduler: (any CommandProjectionScheduling)? = nil,
         projectEnvironmentInspector providedProjectEnvironmentInspector: (any ProjectEnvironmentInspecting)? = nil
     ) {
+        let processRegistry = ManagedProcessRegistry(parent: applicationRegistry, identity: { MacProcessIdentity.capture($0) })
         let gitExecutionJournal = GitExecutionJournal()
         let rustCore = RustCoreBridge(gitPreferences: settings.gitExecutionPreferences,
                                       gitExecutionJournal: gitExecutionJournal)
@@ -158,9 +159,9 @@ final class MacServiceContainer {
         let moduleRuntime = ModuleRuntime(
             configurationStore: moduleStore,
             recoveryStore: moduleStore,
-            launchMode: moduleLaunchMode
+            launchMode: moduleLaunchMode,
+            terminateProcesses: { id in processRegistry.terminateOwnedProcesses(for: id) }
         )
-        moduleLifecycleCoordinator = ModuleLifecycleCoordinator(runtime: moduleRuntime)
         let pluginPackageStore = MacPluginPackageStore(fileStorage: fileStorage)
         let pluginStartup = MacPluginStartupLoader(
             packageStore: pluginPackageStore,
@@ -659,6 +660,9 @@ final class MacServiceContainer {
                 fileStorage: fileStorage, processRunner: processRunner, core: rustCore
             )
         )
+        services.updateIndexFocus = { url in
+            MacMemoryPressureCoordinator.setFocus(url)
+        }
         moduleLifecycleCoordinator.start()
         Task { try? await moduleRegistry.startEagerModules() }
     }

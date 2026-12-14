@@ -79,22 +79,21 @@ enum Language {
     Swift,
     Kotlin,
     Java,
+    CFamily,
 }
 
 /// Returns a canonical language family key for cross-file lightweight symbol matching.
 pub(crate) fn language_group_for_path(path: &str) -> Option<&'static str> {
-    let extension = path.rsplit('.').next()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "go" => Some("go"),
-        "rs" => Some("rust"),
-        "py" | "pyi" | "pyw" => Some("python"),
-        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
-        "swift" => Some("swift"),
-        "kt" | "kts" => Some("kotlin"),
-        "java" => Some("java"),
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" => Some("c_family"),
-        _ => None,
-    }
+    Some(match language_for_path(path)? {
+        Language::Go => "go",
+        Language::Rust => "rust",
+        Language::Python => "python",
+        Language::JavaScript => "javascript",
+        Language::Swift => "swift",
+        Language::Kotlin => "kotlin",
+        Language::Java => "java",
+        Language::CFamily => "c_family",
+    })
 }
 
 /// Extracts top-level and member declarations in one linear pass over `source`.
@@ -111,6 +110,7 @@ pub(crate) fn extract_symbols(path: &str, source: &str) -> Vec<SourceSymbol> {
         Language::Swift => extract_swift(&lines),
         Language::Kotlin => extract_kotlin(&lines),
         Language::Java => extract_java(&lines),
+        Language::CFamily => extract_c_family(&lines),
     };
     symbols.sort_by(|left, right| {
         left.line
@@ -135,6 +135,7 @@ fn language_for_path(path: &str) -> Option<Language> {
         "swift" => Some(Language::Swift),
         "kt" | "kts" => Some(Language::Kotlin),
         "java" => Some(Language::Java),
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" => Some(Language::CFamily),
         _ => None,
     }
 }
@@ -143,6 +144,7 @@ fn language_for_path(path: &str) -> Option<Language> {
 /// single-line comments so commented-out declarations are ignored.
 struct CStyleCommentFilter {
     block_depth: usize,
+    brace_depth: usize,
     nested_blocks: bool,
 }
 
@@ -150,6 +152,7 @@ impl CStyleCommentFilter {
     fn new(nested_blocks: bool) -> Self {
         Self {
             block_depth: 0,
+            brace_depth: 0,
             nested_blocks,
         }
     }
@@ -158,6 +161,7 @@ impl CStyleCommentFilter {
     fn strip_line<'a>(&mut self, line: &'a str) -> Option<(usize, &'a str)> {
         let bytes = line.as_bytes();
         let mut index = 0;
+        let mut leading_comment_end = 0;
         let mut code_start: Option<usize> = None;
         let mut code_end: usize = 0;
         let mut in_string: Option<u8> = None;
@@ -176,6 +180,7 @@ impl CStyleCommentFilter {
                 if index + 1 < bytes.len() && bytes[index] == b'*' && bytes[index + 1] == b'/' {
                     self.block_depth -= 1;
                     index += 2;
+                    leading_comment_end = index;
                     continue;
                 }
                 index += 1;
@@ -214,9 +219,15 @@ impl CStyleCommentFilter {
                 code_end = index;
                 continue;
             }
+            match byte {
+                b'{' => self.brace_depth += 1,
+                b'}' => self.brace_depth = self.brace_depth.saturating_sub(1),
+                _ => {}
+            }
             if code_start.is_none() {
                 if !byte.is_ascii_whitespace() {
-                    code_start = Some(0);
+                    // Preserve indentation after a leading comment for anchored declarations.
+                    code_start = Some(leading_comment_end);
                     code_end = index + 1;
                 }
             } else {
@@ -253,10 +264,53 @@ fn push_symbol(
     });
 }
 
+/// Open buffers use their in-memory declarations and never consult this LRU.
+pub(crate) fn disk_documentation(path: &std::path::Path, line: usize) -> Option<String> {
+    use super::files::{read_indexed_file_content, FileContentOutcome};
+    use super::index_persistence::FileStamp;
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+    type Item = (std::path::PathBuf, usize, FileStamp, Option<String>);
+    static CACHE: OnceLock<Mutex<VecDeque<Item>>> = OnceLock::new();
+    let path = path.canonicalize().ok()?;
+    let stamp = FileStamp::from_metadata(&path.metadata().ok()?);
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let mut entries = cache.lock().ok()?;
+        if let Some(i) = entries
+            .iter()
+            .position(|v| v.0 == path && v.1 == line && v.2 == stamp)
+        {
+            let hit = entries.remove(i)?;
+            let result = hit.3.clone();
+            entries.push_front(hit);
+            return result;
+        }
+    }
+    let FileContentOutcome::Text(source) = read_indexed_file_content(&path) else {
+        return None;
+    };
+    if stamp != FileStamp::from_metadata(&path.metadata().ok()?) {
+        return None;
+    }
+    let lines: Vec<_> = source.lines().collect();
+    let index = line.checked_sub(1)?;
+    lines.get(index)?;
+    let doc = match language_for_path(path.to_str()?)? {
+        Language::Python => extract_python_doc(&lines, index),
+        _ => extract_c_style_doc(&lines, index),
+    };
+    let mut entries = cache.lock().ok()?;
+    entries.push_front((path, line, stamp, doc.clone()));
+    entries.truncate(64);
+    doc
+}
+
 fn extract_c_style_doc(lines: &[&str], line_index: usize) -> Option<String> {
     const MAX_DOC_LINES: usize = 12;
     let mut cursor = line_index;
-    while cursor > 0 {
+    // Runs of Objective-C declarations also start with '@'. Bound annotation lookback.
+    while cursor > 0 && line_index - cursor < MAX_DOC_LINES {
         let candidate = lines[cursor - 1].trim();
         if candidate.starts_with("#[") || candidate.starts_with('@') {
             cursor -= 1;
@@ -966,6 +1020,118 @@ fn extract_kotlin(lines: &[&str]) -> Vec<SourceSymbol> {
                     lines,
                     extract_c_style_doc(lines, index),
                 );
+            }
+        }
+    }
+    symbols
+}
+
+fn extract_c_family(lines: &[&str]) -> Vec<SourceSymbol> {
+    // Only a direct member of the enclosing type can be a bare constructor.
+    struct TypeBody<'a> {
+        depth: usize,
+        tag: Option<&'a str>,
+        is_typedef: bool,
+    }
+    static DECLARATION: OnceLock<Regex> = OnceLock::new();
+    static TRAILING_ALIAS: OnceLock<Regex> = OnceLock::new();
+    let trailing_alias = TRAILING_ALIAS
+        .get_or_init(|| Regex::new(r"\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$").unwrap());
+    let declaration = DECLARATION.get_or_init(|| {
+        // Require a tag terminator so a return type like `struct Item *` does
+        // not hide the function name. Ordinary calls lack a return type.
+        Regex::new(
+            r#"(?x) ^\s* (?:template\s*<[^;{}]*>\s*)? (?:
+                (?P<typedef>typedef\s+)? (?:struct|union|class|enum(?:\s+(?:class|struct))?)\b
+                    (?:\s+ (?P<tag>[A-Za-z_][A-Za-z0-9_]*))? (?:\s+final)? \s* (?P<end>[{:;]|$)
+              | @(?:interface|implementation|protocol|class) \s+ (?P<objc>[A-Za-z_][A-Za-z0-9_]*)\b
+              | using \s+ (?P<using>[A-Za-z_][A-Za-z0-9_]*) \s* =
+              | typedef\s+ (?:[A-Za-z_][A-Za-z0-9_:]*[\s*]+)+
+                    (?P<alias>[A-Za-z_][A-Za-z0-9_]*) \s* ;
+              | (?:(?:inline|explicit|virtual|constexpr)\s+)*
+                    (?:(?:[A-Za-z_][A-Za-z0-9_]*::)* (?P<owner>[A-Za-z_][A-Za-z0-9_]*)::)?
+                    (?P<special>~?[A-Za-z_][A-Za-z0-9_]*) \s* \(
+              | (?:extern\s+"C"\s+)? (?:[A-Za-z_][A-Za-z0-9_:]*(?:<[^;(){}]*>)?[\s*&]+)+
+                    (?:[A-Za-z_][A-Za-z0-9_]*::)* (?P<function>[A-Za-z_][A-Za-z0-9_]*) \s* \(
+              | [-+] \s* \([^)]+\) \s* (?P<method>[A-Za-z_][A-Za-z0-9_]*)\b
+            )"#,
+        )
+        .unwrap()
+    });
+
+    let mut symbols = Vec::new();
+    let mut filter = CStyleCommentFilter::new(false);
+    let mut bodies: Vec<TypeBody<'_>> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let depth = filter.brace_depth;
+        let Some((offset, code)) = filter.strip_line(line) else {
+            continue;
+        };
+        let mut record = |name: regex::Match<'_>, kind| {
+            push_symbol(
+                &mut symbols,
+                name.as_str(),
+                kind,
+                index,
+                offset + name.start(),
+                lines,
+                extract_c_style_doc(lines, index),
+            );
+        };
+        if let Some(captures) = declaration.captures(code) {
+            if let Some(end) = captures.name("end") {
+                let tag = captures.name("tag");
+                if let Some(name) = tag {
+                    record(name, "type");
+                }
+                if end.as_str() != ";" {
+                    bodies.push(TypeBody {
+                        depth: depth + 1,
+                        tag: tag.map(|name| name.as_str()),
+                        is_typedef: captures.name("typedef").is_some(),
+                    });
+                }
+            } else if let Some(name) = ["objc", "using", "alias"]
+                .iter()
+                .find_map(|key| captures.name(key))
+            {
+                record(name, "type");
+            } else if let Some(name) = captures.name("special") {
+                let owner = captures
+                    .name("owner")
+                    .map(|v| v.as_str())
+                    .or_else(|| bodies.last().filter(|body| body.depth == depth)?.tag);
+                if owner == Some(name.as_str().trim_start_matches('~')) {
+                    record(name, "symbol");
+                }
+            } else if let Some(name) = captures
+                .name("function")
+                .or_else(|| captures.name("method"))
+            {
+                if !matches!(
+                    code.split_ascii_whitespace().next(),
+                    Some("return" | "throw" | "else" | "if" | "new" | "delete" | "co_return")
+                ) {
+                    record(name, "symbol");
+                }
+            }
+        }
+        // A trailing identifier is a type only for a typedef, never an instance.
+        if bodies.is_empty() || !code.contains('}') {
+            continue;
+        }
+        while bodies
+            .last()
+            .is_some_and(|body| body.depth > filter.brace_depth)
+        {
+            let body = bodies.pop().unwrap();
+            if !body.is_typedef || body.depth != filter.brace_depth + 1 {
+                continue;
+            }
+            if let Some(name) = trailing_alias.captures(code).and_then(|c| c.get(1)) {
+                if Some(name.as_str()) != body.tag {
+                    record(name, "type");
+                }
             }
         }
     }

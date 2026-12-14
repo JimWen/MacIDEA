@@ -3069,6 +3069,24 @@ fn lightweight_cross_file_go_rust_python_navigation_hover_signature_and_completi
         .contents
         .contains("CalculateTotal computes invoice totals."));
     assert!(hover.contents.contains("billing/service.go:4"));
+    let overlay = fs::read_to_string(&go_svc)
+        .unwrap()
+        .replace("computes invoice totals.", "uses the unsaved buffer.");
+    let unsaved = builtin_hover(BuiltinRequest {
+        file_path: go_main.to_string_lossy().to_string(),
+        text: go_main_text.to_string(),
+        position: LspPosition {
+            line: 6,
+            utf16_column: 20,
+        },
+        workspace_root: Some(root.to_string_lossy().to_string()),
+        open_buffers: Some([(go_svc.to_string_lossy().into_owned(), overlay)].into()),
+    })
+    .unwrap()
+    .hover
+    .unwrap();
+    assert!(unsaved.contents.contains("uses the unsaved buffer."));
+    assert!(!unsaved.contents.contains("computes invoice totals."));
 
     // 5. Cross-file signature help via `lsp.builtinSignatureHelp` highlights 2nd param after comma
     // and skips the Go receiver `(s *Service)`.

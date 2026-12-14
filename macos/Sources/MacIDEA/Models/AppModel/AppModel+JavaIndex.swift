@@ -80,9 +80,16 @@ extension AppModel {
                 self.synchronizeOpenDocuments(forLanguageProvider: providerID, excluding: nil)
             }
         }
-        capability.sessions.onLanguageServerStateChange = { [weak self] providerID, state, operationID in
-            guard providerID == "java" else { return }
-            self?.handleJavaLanguageServerState(state, operationID: operationID)
+        capability.sessions.onLanguageServerStateChange = { [weak self, weak sessions = capability.sessions] providerID, state, operationID in
+            guard let self, let sessions, self.languageToolingSessionsIfActive === sessions else { return }
+            if providerID == "java" { self.handleJavaLanguageServerState(state, operationID: operationID) }
+            if self.effectiveLanguageIntelligenceMode == .lightweight {
+                for document in self.openDocuments where self.languageProviderCatalog.provider(for: document.url)?.id == providerID {
+                    self.updateDeltaTracking(document)
+                }
+            } else if state == .ready {
+                self.synchronizeOpenDocuments(forLanguageProvider: providerID, excluding: nil)
+            }
         }
         // Propagate immediate availability of built-in lightweight features (completions,
         // hover, signature help, go-to-definition, references) to active editors.

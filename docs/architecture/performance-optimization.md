@@ -1,10 +1,35 @@
 # MacIDEA 性能优化、老代码审查闭环与演进方案
 
-> **最后同步**：2026-12-14（新增 v14 Phase 1 验证记录）。2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
+> **最后同步**：2026-12-14（新增 v14 Phase 2 验证记录）。2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
 > **核心目标**：保持 **轻量、高性能、原生 macOS 界面（AppKit / `NSTextView` + Rust Core）**，零热路径 O(N²)、零 `@MainActor` 阻塞 I/O、零空闲轮询唤醒、零静默数据丢失。
 > **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)（可重复集成与 CPU/内存/磁盘基准）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
 
 ---
+
+## v14 Phase 2 多项目内存治理（2026-12-14）
+
+每个项目会话由 AppServices 持有生命周期协调器。焦点窗口刷新活动时间，后台窗口的 Git、Search、Execution、Database 在空闲 5 分钟后可休眠，精确语言服务为 10 分钟。运行中的任务、未保存的修改、编辑事务、数据库操作和 SSH 隧道受租约保护。切项目和关窗先停止协调器，再关闭模块。关闭请求可以升级正在进行的休眠，超时后隔离原实例，等待实例和封存资源全部排空。Database 仍可见时，退出中的视图可以读取已经停止工作的模型。
+
+编辑器和原生撤销栈归各自窗口所有。全局暖池将已保留、已挂载和等待销毁确认的视图一起计费，最多 16 个视图和 24 MiB 原始 UTF-8。每窗非键入撤销快照上限为 100 项和 32 MiB。恢复工作区时仅立即打开选中的文档。轻量模式下无服务器的编辑不保留增量基准文本。切回精确模式后，只有服务器确认已发送完整内容且文档修订、会话及代次仍匹配，才恢复增量跟踪。
+
+Rust 搜索索引按生存位图同时过滤三元组和符号。写锁内压实后，后台线程通过弱引用读取 MACIDX03 快照所需的文件与倒排表，恢复时按文件戳筛选。注释按需提取，打开的缓冲区优先。索引缓存按 256 MiB 全局策略回收，保护焦点工作区和正在查询的槽位。内存警告会收缩后台暖池并清理 Git、差异和非活跃索引缓存。严重压力还会释放后台预览和空闲 Git 历史游标。
+
+13 项门禁和 Rust Core 桥接验证均通过。6 个 Rust crate 通过 663 例。Swift 定向测试通过 274 例，完整套件 235 组执行通过 1,962 例，条件跳过 14 例。独立审查指出，排队发送停止请求后仍需持有语言服务进程。修复后，模块等到事件泵完成停止和销毁才释放登记。延迟终止事件测试、休眠被拒后旧工具句柄失效测试以及 Database 可见时的关窗测试均通过。审查引用的旧暖池上限已按 v14 更新。
+
+2026-12-14 在 `d72dc411` 工作树复测三项审查修复。Database 休眠后切回 Project，用户再次打开 Database 时才激活。失焦或关闭会话时，仅当前持有索引焦点的会话可清除焦点。C、C++、Objective-C 和 Objective-C++ 的九种扩展名共用声明扫描器，索引按提取规则版本失效。冷建和快照恢复均保留完整声明行。定向审查补充了具名结构体别名和 C++ 构造、析构函数的回归测试。Rust Core 通过 611 例，Swift 定向通过 120 例，完整套件通过 1,964 例，条件跳过 14 例。全量审查另报语言服务延迟停止后模块可能持续隔离、超时等待任务可能滞留，尚未处理。日志见 `.artifacts/phase2/p2/`。
+
+五项目实测使用基于 `d72dc411` 的未提交 arm64 Release，预热 5 轮，测量 50 轮。首轮在延迟阶段报告项目窗口已关闭，完整复跑通过全部 9 个进程树采样点。原始数据与分进程明细见本机 `.artifacts/phase2/e2e.json` 和 `.artifacts/phase2/e2e.md`。全阶段 49 项指标中 29 项达标。此处使用 baseline 模式，退出成功仅表示采集完成。
+
+| Phase 2 检查项 | 结果 | 目标 |
+| --- | --- | --- |
+| 暖池计费、视图数 | 588,915 字节，16 个 | ≤ 24 MiB，≤ 16 个 |
+| 索引缓存、被驱逐索引的强引用 | 62,870,411 字节，0 个 | ≤ 256 MiB，0 个 |
+| 轻量模式稳态物理占用，5 仓、40 标签、3 预览 | 829.6 MiB（RSS 1,040.7 MiB） | ≤ 650 MiB，未达到 |
+| 第 2 至第 5 个项目边际物理占用 | 65.1、46.9、31.3、35.1 MiB | 每仓 ≤ 40 MiB，前两项未达到 |
+| 混合负载 → 后台空闲 | 1,145.6 → 827.5 MiB，两个 gopls 和一个数据库 sidecar 全部退出 | 后台 LSP 与数据库进程均为 0 |
+| 关闭四个后台项目 | 471.2 MiB，增量回收率 85.4% | ≥ 70% |
+
+空闲阶段使用基准专用的立即到期设置，实际执行模块休眠和资源回收。三份预览保持挂载。稳态宿主占 404.3 MiB，三个 WebContent 进程占 391.8 MiB，GPU 和网络进程合计 33.5 MiB。Phase 0 未提交诊断值为 838.4 MiB，本轮低约 1.0%。缺少匹配的洁净构建基线，无法认证 65% 降幅。仅 WebContent 的占用已经超过按该历史诊断值计算的 293.4 MiB 目标。暖池策略计费不能代替进程树的物理占用。
 
 ## v14 Phase 1 实现与实测（2026-12-14）
 
@@ -50,7 +75,7 @@
 | 维度 | 指标 | 实测结果 / 状态 | 来源 / 批次 |
 | --- | --- | --- | --- |
 | **默认轻量智能模式** | 进程内 Rust Core RSS / LSP 子进程数 | **18.36 MB RSS · 0 个 LSP 子进程**（定义 1.09ms、Hover 0.96ms、签名 0.37ms、2,088 行折叠 0.59ms、补全 2.16ms、跨文件引用 3.35ms） | Release C-ABI 实测 |
-| **大文件与标签切换引擎（Phase 0–2）** | 3 级文档模式 + 内存预算 Warm Pool + Rust `memmap2`/`ropey`/`memchr` | **Warm Tab Pool** 升级至 16 标签 / 128 MiB 预算；`allowsNonContiguousLayout = true` + 局部视口排字；`updateNSView` O(1) `bufferRevision` + `applyLineIndexEdit` O(1) 增量 `softWrapMetrics`；`EditorDocumentTier`（≤2 MiB 标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB Rust 虚拟化）+ 异步分页 `VirtualizedCodeView`（零绘制线程 FFI） | Waves 1 & 4（`main`） |
+| **大文件与标签切换引擎（Phase 0–2）** | 3 级文档模式 + 内存预算 Warm Pool + Rust `memmap2`/`ropey`/`memchr` | **Warm Tab Pool** 升级至 全局 16 个视图 / 24 MiB 原始 UTF-8 预算；`allowsNonContiguousLayout = true` + 局部视口排字；`updateNSView` O(1) `bufferRevision` + `applyLineIndexEdit` O(1) 增量 `softWrapMetrics`；`EditorDocumentTier`（≤2 MiB 标准 / 2–20 MiB 快速原生 / >20 MiB–2 GiB Rust 虚拟化）+ 异步分页 `VirtualizedCodeView`（零绘制线程 FFI） | Waves 1 & 4（`main`） |
 | **Rust 核心热路径组件化** | 搜索 / 模糊匹配 / Markdown / 结构化解析 / 空闲线程 | 接入 `roaring` + `rustc-hash` + `rayon` + `nucleo-matcher` + `memchr`、`comrak` + `syntect`/`two-face`、`jsonc-parser` / `saphyr-parser` / `roxmltree` / `toml_edit`、`sqlparser` AST；LSP 维护改 `Condvar`、`macidea-git-host` 改 `libc::poll` 消除 10ms 忙轮询 | Waves 1–3（`main`） |
 | **Go / Rust / Python 语法与语义高亮** | 单趟词法 + `gopls` 语义层 | 单趟词法（Go/Rust/Python + JSON/YAML/XML/TOML）+ `gopls` `ui.semanticTokens: true` + `LanguageSyntaxProfileRegistry.revision` O(1) 增量失效 | `main` |
 | **AI Agent 流式渲染** | 长回复流式重绘开销 | 原生 SwiftUI 分块 Markdown 渲染（零 `WKWebView`、`Equatable` 块缓存、`isClosed` 缓存门控）+ 40ms 首尾合并流式 delta（结构事件/审批/完成同步冲刷） | Waves 3 & AI Agent |
@@ -86,7 +111,7 @@
 ### 3.1 2026-11-30 / 2026-12-01 已闭环（Waves 1–7 & Codex CLI 多轮全闭环）
 
 - **数据安全与边界红线**：`sqlparser` AST SQL 校验、SQLite/PostgreSQL/MySQL 数据库层只读事务强保证、SQLite/MySQL 恢复路径异常必还原外键检查（失败关闭毒化连接防止回池）、`macidea-db-mcp` 写 `stdin` 前启动超时并按进程组回收、FFI 全入口 `catch_unwind`、`MacURLSessionTransport` 取消安全状态机、`SearchFeatureModel` 替换前 `sourceText` 新鲜度强校验与重复路径安全合并、`MacRawProcessSession` 并发锁与异步终止期间注册表保活、`posix_spawn` 信号掩码重置。
-- **大文件与编辑器热路径（Phase 0–2）**：`allowsNonContiguousLayout = true`、移除全部全量 `ensureLayout`、`updateNSView` O(1) `bufferRevision`、`applyLineIndexEdit` O(1) 增量 `softWrapMetrics`、`EditorDocumentTier` 三级模式（含动态变大/缩小重分类与磁盘换 inode 重开句柄）、16 标签 / 128 MiB 预算 Warm Pool、Rust `memmap2`+`ropey`+`memchr` 句柄 C ABI（支持 20 MiB–2 GiB 文件与 Unicode 忽略大小写流式查找）及 AppKit 异步分页 `VirtualizedCodeView`。
+- **大文件与编辑器热路径（Phase 0–2）**：`allowsNonContiguousLayout = true`、移除全部全量 `ensureLayout`、`updateNSView` O(1) `bufferRevision`、`applyLineIndexEdit` O(1) 增量 `softWrapMetrics`、`EditorDocumentTier` 三级模式（含动态变大/缩小重分类与磁盘换 inode 重开句柄）、全局 16 个视图 / 24 MiB 原始 UTF-8 预算 Warm Pool、Rust `memmap2`+`ropey`+`memchr` 句柄 C ABI（支持 20 MiB–2 GiB 文件与 Unicode 忽略大小写流式查找）及 AppKit 异步分页 `VirtualizedCodeView`。
 - **成熟 Rust 组件化与空闲降耗**：`roaring` + `rustc-hash` Trigram 索引、`rayon` 并行遍历、`nucleo-matcher` 模糊匹配、`comrak` + `syntect`/`two-face` Markdown 高亮与 Markmap 替换销毁、`jsonc-parser`/`saphyr-parser`/`roxmltree`/`toml_edit` 离线结构化数据引擎（含 JSONL 逐行解析）、LSP 维护线程 `Condvar` 化、`macidea-git-host` `libc::poll` 化。
 - **Wave 7 Git / Diff / 输出流 / 壁纸与 DB Sidecar 热路径优化**：
   - **Git 智能刷新与批量暂存**：`GitFeatureModel` 分离普通工作区变更与元数据/引用变更（普通保存跳过全量 5,000 条 Git Log 重载，commit/checkout/fetch/push/branch/tag 显式刷新），多文件 stage/unstage 按仓库分组为单次 `--pathspec-from-file=-` 批量调用。

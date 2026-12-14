@@ -7,7 +7,9 @@ import MacIDEADebugModule
 /// Platform composition roots construct this graph with their own adapters.
 @MainActor
 final class AppServices {
+    var updateIndexFocus: (URL?) -> Void = { _ in }
     let moduleRuntime: ModuleRuntime
+    let moduleLifecycleCoordinator: ModuleLifecycleCoordinator
     let pluginManager: any PluginManaging
     let pluginCatalog: ValidatedPluginCatalog
     /// Unified language-pack composition. The derived catalog and focused
@@ -111,6 +113,7 @@ final class AppServices {
         diagnosticsExportService: DiagnosticsExportService? = nil
     ) {
         self.moduleRuntime = moduleRuntime
+        moduleLifecycleCoordinator = ModuleLifecycleCoordinator(runtime: moduleRuntime)
         self.pluginManager = pluginManager
         self.pluginCatalog = pluginCatalog
         self.languageProviderCatalogSource = languageProviderCatalogSource

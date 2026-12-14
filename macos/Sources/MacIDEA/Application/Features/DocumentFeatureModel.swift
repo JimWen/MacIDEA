@@ -312,6 +312,12 @@ final class DocumentFeatureModel: ObservableObject {
         standaloneFileLoadState = .idle
     }
 
+    func cancelPendingFileOpen(_ url: URL) {
+        guard let pending = pendingFileOpenRequests.removeValue(forKey: url.standardizedFileURL.path) else { return }
+        pending.task.cancel()
+        if latestFileOpenRequestID == pending.id { latestFileOpenRequestID = nil }
+    }
+
     func isLoadingForActivation(_ url: URL) -> Bool {
         guard let pending = pendingFileOpenRequests[url.standardizedFileURL.path] else { return false }
         return pending.id == latestFileOpenRequestID && !pending.isPreview

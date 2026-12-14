@@ -11,6 +11,7 @@ mod fetch_execution;
 #[allow(dead_code)]
 pub(crate) mod graph;
 mod history;
+pub(crate) use history::trim_idle_history;
 mod mutations;
 mod patch_exchange;
 mod progress;

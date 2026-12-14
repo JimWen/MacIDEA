@@ -7,6 +7,32 @@ import Testing
 @Suite("Language server push event wait pump")
 struct LanguageServerEventWaitTests {
     @Test
+    func phase2BackendRemainsOwnedUntilTerminalDeliveryAndDestroy() async throws {
+        let core = FakeWaitableLanguageServerCore(deferTerminal: true)
+        let session = LanguageServerRuntimeSession(
+            providerID: "go", executableURL: URL(fileURLWithPath: "/fixture/gopls"),
+            arguments: [], environment: [:], core: core
+        )
+        defer { core.shutdown() }
+        try session.start(rootURL: URL(fileURLWithPath: "/fixture"), workspaceFingerprint: nil)
+        session.stop()
+        session.stop()
+        try await core.stopRequested.wait(timeout: .seconds(1))
+        #expect(session.ownsBackend)
+        #expect(core.destroyedSessionIDs.isEmpty)
+        let joined = AsyncSignal()
+        let waiter = Task { @MainActor in
+            await session.waitForTeardown()
+            joined.signal()
+        }
+        defer { waiter.cancel() }
+        core.enqueue(.events([LanguageServerRuntimeEvent(type: "stateChanged", state: "stopped")]))
+        try await joined.wait(timeout: .seconds(1))
+        #expect(!session.ownsBackend)
+        #expect(core.destroyedSessionIDs == ["session-wait-1"])
+    }
+
+    @Test
     func waitableCoreDeliversOrderedBatchesWithoutPollingAndReleasesOnStop() async throws {
         let core = FakeWaitableLanguageServerCore()
         let session = LanguageServerRuntimeSession(
@@ -104,6 +130,7 @@ struct LanguageServerEventWaitTests {
         // Stop session: backend pushes terminal stateChanged("stopped") immediately.
         session.stop()
         try await stoppedGate.wait(timeout: .seconds(2))
+        try await core.destroyed.wait(timeout: .seconds(1))
         #expect(core.destroyedSessionIDs == ["session-wait-1"])
         #expect(core.pollCalls == 0)
     }
@@ -154,6 +181,7 @@ struct LanguageServerEventWaitTests {
 
         #expect(hoverError != nil)
         #expect(!session.isRunning)
+        try await core.destroyed.wait(timeout: .seconds(1))
         #expect(core.destroyedSessionIDs == ["session-wait-1"])
     }
 
@@ -215,6 +243,7 @@ struct LanguageServerEventWaitTests {
         // `@MainActor` finished handling batch 1.
         #expect(waitCallsObservedDuringBatch1 == 1)
         #expect(core.waitCalls == 3)
+        try await core.destroyed.wait(timeout: .seconds(1))
         #expect(core.destroyedSessionIDs == ["session-wait-1"])
     }
 
@@ -267,6 +296,7 @@ struct LanguageServerEventWaitTests {
         #expect(recordedFailure?.message?.contains("poisoned") == true)
         #expect(errorLogs.contains { $0.contains("poisoned") })
         #expect(!session.isRunning)
+        try await core.destroyed.wait(timeout: .seconds(1))
         #expect(core.destroyedSessionIDs == ["session-wait-1"])
     }
 }
@@ -316,6 +346,12 @@ private final class AsyncSignal: @unchecked Sendable {
 }
 
 private final class FakeWaitableLanguageServerCore: WaitableLanguageServerRuntimeCore, @unchecked Sendable {
+    let destroyed = AsyncSignal()
+    let stopRequested = AsyncSignal()
+    private let deferTerminal: Bool
+
+    init(deferTerminal: Bool = false) { self.deferTerminal = deferTerminal }
+
     private let condition = NSCondition()
     private var queue: [LanguageServerWaitEventsOutcome] = []
     private var closed = false
@@ -384,6 +420,8 @@ private final class FakeWaitableLanguageServerCore: WaitableLanguageServerRuntim
     }
 
     func stopLanguageServer(sessionID _: String) {
+        stopRequested.signal()
+        guard !deferTerminal else { return }
         enqueue(.events([LanguageServerRuntimeEvent(type: "stateChanged", state: "stopped")]))
     }
 
@@ -456,6 +494,7 @@ private final class FakeWaitableLanguageServerCore: WaitableLanguageServerRuntim
     }
 
     func destroyLanguageServer(sessionID: String) {
+        defer { destroyed.signal() }
         condition.lock()
         _destroyedSessionIDs.append(sessionID)
         condition.broadcast()

@@ -155,6 +155,9 @@ pub struct SyncDocumentRequest {
     /// replay is accepted only when it produces that snapshot exactly.
     #[serde(default)]
     pub text_is_snapshot: bool,
+    /// Force an authoritative full notification even for identical text.
+    #[serde(default)]
+    pub force_full_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,6 +168,8 @@ pub struct SyncDocumentResponse {
     pub document_version: i64,
     /// `false` when the submitted text was already synchronized.
     pub changed: bool,
+    /// True only after a document notification was sent to the child.
+    pub wire_applied: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1001,6 +1006,7 @@ impl RuntimeSession {
         let mut messages = Vec::new();
         let mut stale_cancellations = Vec::new();
         let document_version;
+        let wire_applied;
         let outbound_order = self.lock_outbound_order()?;
         {
             let mut state = self.lock_state()?;
@@ -1009,10 +1015,14 @@ impl RuntimeSession {
                 // Hosts commonly publish both a ranged edit and the resulting
                 // full text. Repeating that full text must not create another
                 // JDTLS reconciliation cycle or advance the semantic version.
-                if request.content_changes.is_empty() && document.text == request.text {
+                if !request.force_full_sync
+                    && request.content_changes.is_empty()
+                    && document.text == request.text
+                {
                     return Ok(SyncDocumentResponse {
                         document_version: document.version.max(1),
                         changed: false,
+                        wire_applied: false,
                     });
                 }
             }
@@ -1035,7 +1045,11 @@ impl RuntimeSession {
                         state: state.client.clone(),
                         uri: uri.clone(),
                         text: request.text,
-                        content_changes: request.content_changes,
+                        content_changes: if request.force_full_sync {
+                            Vec::new()
+                        } else {
+                            request.content_changes
+                        },
                     };
                     if request.text_is_snapshot {
                         change_document_with_snapshot(change)?
@@ -1081,11 +1095,13 @@ impl RuntimeSession {
                 document_version = 1;
             }
         }
+        wire_applied = !messages.is_empty();
         messages.extend(stale_cancellations);
         self.send_messages_or_fail(&outbound_order, messages, "documentSync")?;
         Ok(SyncDocumentResponse {
             document_version,
             changed: true,
+            wire_applied,
         })
     }
 
@@ -3728,6 +3744,7 @@ mod tests {
             self.session()
                 .sync_document(SyncDocumentRequest {
                     text_is_snapshot: false,
+                    force_full_sync: false,
                     session_id: self.session_id.clone(),
                     uri: uri.to_string(),
                     language_id: "go".to_string(),
@@ -4205,6 +4222,7 @@ mod tests {
             edit_start.wait();
             edit_session.sync_document(SyncDocumentRequest {
                 text_is_snapshot: false,
+                force_full_sync: false,
                 session_id: edit_session_id,
                 uri: second_uri.to_string(),
                 language_id: "java".to_string(),
@@ -4304,6 +4322,32 @@ mod tests {
             ]
         );
         assert_eq!(harness.snapshot().open_documents[uri].version, 2);
+    }
+
+    #[test]
+    fn forced_snapshot_ack_distinguishes_deferred_deduplicated_and_sent() {
+        let mut harness = Harness::start(|_| {});
+        let mut request = SyncDocumentRequest {
+            session_id: harness.session_id.clone(),
+            uri: "file:///workspace/main.go".into(),
+            language_id: "go".into(),
+            text: "package main".into(),
+            content_changes: vec![],
+            text_is_snapshot: true,
+            force_full_sync: true,
+        };
+        let deferred = harness.session().sync_document(request.clone()).unwrap();
+        assert!(!deferred.wire_applied && deferred.changed);
+        assert_eq!(deferred.document_version, 1);
+        harness.server.complete_initialize(ready_capabilities());
+        harness.await_state(LspLifecycleState::Ready);
+        request.force_full_sync = false;
+        let noop = harness.session().sync_document(request.clone()).unwrap();
+        assert!(!noop.changed && !noop.wire_applied);
+        request.force_full_sync = true;
+        let sent = harness.session().sync_document(request).unwrap();
+        assert!(sent.changed && sent.wire_applied);
+        assert_eq!(sent.document_version, 2);
     }
 
     #[test]
@@ -4921,6 +4965,7 @@ mod tests {
             .session()
             .sync_document(SyncDocumentRequest {
                 text_is_snapshot: false,
+                force_full_sync: false,
                 session_id: harness.session_id.clone(),
                 uri: "file:///workspace/main.go".to_string(),
                 language_id: "go".to_string(),
@@ -5344,6 +5389,7 @@ mod tests {
         old_session
             .sync_document(SyncDocumentRequest {
                 text_is_snapshot: false,
+                force_full_sync: false,
                 session_id: old.session_id.clone(),
                 uri: uri.to_string(),
                 language_id: "go".to_string(),
@@ -5407,6 +5453,7 @@ mod tests {
         assert!(old_session
             .sync_document(SyncDocumentRequest {
                 text_is_snapshot: false,
+                force_full_sync: false,
                 session_id: old.session_id.clone(),
                 uri: uri.to_string(),
                 language_id: "go".to_string(),
@@ -5945,6 +5992,7 @@ public class Main {
         session
             .sync_document(SyncDocumentRequest {
                 text_is_snapshot: false,
+                force_full_sync: false,
                 session_id: started.session_id.clone(),
                 uri: source_uri.clone(),
                 language_id: "java".to_string(),

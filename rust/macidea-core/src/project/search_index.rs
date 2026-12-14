@@ -15,7 +15,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock, RwLock, Weak,
+};
 
 /// A workspace-local search index shared by file search, Search Everywhere,
 /// Replace in Files, and zero-LSP lightweight symbol lookup. The postings are
@@ -23,7 +26,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 /// regex, whole-word and unsaved-buffer semantics remain exact.
 pub(crate) struct WorkspaceSearchIndex {
     files: Vec<Option<IndexedFile>>,
-    free_ids: Vec<u32>,
+    live_file_ids: RoaringBitmap,
+    next_file_id: u32,
+    is_compacted: bool,
+    policy_bytes: usize,
     path_to_id: FxHashMap<String, u32>,
     /// Number of indexed descendant files beneath each ancestor directory prefix,
     /// enabling O(1) directory descendant checks during watcher updates.
@@ -53,7 +59,6 @@ pub(crate) enum ContentIndexState {
 pub(crate) struct IndexedFile {
     pub(crate) path: String,
     stamp: Option<FileStamp>,
-    trigrams: Vec<u32>,
     content_state: ContentIndexState,
     /// True only when the text contains a non-ASCII scalar that Unicode simple-case-folds
     /// to ASCII (`U+017F` long s -> `s`, `U+212A` Kelvin -> `k`).
@@ -67,7 +72,6 @@ impl IndexedFile {
         Some(index_persistence::PersistedFileEntryRef::new(
             &self.path,
             stamp,
-            &self.trigrams,
             self.content_state,
             self.has_ascii_casefold_non_ascii,
             &self.symbols,
@@ -75,15 +79,34 @@ impl IndexedFile {
     }
 }
 
+/// The only symbol kinds emitted by the source scanners.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum IndexedSymbolKind {
+    /// Type declaration.
+    Type = 0,
+    /// Function, method, or value declaration.
+    Symbol = 1,
+}
+
+impl IndexedSymbolKind {
+    /// Preserve the search contract independently of the compact storage tag.
+    pub(crate) fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Symbol => "symbol",
+        }
+    }
+}
+
 #[derive(Clone)]
 /// Normalized workspace symbol retained for Search Everywhere and lightweight lookup.
 pub(crate) struct IndexedSymbol {
     pub(crate) name: String,
-    pub(crate) kind: String,
+    pub(crate) kind: IndexedSymbolKind,
     pub(crate) line: usize,
     pub(crate) utf16_column: usize,
     pub(crate) signature: String,
-    pub(crate) doc_comment: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +138,50 @@ struct IndexKey {
 type SharedIndex = Arc<RwLock<WorkspaceSearchIndex>>;
 type IndexSlot = Arc<Mutex<Option<SharedIndex>>>;
 
-const MAX_CACHED_INDEXES: usize = 4;
+const MAX_CACHED_BYTES: usize = 256 * 1024 * 1024;
+
+/// A request pins its slot up to the last read guard, including early returns.
+pub(crate) struct IndexQuery<'a> {
+    store: &'a Mutex<SearchIndexCache>,
+    index: Option<SharedIndex>,
+    pin: Option<IndexSlot>,
+}
+
+impl std::ops::Deref for IndexQuery<'_> {
+    type Target = SharedIndex;
+    fn deref(&self) -> &Self::Target {
+        self.index.as_ref().unwrap()
+    }
+}
+
+impl Drop for IndexQuery<'_> {
+    fn drop(&mut self) {
+        drop(self.index.take());
+        drop(self.pin.take());
+        enforce_budget(self.store);
+    }
+}
+
+fn enforce_budget(store: &Mutex<SearchIndexCache>) {
+    let evicted = store.lock().is_ok_and(|mut cache| cache.trim(false));
+    if evicted {
+        pressure_relief();
+    }
+}
+
+fn pressure_relief() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: null selects all malloc zones and zero requests best-effort relief.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 const MAX_CONCURRENT_PERSISTS: usize = 2;
 const PARALLEL_EXTRACTION_THRESHOLD: usize = 16;
 const EXTRACTION_BATCH_SIZE: usize = 1024;
@@ -135,13 +201,23 @@ fn in_flight_persists() -> &'static Mutex<FxHashSet<PathBuf>> {
     IN_FLIGHT_PERSISTS.get_or_init(|| Mutex::new(FxHashSet::default()))
 }
 
-fn save_index_snapshot(index: &WorkspaceSearchIndex, pending: &PendingSnapshotPersist) {
+fn save_index_snapshot(
+    index: &WorkspaceSearchIndex,
+    pending: &PendingSnapshotPersist,
+    cancelled: &AtomicBool,
+) {
+    if !index.is_compacted || cancelled.load(Ordering::Relaxed) {
+        return;
+    }
     let entry_count = index
         .files
         .iter()
         .filter_map(Option::as_ref)
         .filter(|file| file.stamp.is_some())
         .count();
+    if entry_count != index.files.len() {
+        return;
+    }
     let entries = index
         .files
         .iter()
@@ -154,10 +230,16 @@ fn save_index_snapshot(index: &WorkspaceSearchIndex, pending: &PendingSnapshotPe
         pending.gitignore_fingerprint,
         entry_count,
         entries,
+        &index.postings,
+        cancelled,
     );
 }
 
-fn spawn_background_persist(index: SharedIndex, pending: PendingSnapshotPersist) {
+fn spawn_background_persist(
+    index: Weak<RwLock<WorkspaceSearchIndex>>,
+    pending: PendingSnapshotPersist,
+    cancelled: Arc<AtomicBool>,
+) {
     let snapshot_path = index_persistence::snapshot_path_in(
         &pending.cache_dir,
         &pending.root,
@@ -189,20 +271,36 @@ fn spawn_background_persist(index: SharedIndex, pending: PendingSnapshotPersist)
         .name("macidea-idx-save".to_string())
         .spawn(move || {
             let _guard = guard;
-            if let Ok(read_guard) = index.read() {
-                save_index_snapshot(&read_guard, &pending);
+            if cancelled.load(Ordering::Relaxed) {
+                return;
             }
+            let Some(index) = index.upgrade() else {
+                return;
+            };
+            if let Ok(read_guard) = index.read() {
+                save_index_snapshot(&read_guard, &pending, &cancelled);
+            };
         });
 }
 
 struct CachedIndexEntry {
     slot: IndexSlot,
     last_used_seq: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for CachedIndexEntry {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 struct SearchIndexCache {
     entries: HashMap<IndexKey, CachedIndexEntry>,
     next_seq: u64,
+    focused: Option<PathBuf>,
+    byte_limit: usize,
+    evicted: Vec<Weak<RwLock<WorkspaceSearchIndex>>>,
 }
 
 impl SearchIndexCache {
@@ -210,6 +308,9 @@ impl SearchIndexCache {
         Self {
             entries: HashMap::new(),
             next_seq: 1,
+            focused: None,
+            byte_limit: MAX_CACHED_BYTES,
+            evicted: Vec::new(),
         }
     }
 
@@ -228,27 +329,51 @@ impl SearchIndexCache {
                 .or_insert_with(|| CachedIndexEntry {
                     slot: Arc::new(Mutex::new(None)),
                     last_used_seq: seq,
+                    cancelled: Arc::new(AtomicBool::new(false)),
                 });
             entry.last_used_seq = seq;
             Arc::clone(&entry.slot)
         };
-        self.evict_lru_if_needed(cache_key);
         slot
     }
 
-    fn evict_lru_if_needed(&mut self, keep_key: &IndexKey) {
-        while self.entries.len() > MAX_CACHED_INDEXES {
-            let Some(victim_key) = self
+    fn cached_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(|entry| {
+                let slot = entry.slot.try_lock().ok()?;
+                let index = slot.as_ref()?.try_read().ok()?;
+                Some(index.policy_bytes)
+            })
+            .sum()
+    }
+
+    fn trim(&mut self, all_inactive: bool) -> bool {
+        self.evicted.retain(|index| index.strong_count() != 0);
+        let mut removed = false;
+        while all_inactive || self.cached_bytes() > self.byte_limit {
+            let Some(key) = self
                 .entries
                 .iter()
-                .filter(|(k, _)| *k != keep_key)
+                .filter(|(key, entry)| {
+                    self.focused.as_ref() != Some(&key.root) && Arc::strong_count(&entry.slot) == 1
+                })
                 .min_by_key(|(_, entry)| entry.last_used_seq)
-                .map(|(k, _)| k.clone())
+                .map(|(key, _)| key.clone())
             else {
                 break;
             };
-            self.entries.remove(&victim_key);
+            if let Some(entry) = self.entries.remove(&key) {
+                entry.cancelled.store(true, Ordering::Release);
+                if let Ok(slot) = entry.slot.try_lock() {
+                    if let Some(index) = slot.as_ref() {
+                        self.evicted.push(Arc::downgrade(index));
+                    }
+                }
+                removed = true;
+            }
         }
+        removed
     }
 
     fn matching_slots_touching_lru(&mut self, root: &Path) -> Vec<IndexSlot> {
@@ -288,6 +413,51 @@ impl SearchIndexCache {
     }
 }
 
+/// Optional focus change and memory pressure level from the host.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachePolicyRequest {
+    focused_root: Option<PathBuf>,
+    #[serde(default)]
+    trim: bool,
+    #[serde(default)]
+    critical: bool,
+}
+
+/// Policy accounting excludes temporary search results and the allocator's free lists.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachePolicyStats {
+    index_cache_bytes: usize,
+    evicted_strong_references: usize,
+}
+
+/// Protect the focused root and current requests while trimming inactive workspaces.
+pub(crate) fn cache_policy(request: CachePolicyRequest) -> Result<CachePolicyStats, CoreError> {
+    let focus = request
+        .focused_root
+        .map(|root| root.canonicalize().unwrap_or(root));
+    let mut store = cache()
+        .lock()
+        .map_err(|_| CoreError::new(ErrorCode::Unknown, "Search index lock was poisoned"))?;
+    if let Some(root) = focus {
+        store.focused = (!root.as_os_str().is_empty()).then_some(root);
+    }
+    let removed = store.trim(request.trim || request.critical);
+    let stats = CachePolicyStats {
+        index_cache_bytes: store.cached_bytes(),
+        evicted_strong_references: store.evicted.iter().map(Weak::strong_count).sum(),
+    };
+    drop(store);
+    if request.critical {
+        crate::git::trim_idle_history();
+    }
+    if removed || request.trim || request.critical {
+        pressure_relief();
+    }
+    Ok(stats)
+}
+
 static INDEX_CACHE: OnceLock<Mutex<SearchIndexCache>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<SearchIndexCache> {
@@ -302,37 +472,51 @@ fn key(root: &Path, rules: &VisibilityRules) -> IndexKey {
     }
 }
 
-fn get_or_build_in(
-    store: &Mutex<SearchIndexCache>,
+fn get_or_build_in<'a>(
+    store: &'a Mutex<SearchIndexCache>,
     root: &Path,
     rules: &VisibilityRules,
-) -> Result<SharedIndex, CoreError> {
+) -> Result<IndexQuery<'a>, CoreError> {
     // Deduplicate concurrent builds per workspace key without holding the global
     // cache lock across directory traversal and file reads of unrelated workspaces.
     let cache_key = key(root, rules);
-    let slot = {
+    let (slot, cancelled) = {
         let mut indexes = store
             .lock()
             .map_err(|_| CoreError::new(ErrorCode::Unknown, "Search index lock was poisoned"))?;
-        indexes.get_or_insert_slot(&cache_key)
+        (
+            indexes.get_or_insert_slot(&cache_key),
+            indexes.entries[&cache_key].cancelled.clone(),
+        )
     };
     let mut entry = slot
         .lock()
         .map_err(|_| CoreError::new(ErrorCode::Unknown, "Search index slot lock was poisoned"))?;
     if let Some(index) = entry.as_ref() {
-        return Ok(Arc::clone(index));
+        return Ok(IndexQuery {
+            store,
+            index: Some(index.clone()),
+            pin: Some(slot.clone()),
+        });
     }
     let (built, pending_persist) = WorkspaceSearchIndex::build_for_cache(root, rules)?;
     let index = Arc::new(RwLock::new(built));
     *entry = Some(Arc::clone(&index));
     drop(entry);
     if let Some(pending) = pending_persist {
-        spawn_background_persist(Arc::clone(&index), pending);
+        if let Ok(mut guard) = index.write() {
+            guard.compact();
+        }
+        spawn_background_persist(Arc::downgrade(&index), pending, cancelled);
     }
-    Ok(index)
+    Ok(IndexQuery {
+        store,
+        index: Some(index),
+        pin: Some(slot),
+    })
 }
 
-fn get_cached_in(store: &Mutex<SearchIndexCache>, root: &Path) -> Option<SharedIndex> {
+fn get_cached_in<'a>(store: &'a Mutex<SearchIndexCache>, root: &Path) -> Option<IndexQuery<'a>> {
     let slots = {
         let Ok(mut indexes) = store.lock() else {
             return None;
@@ -343,7 +527,11 @@ fn get_cached_in(store: &Mutex<SearchIndexCache>, root: &Path) -> Option<SharedI
         // Never block lightweight editor interactions on an in-flight disk build.
         if let Ok(guard) = slot.try_lock() {
             if let Some(index) = guard.as_ref() {
-                return Some(Arc::clone(index));
+                return Some(IndexQuery {
+                    store,
+                    index: Some(index.clone()),
+                    pin: Some(slot.clone()),
+                });
             }
         }
     }
@@ -357,11 +545,14 @@ fn invalidate_root_in(store: &Mutex<SearchIndexCache>, root: &Path) {
     indexes.invalidate_root(root);
 }
 
-pub(crate) fn get_or_build(root: &Path, rules: &VisibilityRules) -> Result<SharedIndex, CoreError> {
+pub(crate) fn get_or_build(
+    root: &Path,
+    rules: &VisibilityRules,
+) -> Result<IndexQuery<'static>, CoreError> {
     get_or_build_in(cache(), root, rules)
 }
 
-pub(crate) fn get_cached(root: &Path) -> Option<SharedIndex> {
+pub(crate) fn get_cached(root: &Path) -> Option<IndexQuery<'static>> {
     get_cached_in(cache(), root)
 }
 
@@ -400,6 +591,7 @@ pub(crate) fn update_cached_file(root: &Path, path: &Path) {
                 true
             } else {
                 guard.update_file(root, &absolute, &relative, metadata.as_ref(), &rules);
+                guard.compact_if_needed();
                 false
             }
         } else {
@@ -409,6 +601,7 @@ pub(crate) fn update_cached_file(root: &Path, path: &Path) {
             *slot_guard = None;
         }
     }
+    enforce_budget(cache());
 }
 
 /// Updates existing files in-place when a watcher reports file-only changes.
@@ -432,7 +625,12 @@ pub(crate) fn update_paths(
     let Some(index) = slot.lock().ok().and_then(|guard| guard.clone()) else {
         return UpdateOutcome::NotIndexed;
     };
-    let Ok(mut index) = index.write() else {
+    let query = IndexQuery {
+        store: cache(),
+        index: Some(index),
+        pin: Some(slot),
+    };
+    let Ok(mut index) = query.write() else {
         return UpdateOutcome::RequiresRebuild;
     };
 
@@ -456,6 +654,7 @@ pub(crate) fn update_paths(
         }
         index.update_file(root, &absolute, &relative, metadata.as_ref(), rules);
     }
+    index.compact_if_needed();
     UpdateOutcome::Updated
 }
 
@@ -520,18 +719,26 @@ impl WorkspaceSearchIndex {
         let rules_fingerprint = index_persistence::fingerprint_rules(rules);
         let gitignore_fingerprint: [u8; 32] = gitignore_hasher.finalize().into();
         let persisted = cache_dir.and_then(|dir| {
+            let stamps: FxHashMap<_, _> = collected
+                .iter()
+                .filter_map(|(path, stamp)| Some((relative_path(path, root), (*stamp)?)))
+                .collect();
             index_persistence::load_snapshot_in(
                 dir,
                 root,
                 &rules_fingerprint,
                 &gitignore_fingerprint,
+                |path, stamp| stamps.get(path) == Some(&stamp),
             )
         });
 
         let postings_capacity = if collected.len() >= 128 { 16_384 } else { 0 };
         let mut index = Self {
             files: Vec::with_capacity(collected.len()),
-            free_ids: Vec::new(),
+            live_file_ids: RoaringBitmap::new(),
+            next_file_id: 0,
+            is_compacted: false,
+            policy_bytes: 0,
             path_to_id: FxHashMap::with_capacity_and_hasher(collected.len(), Default::default()),
             directory_descendant_counts: FxHashMap::default(),
             postings: FxHashMap::with_capacity_and_hasher(postings_capacity, Default::default()),
@@ -540,7 +747,12 @@ impl WorkspaceSearchIndex {
         };
 
         let persisted_entries = persisted.as_ref().map(|loaded| loaded.entry_count);
-        let mut reusable_map = persisted.map(|loaded| loaded.entries).unwrap_or_default();
+        let mut reusable_map = persisted
+            .map(|loaded| {
+                index.postings = loaded.postings;
+                loaded.entries
+            })
+            .unwrap_or_default();
 
         let mut reused_count = 0usize;
         let persist_enabled = index.skipped_paths.is_empty() && cache_dir.is_some();
@@ -617,25 +829,22 @@ impl WorkspaceSearchIndex {
             }
             total_collected
         } else {
+            let mut remap = vec![u32::MAX; persisted_entries.unwrap_or_default()];
             let mut misses: Vec<(PathBuf, String, Option<FileStamp>)> = Vec::new();
             for (path, stamp) in collected {
                 crate::protocol::cancellation::check()?;
                 let relative = relative_path(&path, root);
                 if let Some(live_stamp) = stamp {
-                    if let Some(cached) = reusable_map.remove(&relative) {
+                    if let Some((old_id, cached)) = reusable_map.remove(&relative) {
                         if cached.stamp == live_stamp {
-                            if let Some((
-                                rel,
-                                trigrams,
-                                state,
-                                symbols,
-                                has_ascii_casefold_non_ascii,
-                            )) = cached.into_extracted()
+                            if let Some((rel, state, symbols, has_ascii_casefold_non_ascii)) =
+                                cached.into_extracted()
                             {
+                                remap[old_id as usize] = index.next_file_id;
                                 index.insert_extracted(
                                     rel,
                                     Some(live_stamp),
-                                    trigrams,
+                                    Vec::new(),
                                     state,
                                     symbols,
                                     has_ascii_casefold_non_ascii,
@@ -649,6 +858,13 @@ impl WorkspaceSearchIndex {
                 misses.push((path, relative, stamp));
             }
             drop(reusable_map);
+            if remap
+                .iter()
+                .enumerate()
+                .any(|(old, &new)| old as u32 != new)
+            {
+                index.remap_postings(&remap);
+            }
 
             let miss_count = misses.len();
             // Process only cache-miss files in bounded chunks so peak intermediate memory
@@ -732,9 +948,11 @@ impl WorkspaceSearchIndex {
             None
         };
 
+        index.recount_bytes();
         if persist_sync {
+            index.compact();
             if let Some(pending) = pending_persist.as_ref() {
-                save_index_snapshot(&index, pending);
+                save_index_snapshot(&index, pending, &AtomicBool::new(false));
             }
             return Ok((index, reused_count, None));
         }
@@ -767,10 +985,14 @@ impl WorkspaceSearchIndex {
         if let Some(existing) = self.path_to_id.get(&relative).copied() {
             self.remove_id(existing);
         }
-        let id = self
-            .free_ids
-            .pop()
-            .unwrap_or_else(|| u32::try_from(self.files.len()).expect("search index is too large"));
+        self.is_compacted = false;
+        let id = self.next_file_id;
+        self.next_file_id = id.checked_add(1).expect("search index exhausted file IDs");
+        self.live_file_ids.insert(id);
+        self.policy_bytes += relative.len() * 2
+            + std::mem::size_of::<IndexedFile>()
+            + trigrams.len() * 4
+            + symbols.iter().map(symbol_bytes).sum::<usize>();
         for &trigram in &trigrams {
             let posting = self.postings.entry(trigram).or_default();
             if posting.try_push(id).is_err() {
@@ -788,7 +1010,6 @@ impl WorkspaceSearchIndex {
         let file = Some(IndexedFile {
             path: relative.clone(),
             stamp,
-            trigrams,
             content_state,
             has_ascii_casefold_non_ascii,
             symbols,
@@ -836,25 +1057,78 @@ impl WorkspaceSearchIndex {
         let Some(file) = self.files.get_mut(id as usize).and_then(Option::take) else {
             return;
         };
-        for trigram in file.trigrams {
-            if let Some(posting) = self.postings.get_mut(&trigram) {
-                posting.remove(id);
-                if posting.is_empty() {
-                    self.postings.remove(&trigram);
-                }
-            }
-        }
-        for symbol in &file.symbols {
-            let lower = symbol.name.to_ascii_lowercase();
-            if let Some(entries) = self.symbols_by_lower_name.get_mut(&lower) {
-                entries.retain(|(file_id, _)| *file_id != id);
-                if entries.is_empty() {
-                    self.symbols_by_lower_name.remove(&lower);
-                }
-            }
-        }
+        self.live_file_ids.remove(id);
+        self.is_compacted = false;
         self.decrement_ancestor_counts(&file.path);
-        self.free_ids.push(id);
+    }
+
+    fn remap_postings(&mut self, mapping: &[u32]) {
+        self.postings.retain(|_, bitmap| {
+            *bitmap = bitmap
+                .iter()
+                .map(|id| mapping[id as usize])
+                .filter(|&id| id != u32::MAX)
+                .collect();
+            !bitmap.is_empty()
+        });
+    }
+
+    // Called with exclusive ownership or the write guard, never from the persistence reader.
+    fn compact(&mut self) {
+        if self.live_file_ids.len() != self.next_file_id as u64 {
+            let mut old_to_new = vec![u32::MAX; self.next_file_id as usize];
+            for (new, old) in self.live_file_ids.iter().enumerate() {
+                old_to_new[old as usize] = new as u32;
+            }
+            self.files.retain(Option::is_some);
+            for id in self.path_to_id.values_mut() {
+                *id = old_to_new[*id as usize];
+            }
+            self.symbols_by_lower_name.retain(|_, entries| {
+                entries.retain_mut(|(id, _)| {
+                    *id = old_to_new[*id as usize];
+                    *id != u32::MAX
+                });
+                !entries.is_empty()
+            });
+            self.remap_postings(&old_to_new);
+            self.next_file_id = self.files.len() as u32;
+            self.live_file_ids = (0..self.next_file_id).collect();
+            self.recount_bytes();
+        }
+        self.is_compacted = true;
+    }
+
+    fn compact_if_needed(&mut self) {
+        let dead = self.next_file_id as u64 - self.live_file_ids.len();
+        if dead >= 64 && dead * 4 >= self.next_file_id as u64
+            || self.policy_bytes > MAX_CACHED_BYTES
+        {
+            self.compact();
+        }
+    }
+
+    fn recount_bytes(&mut self) {
+        self.policy_bytes = self.files.capacity() * std::mem::size_of::<Option<IndexedFile>>()
+            + self
+                .files
+                .iter()
+                .flatten()
+                .map(|f| f.path.capacity() * 2 + f.symbols.iter().map(symbol_bytes).sum::<usize>())
+                .sum::<usize>()
+            + self.path_to_id.capacity() * 40
+            + self
+                .directory_descendant_counts
+                .iter()
+                .map(|(name, _)| name.capacity() + 40)
+                .sum::<usize>()
+            + self.live_file_ids.serialized_size()
+            + self.postings.capacity() * 48
+            + self
+                .postings
+                .values()
+                .map(|b| b.serialized_size() + 32)
+                .sum::<usize>();
     }
 
     fn increment_ancestor_counts(&mut self, relative: &str) {
@@ -908,6 +1182,9 @@ impl WorkspaceSearchIndex {
     }
 
     pub(crate) fn file(&self, id: u32) -> Option<&IndexedFile> {
+        if !self.live_file_ids.contains(id) {
+            return None;
+        }
         self.files.get(id as usize).and_then(Option::as_ref)
     }
 
@@ -979,7 +1256,7 @@ impl WorkspaceSearchIndex {
         }
         intersection
             .iter()
-            .filter(|id| self.file(*id).is_some())
+            .filter(|id| self.live_file_ids.contains(*id))
             .collect()
     }
 
@@ -1045,7 +1322,7 @@ impl WorkspaceSearchIndex {
             posting_count: self
                 .postings
                 .values()
-                .map(|bitmap| bitmap.len() as usize)
+                .map(|bitmap| bitmap.intersection_len(&self.live_file_ids) as usize)
                 .sum(),
         }
     }
@@ -1402,6 +1679,13 @@ fn collect_files(
     Ok(())
 }
 
+fn symbol_bytes(symbol: &IndexedSymbol) -> usize {
+    std::mem::size_of::<IndexedSymbol>()
+        + symbol.name.capacity() * 2
+        + symbol.signature.capacity()
+        + 80
+}
+
 fn read_search_data(
     path: &Path,
     relative: &str,
@@ -1430,11 +1714,14 @@ fn read_search_data(
         .into_iter()
         .map(|symbol| IndexedSymbol {
             name: symbol.name,
-            kind: symbol.kind,
+            kind: if symbol.kind == "type" {
+                IndexedSymbolKind::Type
+            } else {
+                IndexedSymbolKind::Symbol
+            },
             line: symbol.line,
             utf16_column: symbol.utf16_column,
             signature: symbol.signature,
-            doc_comment: symbol.doc_comment,
         })
         .collect();
     let has_ascii_casefold_non_ascii = text
@@ -1479,7 +1766,7 @@ fn search_anchor(query: &str, regular_expression: bool) -> Option<String> {
 
 pub(crate) fn make_symbol_match(indexed: &IndexedSymbol, path: String) -> SearchMatch {
     SearchMatch {
-        kind: indexed.kind.clone(),
+        kind: indexed.kind.as_wire_str().to_owned(),
         path,
         line: Some(indexed.line),
         preview: indexed.signature.clone(),
@@ -1541,12 +1828,21 @@ mod cache_eviction_tests {
         // cannot evict or observe entries from this test.
         let store = Mutex::new(SearchIndexCache::new());
         let mut guard = TempWorkspaceGuard::new();
-        for idx in 0..(MAX_CACHED_INDEXES + 2) {
+        assert_eq!(store.lock().unwrap().byte_limit, 256 * 1024 * 1024);
+        let mut oldest = Weak::new();
+        for idx in 0..6 {
             let (_, canonical) = guard.create_workspace(&format!("lru-{}", idx));
-            let _ = get_or_build_in(&store, &canonical, &rules).expect("build search index");
+            let query = get_or_build_in(&store, &canonical, &rules).expect("build search index");
+            if idx == 0 {
+                oldest = Arc::downgrade(&query);
+                store.lock().unwrap().byte_limit = query.read().unwrap().policy_bytes * 2;
+            }
         }
 
-        // The earliest workspace should have been evicted once cache exceeded MAX_CACHED_INDEXES.
+        assert_eq!(oldest.strong_count(), 0);
+        let cache = store.lock().unwrap();
+        assert!(cache.cached_bytes() <= cache.byte_limit);
+        drop(cache);
         assert!(
             get_cached_in(&store, &guard.entries[0].1).is_none(),
             "oldest workspace index should be evicted by LRU cap"
@@ -1564,10 +1860,247 @@ mod cache_eviction_tests {
     }
 
     #[test]
+    fn c_family_index_preserves_declarations_and_full_signatures_across_reload() {
+        use IndexedSymbolKind::{Symbol, Type};
+
+        let mut temp = TempWorkspaceGuard::new();
+        let (_, root) = temp.create_workspace("c-family");
+        let (_, cache_dir) = temp.create_workspace("c-family-cache");
+        let long = format!(
+            "static const char *lookup(const char *{}) {{",
+            "key".repeat(200)
+        );
+        let declarations = [
+            ("source.c", long.as_str(), "lookup", Symbol),
+            (
+                "header.h",
+                "typedef unsigned long Counter;",
+                "Counter",
+                Type,
+            ),
+            ("worker.cc", "void Worker::run() const {}", "run", Symbol),
+            (
+                "engine.cpp",
+                "class Engine final : public Base {",
+                "Engine",
+                Type,
+            ),
+            ("value.cxx", "struct Value { int n; };", "Value", Type),
+            ("mode.hpp", "enum class Mode { Ready };", "Mode", Type),
+            (
+                "api.hh",
+                "int read_value(const Value &v);",
+                "read_value",
+                Symbol,
+            ),
+            ("view.m", "@interface View : NSObject", "View", Type),
+            ("view.mm", "- (void)display:(int)size {", "display", Symbol),
+        ];
+        for (file, line, _, _) in declarations {
+            assert_eq!(
+                crate::project::language_group_for_path(file),
+                Some("c_family")
+            );
+            fs::write(root.join(file), format!("// documentation\n    {line}\n")).unwrap();
+        }
+        let rules = VisibilityRules {
+            hidden_directories: vec![],
+            hidden_file_patterns: vec![],
+        };
+        for warm in [false, true] {
+            let (index, reused) =
+                WorkspaceSearchIndex::build_with_cache_dir(&root, &rules, Some(&cache_dir))
+                    .unwrap();
+            assert_eq!(reused, if warm { index.stats().file_count } else { 0 });
+            for (file, line, name, kind) in declarations {
+                let matches = index.exact_symbols(name);
+                assert_eq!(matches.len(), 1, "{file}: {name}");
+                let (path, symbol) = matches[0];
+                assert_eq!(path, file);
+                assert_eq!(symbol.kind, kind);
+                assert_eq!(symbol.line, 2);
+                assert_eq!(symbol.utf16_column, 4 + line.find(name).unwrap());
+                assert_eq!(symbol.signature, line);
+            }
+        }
+    }
+
+    #[test]
+    fn c_family_ignores_comments_calls_and_control_flow() {
+        let source = r#"/* class Disabled {
+int commented();
+}; */
+// struct Hidden {};
+using namespace std;
+/* 📦 */ struct Record;
+using Handle = Record *;
+typedef struct { int id; } Item;
+typedef struct {
+    double x;
+} Point;
+struct Record *create(void) {
+    if (available()) {
+        return allocate();
+    }
+    const char *label = "void fake()";
+    log_error();
+    return nullptr;
+}"#;
+        let symbols = extract_symbols("records.CPP", source);
+        let names: Vec<_> = symbols
+            .iter()
+            .map(|symbol| (symbol.name.as_str(), symbol.kind.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Record", "type"),
+                ("Handle", "type"),
+                ("Item", "type"),
+                ("Point", "type"),
+                ("create", "symbol")
+            ]
+        );
+        assert_eq!(
+            symbols[0].utf16_column,
+            "/* 📦 */ struct ".encode_utf16().count()
+        );
+    }
+
+    #[test]
+    fn c_family_indexes_tagged_aliases_and_cpp_special_members_without_calls() {
+        let source = r#"typedef struct Tag {
+    int value;
+} PublicName;
+typedef struct Compact { int n; } CompactAlias;
+struct Other { int n; } instance;
+class Worker {
+public:
+    Worker();
+    ~Worker();
+};
+Worker::Worker() {}
+Worker::~Worker() {}
+void use() {
+    Worker::start();
+    Worker();
+    if constexpr (ready) {}
+}"#;
+        let symbols = extract_symbols("worker.cpp", source);
+        let entries: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind.as_str(), s.line))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("Tag", "type", 1),
+                ("PublicName", "type", 3),
+                ("Compact", "type", 4),
+                ("CompactAlias", "type", 4),
+                ("Other", "type", 5),
+                ("Worker", "type", 6),
+                ("Worker", "symbol", 8),
+                ("~Worker", "symbol", 9),
+                ("Worker", "symbol", 11),
+                ("~Worker", "symbol", 12),
+                ("use", "symbol", 13),
+            ]
+        );
+        let lines: Vec<_> = source.lines().collect();
+        for symbol in symbols {
+            let line = lines[symbol.line - 1];
+            assert_eq!(symbol.signature, line.trim());
+            let start = line.find("::").map_or(0, |pos| pos + 2);
+            assert_eq!(
+                symbol.utf16_column,
+                start + line[start..].find(&symbol.name).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn tombstones_filter_both_tables_and_compaction_preserves_signatures() {
+        let mut temp = TempWorkspaceGuard::new();
+        let (_, root) = temp.create_workspace("dense");
+        let rules = VisibilityRules {
+            hidden_directories: vec![],
+            hidden_file_patterns: vec![],
+        };
+        let mut index = WorkspaceSearchIndex::build(&root, &rules).unwrap();
+        let old = index.id_for_path("main.go").unwrap();
+        let path = root.join("main.go");
+        let signature = format!("func longSignature({} int) {{}}", "argument".repeat(100));
+        fs::write(
+            &path,
+            format!("package main\ntype Value struct {{}}\n{signature}"),
+        )
+        .unwrap();
+        index.add_file(&path, "main.go".into(), None);
+        assert!(!index.live_file_ids.contains(old));
+        assert!(index.exact_symbols("hello").is_empty());
+        assert!(index.prefix_symbols("hel", 2).is_empty());
+        assert!(index.candidate_ids("hello", false, true).is_empty());
+        index.compact();
+        assert_eq!(index.id_for_path("main.go"), Some(0));
+        assert_eq!(index.candidate_ids("longSignature", false, true), vec![0]);
+        assert_eq!(
+            index.exact_symbols("longSignature")[0].1.signature,
+            signature
+        );
+        for (name, kind) in [("Value", "type"), ("longSignature", "symbol")] {
+            assert_eq!(
+                make_symbol_match(index.exact_symbols(name)[0].1, "main.go".into()).kind,
+                kind
+            );
+        }
+        fs::write(&path, "// first\nfunc sample() {}").unwrap();
+        assert_eq!(
+            crate::project::disk_documentation(&path, 2).as_deref(),
+            Some("first")
+        );
+        fs::write(&path, "// changed on disk\nfunc sample() {}").unwrap();
+        assert_eq!(
+            crate::project::disk_documentation(&path, 2).as_deref(),
+            Some("changed on disk")
+        );
+        let overlay = extract_symbols("main.go", "// buffer\nfunc sample() {}");
+        assert_eq!(overlay[0].doc_comment.as_deref(), Some("buffer"));
+    }
+
+    #[test]
+    fn pinned_and_focused_slots_survive_pressure_until_release() {
+        let store = Mutex::new(SearchIndexCache::new());
+        let mut temp = TempWorkspaceGuard::new();
+        let (_, root) = temp.create_workspace("pin");
+        let rules = VisibilityRules {
+            hidden_directories: vec![],
+            hidden_file_patterns: vec![],
+        };
+        let query = get_or_build_in(&store, &root, &rules).unwrap();
+        let weak = Arc::downgrade(&query);
+        let mut cache = store.lock().unwrap();
+        cache.byte_limit = 1;
+        assert!(!cache.trim(true));
+        cache.focused = Some(root);
+        drop(cache);
+        drop(query);
+        let mut cache = store.lock().unwrap();
+        assert!(!cache.trim(true));
+        cache.focused = None;
+        assert!(cache.trim(false));
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(cache.cached_bytes(), 0);
+    }
+
+    #[test]
     fn has_descendant_tracks_directory_counts_across_insert_overwrite_and_remove() {
         let mut index = WorkspaceSearchIndex {
             files: Vec::new(),
-            free_ids: Vec::new(),
+            live_file_ids: RoaringBitmap::new(),
+            next_file_id: 0,
+            is_compacted: false,
+            policy_bytes: 0,
             path_to_id: FxHashMap::default(),
             directory_descendant_counts: FxHashMap::default(),
             postings: FxHashMap::default(),
@@ -1793,6 +2326,8 @@ mod cache_eviction_tests {
             WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
                 .expect("warm build");
         assert_eq!(warm_reused, warm.stats().file_count);
+        assert_eq!(cold.postings, warm.postings);
+        assert!(!warm.candidate_ids("alpha_symbol", false, true).is_empty());
         assert_eq!(warm.exact_symbols("alpha_symbol").len(), 1);
 
         // 3. Modifying one file invalidates only that file while still reusing untouched files.
@@ -1811,6 +2346,19 @@ mod cache_eviction_tests {
         // 4. Corrupting the cache file falls back cleanly to live extraction.
         let rules_fp = index_persistence::fingerprint_rules(&rules);
         let cache_file = index_persistence::snapshot_path_in(&cache_dir, &canonical, &rules_fp);
+        use std::io::{Read, Write};
+        let mut legacy = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        legacy.write_all(b"MACIDX02").unwrap();
+        fs::write(&cache_file, legacy.finish().unwrap()).unwrap();
+        let (_, legacy_reused) =
+            WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))
+                .unwrap();
+        assert_eq!(legacy_reused, 0);
+        let mut magic = [0; 8];
+        flate2::read::GzDecoder::new(fs::File::open(&cache_file).unwrap())
+            .read_exact(&mut magic)
+            .unwrap();
+        assert_eq!(&magic, b"MACIDX03");
         fs::write(&cache_file, b"corrupted garbage bytes").expect("corrupt cache");
         let (recovered, recovered_reused) =
             WorkspaceSearchIndex::build_with_cache_dir(&canonical, &rules, Some(&cache_dir))

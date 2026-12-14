@@ -45,6 +45,7 @@ extension RustCoreBridge: LanguageServerRuntimeCore {
     }
 
     func stopLanguageServer(sessionID: String) {
+        // LanguageServerRuntimeSession runs this on its teardown worker and joins it.
         lspStopServer(sessionID: sessionID)
     }
 
@@ -62,7 +63,7 @@ extension RustCoreBridge: LanguageServerRuntimeCore {
         ).map {
             LanguageServerDocumentSync(
                 documentVersion: $0.documentVersion,
-                changed: $0.changed
+                changed: $0.changed, wireApplied: $0.wireApplied
             )
         }.mapError(Self.runtimeFailure)
     }

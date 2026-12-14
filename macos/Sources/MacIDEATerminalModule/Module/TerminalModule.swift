@@ -31,6 +31,7 @@ public final class TerminalModule: MacIDEAModule {
             terminalFactory: terminalFactory,
             shellDiscovery: shellDiscovery
         )
+        feature.moduleLeases = context.leases
         let resource = TerminalSessionResource(feature: feature)
         context.resources.register(resource)
         capability = TerminalModuleCapability(feature: feature)

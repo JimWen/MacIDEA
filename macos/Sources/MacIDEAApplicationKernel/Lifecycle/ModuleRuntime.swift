@@ -3,6 +3,37 @@ import MacIDEAModuleAPI
 
 @MainActor
 public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishing, ModuleContributionPublishing {
+    @MainActor
+    private final class ModuleTeardownRecord {
+        enum Mode { case sleep, shutdown }
+        enum Phase { case preparingForSleep, stoppingInstance, stoppingResources, completed }
+        let generation: UInt64
+        var mode: Mode
+        var phase = Phase.preparingForSleep
+        var hasCalledShutdown = false
+        let instance: any MacIDEAModule
+        let scope: ModuleResourceScope
+        var teardownTask: Task<Void, Never>!
+        var declined: Error?
+        var finished = false
+
+        init(generation: UInt64, mode: Mode, instance: any MacIDEAModule, scope: ModuleResourceScope) {
+            self.generation = generation
+            self.mode = mode
+            self.instance = instance
+            self.scope = scope
+        }
+    }
+
+    private var inFlightTeardowns: [ModuleID: ModuleTeardownRecord] = [:]
+    private var quarantinedTeardowns: [ModuleID: ModuleTeardownRecord] = [:]
+    public private(set) var isShuttingDownAll = false
+    private var shutdownEpoch: UInt64 = 0
+    public var refreshActivityLeases: @MainActor () -> Void = {}
+    private var shutdownAllTask: Task<Void, Never>?
+    private let teardownTimeout: Duration
+    private let terminateProcesses: @MainActor (ModuleID) -> Void
+
     private struct Entry {
         let factory: ModuleFactory
         var resources: ModuleResourceScope
@@ -56,8 +87,12 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
         workspaceURL: URL? = nil,
         configurationStore: (any ModuleConfigurationStore)? = nil,
         recoveryStore: (any ModuleRecoveryStore)? = nil,
-        launchMode: ModuleLaunchMode = .normal
+        launchMode: ModuleLaunchMode = .normal,
+        teardownTimeout: Duration = .seconds(2),
+        terminateProcesses: @escaping @MainActor (ModuleID) -> Void = { _ in }
     ) {
+        self.teardownTimeout = teardownTimeout
+        self.terminateProcesses = terminateProcesses
         self.workspaceURL = workspaceURL
         self.configurationStore = configurationStore
         self.recoveryStore = recoveryStore
@@ -154,13 +189,21 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
 
     @discardableResult
     public func activate(_ id: ModuleID) async throws -> any MacIDEAModule {
-        try await activate(id, ancestors: [])
+        guard !isShuttingDownAll else { throw ModuleRuntimeError.runtimeShuttingDown }
+        return try await activate(id, ancestors: [])
     }
 
     private func activate(
         _ id: ModuleID,
         ancestors: Set<ModuleID>
     ) async throws -> any MacIDEAModule {
+        guard !isShuttingDownAll else { throw ModuleRuntimeError.runtimeShuttingDown }
+        let epoch = shutdownEpoch
+        while let record = inFlightTeardowns[id] {
+            try await join(record, id: id)
+            guard !isShuttingDownAll, epoch == shutdownEpoch else { throw ModuleRuntimeError.runtimeShuttingDown }
+        }
+        guard quarantinedTeardowns[id] == nil else { throw ModuleRuntimeError.moduleQuarantined(id) }
         if ancestors.contains(id) {
             throw ModuleRuntimeError.dependencyCycle([id])
         }
@@ -214,7 +257,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             }
 
             guard var entry = self.entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
-            guard entry.generation == activationGeneration else { throw CancellationError() }
+            guard !self.isShuttingDownAll, entry.generation == activationGeneration else { throw CancellationError() }
             guard !entry.isQuarantined else { throw ModuleRuntimeError.moduleQuarantined(id) }
             guard !entry.isSuppressedBySafeMode else {
                 throw ModuleRuntimeError.optionalModuleUnavailableInSafeMode(id)
@@ -250,7 +293,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
                 // Re-validate the module generation after resuming so a non-blocking
                 // shutdown that ran during activation prevents stale re-installation.
                 guard var latest = self.entries[id],
-                      latest.generation == activationGeneration,
+                      !self.isShuttingDownAll, latest.generation == activationGeneration,
                       latest.isEnabled,
                       !latest.isQuarantined,
                       !latest.isSuppressedBySafeMode else {
@@ -322,6 +365,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
                     self.publishStateChanged(id)
                     throw ModuleRuntimeError.activeResourcesRemain(module: id, kinds: activeKinds)
                 }
+                failedEntry.resources = ModuleResourceScope(moduleID: id)
                 failedEntry.state = .failed(message: error.localizedDescription)
                 self.entries[id] = failedEntry
                 self.publishStateChanged(id)
@@ -345,6 +389,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
 
     public func setEnabled(_ enabled: Bool, for id: ModuleID) async throws {
         guard var entry = entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
+        if enabled, quarantinedTeardowns[id] != nil { throw ModuleRuntimeError.moduleQuarantined(id) }
         if enabled, entry.isSuppressedBySafeMode {
             throw ModuleRuntimeError.optionalModuleUnavailableInSafeMode(id)
         }
@@ -401,7 +446,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
     private func instantiatedDependents(of moduleID: ModuleID) -> [ModuleID] {
         let provided = entries[moduleID]?.factory.manifest.providedCapabilities ?? []
         return entries.values.compactMap { candidate in
-            guard candidate.instance != nil, candidate.factory.manifest.id != moduleID else { return nil }
+            guard candidate.instance != nil || activatingTasks[candidate.factory.manifest.id] != nil || inFlightTeardowns[candidate.factory.manifest.id] != nil || quarantinedTeardowns[candidate.factory.manifest.id] != nil, candidate.factory.manifest.id != moduleID else { return nil }
             let depends = candidate.factory.manifest.dependencies.contains { dependency in
                 switch dependency {
                 case .module(let id): id == moduleID
@@ -422,6 +467,12 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
     }
 
     public func sleep(_ id: ModuleID) async throws {
+        guard !isShuttingDownAll else { throw ModuleRuntimeError.runtimeShuttingDown }
+        guard quarantinedTeardowns[id] == nil else { throw ModuleRuntimeError.moduleQuarantined(id) }
+        guard inFlightTeardowns[id] == nil, activatingTasks[id] == nil else {
+            throw ModuleRuntimeError.teardownInProgress(id)
+        }
+        refreshActivityLeases()
         guard var entry = entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
         let dependents = instantiatedDependents(of: id)
         guard dependents.isEmpty else {
@@ -445,99 +496,196 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             throw ModuleRuntimeError.activeLeasesPreventSleep(module: id, reasons: reasons)
         }
 
+        let record = detach(id, instance: instance, mode: .sleep)
+        try await join(record, id: id)
+        if let error = record.declined { throw error }
+    }
+
+    private func detach(
+        _ id: ModuleID, instance: any MacIDEAModule, mode: ModuleTeardownRecord.Mode
+    ) -> ModuleTeardownRecord {
+        var entry = entries[id]!
+        entry.generation &+= 1
+        let record = ModuleTeardownRecord(
+            generation: entry.generation, mode: mode, instance: instance, scope: entry.resources
+        )
+        entry.resources = ModuleResourceScope(moduleID: id)
+        entry.instance = nil
         entry.state = .preparingToSleep
         entries[id] = entry
-        publishStateChanged(id)
-        do {
-            try await instance.prepareForSleep()
-            await instance.sleep()
-            await entry.resources.stopAllResources()
-            let activeKinds = entry.resources.resourceSnapshots().filter(\.isActive).map(\.kind)
-            guard activeKinds.isEmpty else {
-                entry.state = .sleepBlocked(reason: "Resources remain active")
-                entries[id] = entry
-                publishStateChanged(id)
-                throw ModuleRuntimeError.activeResourcesRemain(module: id, kinds: activeKinds)
-            }
-            entry.resources.releaseStoppedResources()
-            removeCapabilities(providedBy: id)
-            removeContributions(for: id)
-            entry.instance = nil
-            entry.state = .sleeping
-            entries[id] = entry
-            publish(ModuleEvent(source: id, name: "module.sleeping"))
-            publishStateChanged(id)
-        } catch {
-            if case ModuleRuntimeError.activeResourcesRemain = error { throw error }
-            entry.state = .sleepBlocked(reason: error.localizedDescription)
-            entries[id] = entry
-            publishStateChanged(id)
-            throw error
+        removeCapabilities(providedBy: id)
+        removeContributions(for: id)
+        inFlightTeardowns[id] = record
+        record.teardownTask = Task { @MainActor in await runTeardown(record, id: id) }
+        Task { @MainActor in
+            await record.teardownTask.value
+            finish(record, id: id)
         }
+        publishStateChanged(id)
+        return record
+    }
+
+    private func upgrade(_ record: ModuleTeardownRecord, id: ModuleID) {
+        guard record.mode == .sleep else { return }
+        record.mode = .shutdown
+        entries[id]?.generation &+= 1
+    }
+
+    private func runTeardown(_ record: ModuleTeardownRecord, id: ModuleID) async {
+        if record.mode == .sleep {
+            do {
+                try await record.instance.prepareForSleep()
+            } catch {
+                if record.mode == .sleep, entries[id]?.generation == record.generation, !isShuttingDownAll {
+                    record.declined = error
+                    entries[id]?.instance = record.instance
+                    entries[id]?.resources = record.scope
+                    entries[id]?.state = .sleepBlocked(reason: error.localizedDescription)
+                    try? publishCapabilities(of: record.instance, manifest: record.instance.manifest)
+                    moduleContributions[id] = entries[id]?.factory.contributions
+                    inFlightTeardowns[id] = nil
+                    record.phase = .completed
+                    publishStateChanged(id)
+                    return
+                }
+            }
+        }
+        record.phase = .stoppingInstance
+        if record.mode == .sleep { await record.instance.sleep() }
+        await shutdownIfNeeded(record)
+        record.phase = .stoppingResources
+        await record.scope.stopAllResources(timeoutPerResource: teardownTimeout)
+        // Keep the sole owner available for a shutdown upgrade even after a caller timed out.
+        while let stop = record.scope.inFlightStops.values.first { await stop.value }
+        if !record.scope.drained { upgrade(record, id: id) }
+        await shutdownIfNeeded(record)
+        record.phase = .completed
+    }
+
+    private func shutdownIfNeeded(_ record: ModuleTeardownRecord) async {
+        guard record.mode == .shutdown, !record.hasCalledShutdown else { return }
+        record.hasCalledShutdown = true
+        await record.instance.shutdown()
+    }
+
+    private func join(_ record: ModuleTeardownRecord, id: ModuleID) async throws {
+        if await joinModuleTask(record.teardownTask, timeout: teardownTimeout) {
+            finish(record, id: id)
+        } else if inFlightTeardowns[id] === record {
+            quarantine(record, id: id)
+        }
+        if quarantinedTeardowns[id] === record {
+            let kinds = record.scope.resourceSnapshots().filter(\.isActive).map(\.kind)
+            if record.finished && !kinds.isEmpty {
+                throw ModuleRuntimeError.activeResourcesRemain(module: id, kinds: kinds)
+            }
+            throw ModuleRuntimeError.moduleQuarantined(id)
+        }
+    }
+
+    private func quarantine(_ record: ModuleTeardownRecord, id: ModuleID) {
+        guard inFlightTeardowns[id] === record else { return }
+        upgrade(record, id: id)
+        inFlightTeardowns[id] = nil
+        quarantinedTeardowns[id] = record
+        entries[id]?.isQuarantined = true
+        entries[id]?.state = .failed(message: "Module teardown did not drain")
+        terminateProcesses(id)
+        publishStateChanged(id)
+    }
+
+    private func finish(_ record: ModuleTeardownRecord, id: ModuleID) {
+        guard inFlightTeardowns[id] === record || quarantinedTeardowns[id] === record else { return }
+        record.finished = true
+        guard record.scope.drained else {
+            record.scope.onDrain = { [weak self, weak record] in
+                if let record { self?.finish(record, id: id) }
+            }
+            quarantine(record, id: id)
+            return
+        }
+        record.scope.onDrain = nil
+        inFlightTeardowns[id] = nil
+        quarantinedTeardowns[id] = nil
+        entries[id]?.isQuarantined = false
+        let sleeping = record.mode == .sleep
+        let enabled = entries[id]?.isEnabled == true
+        entries[id]?.state = sleeping ? .sleeping : (enabled ? .inactive : .disabled)
+        publish(ModuleEvent(source: id, name: sleeping ? "module.sleeping" : "module.shutdown"))
+        publishStateChanged(id)
     }
 
     public func shutdown(_ id: ModuleID) async throws {
         guard var entry = entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
-        // Advance the generation immediately and detach old instance, resources,
-        // capabilities, and contributions before suspending so neither a stale
-        // activation nor a concurrent fresh activation can interfere with each other.
+        if let record = inFlightTeardowns[id] ?? quarantinedTeardowns[id] {
+            upgrade(record, id: id)
+            if record.finished && !record.scope.drained {
+                await record.scope.stopAllResources(timeoutPerResource: teardownTimeout)
+            }
+            try await join(record, id: id)
+            return
+        }
+        if let instance = entry.instance {
+            let record = detach(id, instance: instance, mode: .shutdown)
+            try await join(record, id: id)
+            return
+        }
+        // A suspended activation owns its eventual instance. Never wait for its gate.
         entry.generation &+= 1
-        let shutdownGeneration = entry.generation
-        let instanceToStop = entry.instance
-        let resourcesToStop = entry.resources
-        entry.instance = nil
+        let scope = entry.resources
+        scope.seal()
         entry.resources = ModuleResourceScope(moduleID: id)
+        entry.state = entry.isEnabled ? .inactive : .disabled
         entries[id] = entry
-        removeCapabilities(providedBy: id)
-        removeContributions(for: id)
-        if let inFlight = activatingTasks.removeValue(forKey: id) {
-            inFlight.task.cancel()
+        if let activation = activatingTasks.removeValue(forKey: id) {
+            activation.task.cancel()
             removePendingActivation(id)
         }
-        if let instanceToStop {
-            await instanceToStop.shutdown()
+        if !scope.drained {
+            await scope.stopAllResources(timeoutPerResource: teardownTimeout)
+            entries[id]?.resources.adoptActiveResources(from: scope)
         }
-        await resourcesToStop.stopAllResources()
-        let activeKinds = resourcesToStop.resourceSnapshots().filter(\.isActive).map(\.kind)
-        guard activeKinds.isEmpty else {
-            if var current = entries[id] {
-                if current.generation == shutdownGeneration {
-                    current.resources = resourcesToStop
-                    current.state = .failed(message: "Resources remain active after shutdown")
-                    entries[id] = current
-                    publishStateChanged(id)
-                } else {
-                    // A newer generation started while shutdown was suspended; transfer any
-                    // still-active resources into the current scope so ownership is preserved.
-                    current.resources.adoptActiveResources(from: resourcesToStop)
-                    entries[id] = current
-                }
-            }
-            throw ModuleRuntimeError.activeResourcesRemain(module: id, kinds: activeKinds)
-        }
-        resourcesToStop.releaseStoppedResources()
-        guard var current = entries[id], current.generation == shutdownGeneration else { return }
-        current.instance = nil
-        current.state = current.isEnabled ? .inactive : .disabled
-        entries[id] = current
-        publish(ModuleEvent(source: id, name: "module.shutdown"))
         publishStateChanged(id)
     }
 
     public func shutdownAll() async {
-        for id in entries.keys.sorted().reversed() {
-            try? await shutdown(id)
+        if let shutdownAllTask { await shutdownAllTask.value; return }
+        isShuttingDownAll = true
+        shutdownEpoch &+= 1
+        defer { shutdownAllTask = nil; isShuttingDownAll = false }
+        for (id, record) in inFlightTeardowns { upgrade(record, id: id) }
+        let task = Task { @MainActor in
+            for id in entries.keys.sorted().reversed() { try? await shutdown(id) }
         }
+        shutdownAllTask = task
+        await task.value
     }
 
-    public func evaluateIdleModules(now: Date = Date()) async {
+    public func recordActivity(at now: Date = Date()) {
+        for entry in entries.values where entry.instance != nil { entry.resources.recordActivity(at: now) }
+    }
+
+    public func acquireLease(for id: ModuleID, reason: String) -> ModuleLease? {
+        entries[id]?.resources.acquireLease(reason: reason)
+    }
+
+    public func evaluateIdleModules(
+        now: Date = Date(), policy: ((ModuleID, TimeInterval) -> TimeInterval?)? = nil,
+        canSleep: () -> Bool = { true }
+    ) async {
         for id in entries.keys.sorted() {
-            guard let entry = entries[id],
-                  entry.state == .idle,
-                  let interval = entry.factory.manifest.sleepPolicy.idleInterval,
+            guard !Task.isCancelled, !isShuttingDownAll, canSleep() else { return }
+            guard let entry = entries[id], entry.instance != nil,
+                  let configured = entry.factory.manifest.sleepPolicy.idleInterval,
                   entry.resources.activeLeaseReasons.isEmpty,
-                  let lastActivity = entry.resources.lastActivityAt,
-                  now.timeIntervalSince(lastActivity) >= interval else { continue }
+                  instantiatedDependents(of: id).isEmpty,
+                  let lastActivity = entry.resources.lastActivityAt else { continue }
+            if let policy {
+                guard let interval = policy(id, configured),
+                      now.timeIntervalSince(lastActivity) >= interval else { continue }
+            } else {
+                guard entry.state == .idle, now.timeIntervalSince(lastActivity) >= configured else { continue }
+            }
             try? await sleep(id)
         }
     }
@@ -553,13 +701,14 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
 
     public func snapshot(for id: ModuleID) throws -> ModuleSnapshot {
         guard let entry = entries[id] else { throw ModuleRuntimeError.unknownModule(id) }
+        let scope = (quarantinedTeardowns[id] ?? inFlightTeardowns[id])?.scope ?? entry.resources
         return ModuleSnapshot(
             manifest: entry.factory.manifest,
             state: entry.state,
-            activity: entry.resources.activity,
+            activity: scope.activity,
             isInstantiated: entry.instance != nil,
-            resources: entry.resources.resourceSnapshots(),
-            activeLeaseReasons: entry.resources.activeLeaseReasons,
+            resources: scope.resourceSnapshots(),
+            activeLeaseReasons: scope.activeLeaseReasons,
             isQuarantined: entry.isQuarantined,
             isSuppressedBySafeMode: entry.isSuppressedBySafeMode
         )

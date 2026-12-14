@@ -2,6 +2,8 @@ import AppKit
 import Foundation
 import SwiftUI
 import MacIDEACoreContracts
+import MacIDEAModuleAPI
+import MacIDEADatabaseModule
 import MacIDEASearchModule
 import Testing
 import WebKit
@@ -10,6 +12,245 @@ import WebKit
 @MainActor
 @Suite("Editor memory reclamation and open latency", .serialized)
 struct EditorMemoryReclamationAndOpenLatencyTests {
+    @Test
+    func phase2ReservationsKeepEvictingBytesAndViewsCharged() throws {
+        let budget = GlobalWarmEditorBudgetArbiter()
+        let first = UUID(), second = UUID()
+        let bytes = 24 * 1024 * 1024 / 16
+        for _ in 0..<16 {
+            let id = UUID()
+            #expect(budget.reserve(sessionID: first, documentID: id, utf8Bytes: bytes).isEmpty)
+            #expect(budget.commit(sessionID: first, documentID: id))
+        }
+        let candidate = UUID()
+        let victim = try #require(budget.reserve(sessionID: second, documentID: candidate, utf8Bytes: bytes).first)
+        #expect(budget.warmEditorBytes == 24 * 1024 * 1024)
+        #expect(budget.warmEditorViews == 16)
+        #expect(!budget.commit(sessionID: second, documentID: candidate))
+        let competing = UUID()
+        _ = budget.reserve(sessionID: first, documentID: competing, utf8Bytes: 1)
+        #expect(!budget.commit(sessionID: first, documentID: competing))
+        budget.acknowledgeEviction(victim)
+        _ = budget.reserve(sessionID: second, documentID: candidate, utf8Bytes: bytes)
+        #expect(budget.warmEditorViews == 16)
+        budget.cancelReservation(sessionID: second, documentID: candidate)
+        #expect(budget.warmEditorViews == 15)
+        #expect(budget.warmEditorBytes == 15 * bytes)
+    }
+
+    @Test
+    func phase2DelayedNativeDisposalRetriesOnlyTheCurrentDocument() async throws {
+        let budget = GlobalWarmEditorBudgetArbiter(byteLimit: 8, viewLimit: 2)
+        let first = WarmEditorTabs(budget: budget)
+        let second = WarmEditorTabs(budget: budget)
+        let docs = (0..<4).map {
+            EditorDocument(url: URL(fileURLWithPath: "/fixture/\($0).txt"), text: "abcd", modificationDate: nil)
+        }
+        first.record(docs[0]) { _ in nil }
+        first.mountedEditor(docs[0].id)
+        first.record(docs[1]) { _ in nil }
+        second.record(docs[2]) { _ in nil }
+        second.record(docs[3]) { _ in nil }
+        #expect(budget.warmEditorBytes == 8 && budget.warmEditorViews == 2)
+        #expect(second.members.isEmpty)
+        first.dismantledEditor(docs[0].id)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while second.members.isEmpty && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(second.members == [docs[3].id])
+        #expect(first.members == [docs[1].id])
+        #expect(budget.warmEditorBytes == 8 && budget.warmEditorViews == 2)
+    }
+
+    @Test
+    func phase2PressureTrimsOnlyBackgroundAndPreservesWindowUndoOwnership() async {
+        let (first, _, go, markdown) = nativePreviewFixture()
+        let (second, _, otherGo, otherMarkdown) = nativePreviewFixture()
+        let budget = GlobalWarmEditorBudgetArbiter(viewLimit: 3)
+        let left = WarmEditorTabs(budget: budget), right = WarmEditorTabs(budget: budget)
+        left.bind(first.id)
+        right.bind(second.id)
+        for doc in [go, markdown] { left.record(doc, lookup: first.documentFeature.document(withID:)) }
+        for doc in [otherGo, otherMarkdown] { right.record(doc, lookup: second.documentFeature.document(withID:)) }
+        #expect(left.members == [markdown.id])
+        #expect(right.members.count == 2)
+        #expect(first.services.workspaceTextEditUndoController.sharedUndoManager !==
+            second.services.workspaceTextEditUndoController.sharedUndoManager)
+        var trims: [Bool] = []
+        second.setProjectSessionActive(false)
+        let pressure = MacMemoryPressureCoordinator(sessions: { [first, second] }, budget: budget,
+                                                    trimCore: { trims.append($0) })
+        pressure.trigger(.warning)
+        #expect(right.members == [otherMarkdown.id])
+        #expect(!second.suppressIdlePreviews)
+        pressure.trigger(.critical)
+        #expect(trims == [false, true])
+        #expect(!first.suppressIdlePreviews && second.suppressIdlePreviews)
+        second.setProjectSessionActive(true)
+        #expect(!second.suppressIdlePreviews)
+        await second.shutdownProjectSession()
+        await first.shutdownProjectSession()
+    }
+
+    @Test
+    func phase2IdleDatabaseStaysAsleepWhenProjectRegainsFocus() async throws {
+        let store = ReclamationTestKeyValueStore()
+        let settings = AppSettings(store: store)
+        let model = AppModel(settings: settings, services: MacServiceContainer(store: store, settings: settings).services)
+        let runtime = model.services.moduleRuntime
+        let lifecycle = model.services.moduleLifecycleCoordinator
+        try await runtime.setEnabled(true, for: .database)
+        await model.activateDatabaseModule()
+        #expect(model.isDatabaseModuleActive && model.selectedSidebar == .database)
+
+        lifecycle.start()
+        model.setProjectSessionActive(false)
+        await lifecycle.evaluate(now: .distantFuture)
+        #expect(try runtime.snapshot(for: .database).state == .sleeping)
+        #expect(model.selectedSidebar == .project)
+        // Check the wake queue before focus can dispatch any asynchronous activation.
+        #expect(!model.sleptModules.contains(.database))
+        model.setProjectSessionActive(true)
+        #expect(model.selectedSidebar == .project && !model.isDatabaseModuleActive)
+        #expect(try runtime.snapshot(for: .database).state == .sleeping)
+
+        await model.activateDatabaseModule()
+        #expect(model.isDatabaseModuleActive && model.selectedSidebar == .database)
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func phase2IndexFocusClearsOnBlurAndSurvivesLateSiblingBlur() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let left = root.appendingPathComponent("left", isDirectory: true)
+        let right = root.appendingPathComponent("right", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for url in [left, right] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let (first, _, _, _) = nativePreviewFixture()
+        let (second, _, _, _) = nativePreviewFixture()
+        var updates: [URL?] = []
+        first.services.updateIndexFocus = { updates.append($0) }
+        second.services.updateIndexFocus = { updates.append($0) }
+        second.setProjectSessionActive(false)
+        first.openProjectDirectly(left)
+        second.openProjectDirectly(right)
+        first.setProjectSessionActive(false)
+        #expect(updates == [left, nil])
+
+        first.setProjectSessionActive(true)
+        second.setProjectSessionActive(true)
+        first.setProjectSessionActive(false)
+        #expect(updates == [left, nil, left, right])
+        second.setProjectSessionActive(false)
+        #expect(updates == [left, nil, left, right, nil])
+        await first.shutdownProjectSession()
+        await second.shutdownProjectSession()
+    }
+
+    @Test
+    func phase2VisibleDatabaseShutdownKeepsOutgoingViewReadable() async throws {
+        let store = ReclamationTestKeyValueStore()
+        let settings = AppSettings(store: store)
+        let model = AppModel(settings: settings, services: MacServiceContainer(store: store, settings: settings).services)
+        try await model.services.moduleRuntime.setEnabled(true, for: .database)
+        await model.activateDatabaseModule()
+        try #require(model.isDatabaseModuleActive && model.selectedSidebar == .database)
+        let outgoing = model.databaseFeature
+        let host = NSHostingView(rootView: DatabaseWorkspaceView().environmentObject(model).environmentObject(settings))
+        let window = nativeHostWindow(host)
+        defer { window.contentView = nil; window.close() }
+        await model.shutdownProjectSession()
+        host.layoutSubtreeIfNeeded()
+        #expect(!model.isDatabaseModuleActive)
+        #expect(model.databaseFeature === outgoing)
+        #expect(!outgoing.hasActiveModuleWork)
+        #expect(model.services.moduleLifecycleCoordinator.isStopped)
+    }
+
+    @Test
+    func phase2OnlyMatchingWireAcknowledgementClearsLightweightResync() throws {
+        let document = EditorDocument(url: URL(fileURLWithPath: "/fixture/main.go"), text: "a", modificationDate: nil)
+        document.tracksIncrementalLanguageServerDelta = false
+        #expect(document.applyLiveEditorEdit(replacedRange: NSRange(location: 1, length: 0), replacement: "b"))
+        #expect(document.takePendingLanguageServerChanges().isEmpty)
+        let receipt = LanguageSyncReceipt(revision: document.bufferRevision, sessionID: "current", generation: 2,
+                                          needsForce: document.requiresFullLanguageServerResync)
+        let sent = LanguageServerDocumentSync(documentVersion: 2, changed: true)
+        receipt.apply(.success(.init(documentVersion: 1, changed: true, wireApplied: false)),
+                      to: document, currentID: "current", currentGeneration: 2)
+        #expect(document.requiresFullLanguageServerResync)
+        receipt.apply(.success(sent), to: document, currentID: "new", currentGeneration: 2)
+        receipt.apply(.success(sent), to: document, currentID: "current", currentGeneration: 3)
+        #expect(document.requiresFullLanguageServerResync && !document.tracksIncrementalLanguageServerDelta)
+        receipt.apply(.success(sent), to: document, currentID: "current", currentGeneration: 2)
+        #expect(!document.requiresFullLanguageServerResync && document.tracksIncrementalLanguageServerDelta)
+        document.tracksIncrementalLanguageServerDelta = false
+        _ = document.applyLiveEditorEdit(replacedRange: NSRange(location: 0, length: 1), replacement: "c")
+        receipt.apply(.success(sent), to: document, currentID: "current", currentGeneration: 2)
+        #expect(document.requiresFullLanguageServerResync)
+        let old = try JSONDecoder().decode(RustCoreBridge.LspSyncDocumentPayload.self,
+            from: Data(#"{"documentVersion":1,"changed":true}"#.utf8))
+        #expect(old.wireApplied)
+    }
+
+    @Test
+    func phase2WorkspaceSnapshotCapAndMutationLease() async throws {
+        let (model, _, document, _) = nativePreviewFixture()
+        #expect(WorkspaceTextEditUndoController.snapshotByteLimit == 32 * 1024 * 1024)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        let controller = WorkspaceTextEditUndoController(undoManager: undo,
+            coordinator: model.services.workspaceTextEditCoordinator,
+            operations: model.services.workspaceTextEditFileOperations, snapshotByteLimit: 350)
+        controller.configure(documents: { [document] }, willMutate: { _ in }, didMutate: { _ in },
+                             notifyFailure: { Issue.record(Comment(rawValue: $0)) })
+        let lease = try #require(document.acquireSynchronousBufferMutationLease())
+        model.setProjectSessionActive(false)
+        #expect(try model.services.moduleRuntime.snapshot(for: .search).activity.activeLeaseCount > 0)
+        document.releaseMutationLease(lease)
+        let text = String(repeating: "x", count: 100)
+        for suffix in ["a", "b", "c"] {
+            let edit = WorkspaceTextEdit(path: "main.go", sourceText: document.text,
+                                         replacementText: text + suffix, sourceIdentity: "")
+            let result = controller.applyOpenDocumentEdits([edit], at: document.url.deletingLastPathComponent(),
+                expectedBuffers: [document.url: WorkspaceTextEditBufferSnapshot(document)])
+            #expect(result.state == .applied)
+            #expect(controller.snapshotBytes <= 350)
+        }
+        #expect(controller.snapshotBytes == 303)
+        #expect(controller.undo())
+        #expect(document.text == text + "b")
+        #expect(!controller.canUndo)
+        controller.reset()
+        #expect(controller.snapshotBytes == 0)
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func phase2RestoreOnlyReadsSelectedTabAndKeepsPaths() async throws {
+        let store = ReclamationTestKeyValueStore()
+        let settings = AppSettings(store: store)
+        let model = AppModel(settings: settings, services:
+            MacServiceContainer(store: store, settings: settings, moduleLaunchMode: .safeMode).services)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = ["one.txt", "two.txt"].map { root.appendingPathComponent($0) }
+        try "selected".write(to: files[1], atomically: true, encoding: .utf8)
+        model.openProjectDirectly(root)
+        await model.awaitModuleRuntimeShutdown()
+        await model.restoreEditorTabs(WorkspaceSession(openPaths: files.map(\.path),
+            activePath: files[1].path, selectedSidebar: "project"), availableFiles: files)
+        #expect(model.openDocuments.count == 1)
+        #expect(model.activeDocument?.text == "selected")
+        #expect(model.sessionDocumentStates.map(\.url) == files)
+        try "loaded later".write(to: files[0], atomically: true, encoding: .utf8)
+        await model.documentFeature.openFileAsync(files[0], isReadOnly: false, displayPath: nil, activateWhenReady: true)
+        #expect(model.activeDocument?.text == "loaded later")
+        #expect(model.deferredTabs.isEmpty)
+        #expect(model.editorTabItems.count == 2)
+        await model.shutdownProjectSession()
+    }
+
     @Test
     func warmSelectionUpdatesEvictionOrderWithoutRepublishingMembership() {
         let tabs = WarmEditorTabs()

@@ -77,7 +77,10 @@ package struct LanguageServerDocumentSync: Equatable, Sendable {
     package let documentVersion: Int
     package let changed: Bool
 
-    package init(documentVersion: Int, changed: Bool) {
+    package let wireApplied: Bool
+
+    package init(documentVersion: Int, changed: Bool, wireApplied: Bool = true) {
+        self.wireApplied = wireApplied
         self.documentVersion = documentVersion
         self.changed = changed
     }
@@ -107,6 +110,17 @@ package struct LanguageServerDocumentChange: Equatable, Sendable, Codable {
         self.end = end
         self.text = text
     }
+}
+
+package typealias LanguageServerSyncCompletion = @MainActor @Sendable (
+    Result<LanguageServerDocumentSync, LanguageServerRuntimeFailure>
+) -> Void
+
+package protocol FullSnapshotLanguageServerRuntimeCore {
+    func syncLanguageServerDocument(
+        sessionID: String, fileURL: URL, languageID: String, text: String,
+        changes: [LanguageServerDocumentChange], forceFullSync: Bool
+    ) -> Result<LanguageServerDocumentSync, LanguageServerRuntimeFailure>
 }
 
 package protocol IncrementalLanguageServerRuntimeCore {
