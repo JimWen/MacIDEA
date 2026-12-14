@@ -305,24 +305,58 @@ independent Codex CLI review (`codex review --uncommitted -c model="codex-auto-r
 plus the full applicable verification matrix and iterate red → green until all
 gates pass:
 
-1. **Static, contract, boundary & localization gates (11 gates, must be 0 errors)**:
+1. **Static, contract, boundary & localization gates (13 gates, must be 0 errors)**:
    - `cargo fmt --manifest-path rust/Cargo.toml --all --check`
    - `./scripts/verify-rust-core-comments.sh` & `./scripts/verify-rust-core-layout.sh`
    - `./scripts/verify-service-boundaries.sh` & `./scripts/verify-module-boundaries.sh`
    - `./scripts/verify-shared-contracts.sh` & `./scripts/verify-localization-usage.sh`
+   - `./scripts/verify-macos-app-build-safety.sh`
    - `./.agents/skills/write-stable-tests/scripts/verify-test-stability.sh`
    - `./scripts/verify-core.sh`, `./scripts/verify-git-graph.sh`,
      `./scripts/verify-official-plugins.sh`
    - `git diff --check`
-2. **Full timed test suites (verified baseline as of 2026-12-07, branch `main`)**:
-   - **Rust workspace timed suites** (`run-rust-tests-with-timing.mjs` across all
-     5 workspace crates): **635/635** (`macidea-core` 586, `macidea-db-sidecar`
-     31, `macidea-db-mcp` 6, `macidea-git-host` 6, `macidea-http-sidecar` 6).
-   - **macOS full Swift timed suite** (`test-stability-macos.sh` with
-     `SDKROOT=MacOSX26.5.sdk`, `MACIDEA_SWIFT_BUILD_SYSTEM=native`,
-     `-Xlinker -force_load -Xlinker "$RUST_LIB"`): **1,859/1,860** across **221**
-     suites (sole failure: pre-existing macOS 27.0 beta `hdiutil` >10s fixture
-     timeout in `StableRollbackTests`).
+2. **Full timed test suites and benchmark baselines**
+   - **Rust workspace timed suites** passed **650/650** on 2026-12-14 at
+     `00841105` with the Phase 0 working tree. Across all 6 crates,
+     `run-rust-tests-with-timing.mjs` measured `macidea-core` 595,
+     `macidea-git-host` 6, `macidea-db-common` 4, `macidea-db-sidecar` 31,
+     `macidea-db-mcp` 6 and `macidea-http-sidecar` 8.
+   - **Clean Phase 0 GUI baseline pending.** Capture with
+     `node scripts/bench-integration-baseline.mjs --suite multi-project-e2e --mode baseline`
+     using the Release app built from the committed probe revision, its corresponding
+     Release core library and adjacent `.build.json`, 5 warmups and 50 measured
+     rounds. Put `gopls` on PATH or set `MACIDEA_BENCH_GOPLS` for the
+     additional mixed-workload sample. Retain the JSON with
+     its build identity, samples, confidence intervals and per-stage PID evidence.
+     The installed app checked on 2026-12-14 was at `81ad031e`. The staged
+     `00841105` app includes uncommitted probes and carries the dirty build flag.
+     Its diagnostic run completed all eight memory handoffs. Five projects,
+     40 tabs and three previews used 838.4 MiB, including three WebContent
+     processes and one GPU and one Networking helper. The mixed workload used
+     1,169.5 MiB with a terminal shell, Git, two gopls processes and a database
+     sidecar. Closing four workspaces recovered 82.3% of the incremental
+     lightweight footprint. The matched repeat measured 854.3 MiB lightweight,
+     1,163.8 MiB mixed, and 83.2% recovery. Warm-tab p99 differed by 22.7%
+     between runs, exceeding the proposal's 10% repeatability target. The
+     other observed latency p99s differed by less than 8%. See
+     `.artifacts/phase0/final.json` and `.artifacts/phase0/comparison.json`.
+     The separate H-3 run persisted snapshots for the 40,000-file fixture and
+     NebulaGraph at `426266b5`. Kubernetes at `b63bb470` removed its temporary
+     snapshot before publication. Its final byte size is unknown. In H-4, a real
+     child paused its 1 MiB LSP document body after reading the frame header.
+     The synchronous C ABI caller remained pending until the reader resumed.
+     See `.artifacts/phase0/h3-h4-verify.json`.
+     A diagnostic close with the Database workspace still visible triggered
+     `AppModel.databaseFeature`'s precondition during SwiftUI teardown. The
+     mixed workload switches back to the source editor with SQLite connected
+     before sampling. Closing a visible Database workspace remains an open defect.
+   - **macOS full Swift timed suite** passed on 2026-12-14 in the Phase 0
+     working tree with `SDKROOT=MacOSX26.5.sdk`, `MACIDEA_SWIFT_BUILD_SYSTEM=native`
+     and `-Xlinker -force_load -Xlinker "$RUST_LIB"`. Of 1,935 cases across
+     231 suites, 1,921 ran and passed and 14 conditional cases were skipped.
+     Two earlier runs observed exit code 0 instead of 127 in
+     `badInterpreterProducesNormalizedExitAndVisibleRetryError`. The full rerun
+     passed. See `.artifacts/test-stability/phase0-full-final.json`.
    - **Official plugins** (`./scripts/verify-official-plugins.sh`): **19/19**
      (**5** signed native bundles: `GoSupport.bundle`, `RustSupport.bundle`,
      `PythonSupport.bundle`, `HTTPSupport.bundle` + `macidea-http-sidecar`,

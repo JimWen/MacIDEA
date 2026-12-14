@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Native window references and tab operations stay in the presentation layer.
@@ -76,6 +77,10 @@ final class ProjectWindowPresentation: ObservableObject {
 
     var presentedWindowIDs: Set<UUID> {
         Set(windows.compactMap { $0.value.window == nil ? nil : $0.key })
+    }
+
+    func presentedWindow(for id: UUID) -> NSWindow? {
+        windows[id]?.window
     }
 
     init(manager: ProjectWindowManager) {

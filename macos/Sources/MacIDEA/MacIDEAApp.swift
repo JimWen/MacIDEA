@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import MacIDEACoreContracts
 import SwiftUI
 
@@ -313,11 +314,22 @@ struct MacIDEAApp: App {
     @ObservedObject private var localizationCenter = MacIDEALocalizationCenter.shared
     private let commandEnvironmentObserver: MacCommandEnvironmentObserver
     private let applicationLogWriter: MacApplicationLogWriter
+    private let appDefaults: UserDefaults
 
     init() {
+        let benchmark = getenv("MACIDEA_PERF_BENCH_SCENARIO") != nil
+            ? MacPerfBenchDriver.launchConfiguration() : nil
         MacIDEALocalizationCenter.installMainBundleLocalizationOverride()
         MacLoginShellEnvironmentCache.shared.warmUpIfNeeded()
-        let store = MacUserDefaultsStore()
+        if let benchmark {
+            // cfprefsd can route the standard domain to the account's actual preferences even with a private HOME.
+            let domain = benchmark.outputURL.deletingLastPathComponent().appendingPathComponent("preferences").path
+            guard let isolated = UserDefaults(suiteName: domain) else { exit(EXIT_FAILURE) }
+            appDefaults = isolated
+        } else {
+            appDefaults = .standard
+        }
+        let store = MacUserDefaultsStore(defaults: appDefaults)
         if MacIDEAPerformanceBaseline.isEnabled {
             MacIDEASignpost.configureBaselineOutput { line in
                 FileHandle.standardError.write(Data(line.utf8))
@@ -439,6 +451,11 @@ struct MacIDEAApp: App {
         appDelegate.cancelStableRollbackTermination = { [weak updateChecker] in
             updateChecker?.stableRollback.terminationCancelled() ?? false
         }
+        if let benchmark {
+            Task { @MainActor in
+                await MacPerfBenchDriver(config: benchmark, manager: projectWindows, presentation: windowPresentation).run()
+            }
+        }
     }
 
     private static func redirectApplicationLogs(
@@ -457,7 +474,7 @@ struct MacIDEAApp: App {
         }
     }
 
-    private static func appendApplicationLog(
+    nonisolated private static func appendApplicationLog(
         _ writer: MacApplicationLogWriter,
         message: String
     ) {
@@ -497,6 +514,7 @@ struct MacIDEAApp: App {
                 .environmentObject(settings)
                 .environmentObject(memoryUsageMonitor)
                 .environmentObject(frameRateMonitor)
+                .defaultAppStorage(appDefaults)
                 .environmentObject(updateChecker)
                 .environment(\.commandInputEnvironment, commandEnvironmentObserver.feature)
                 .environment(\.locale, Locale(identifier: localizationCenter.activeLocaleID))
@@ -534,6 +552,7 @@ struct MacIDEAApp: App {
 
         Window(settingsWindowTitle(for: settings.language), id: MacIDEAWindowID.settings) {
             ProjectSettingsWindow(windows: projectWindows, settings: settings)
+            .defaultAppStorage(appDefaults)
             .environmentObject(settings)
             .environmentObject(updateChecker)
             .environment(\.locale, Locale(identifier: localizationCenter.activeLocaleID))

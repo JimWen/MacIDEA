@@ -278,7 +278,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
     }
 }
 
-private final class VirtualizedDocumentNSView: NSView {
+final class VirtualizedDocumentNSView: NSView {
     private var handle: UInt64
     private var lineCount: Int
     private var fontSize: CGFloat
@@ -299,6 +299,10 @@ private final class VirtualizedDocumentNSView: NSView {
     private var pageOrder: [Int] = []
     private var inFlightPages: Set<Int> = []
     private var loadGeneration: UInt64 = 0
+
+    func hasFirstPage(handle: UInt64, minimumLines: Int) -> Bool {
+        self.handle == handle && (pageCache[0]?.count ?? 0) >= minimumLines
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }

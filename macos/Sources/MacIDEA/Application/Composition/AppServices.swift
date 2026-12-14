@@ -85,7 +85,7 @@ final class AppServices {
         fileStorage: any FileStorage,
         fileOperations: any WorkspaceFileOperations,
         workspaceTextEditFileOperations: any WorkspaceTextEditFileOperations = UnavailableWorkspaceTextEditFileOperations(),
-        workspaceTextEditUndoManager: UndoManager = UndoManager(),
+        workspaceTextEditUndoManager: UndoManager? = nil,
         binaryFileViewerRegistry: BinaryFileViewerRegistry,
         projectRuntimeService: ProjectRuntimeService,
         projectEnvironmentInspector: any ProjectEnvironmentInspecting = UnavailableProjectEnvironmentInspector(),
@@ -142,7 +142,7 @@ final class AppServices {
         self.workspaceTextEditFileOperations = workspaceTextEditFileOperations
         self.workspaceTextEditCoordinator = WorkspaceTextEditCoordinator()
         self.workspaceTextEditUndoController = WorkspaceTextEditUndoController(
-            undoManager: workspaceTextEditUndoManager,
+            undoManager: workspaceTextEditUndoManager ?? UndoManager(),
             coordinator: self.workspaceTextEditCoordinator,
             operations: workspaceTextEditFileOperations
         )

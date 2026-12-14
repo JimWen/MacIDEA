@@ -25,6 +25,8 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     private var retiredWindowIDs: Set<UUID> = []
     private var closingWindows: [UUID: Task<Void, Never>] = [:]
 
+    var hasFinishedClosingWindows: Bool { closingWindows.isEmpty }
+
     func installDefaultWindowPresenter(_ presenter: @escaping (UUID) -> Void) {
         if presentWindow == nil {
             presentWindow = presenter

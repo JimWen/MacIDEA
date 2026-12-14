@@ -74,9 +74,25 @@ struct DocumentPreviewModePicker: View {
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
+        .background {
+            if PerfBenchPreviewPicker.enabled { PerfBenchPreviewPicker(select: onSelect) }
+        }
         .padding(.horizontal, 6)
         .frame(height: MacIDEATheme.Metrics.tabHeight)
     }
+}
+
+/// Exposes the mounted picker's normal action to the isolated GUI benchmark.
+struct PerfBenchPreviewPicker: NSViewRepresentable {
+    static let enabled = getenv("MACIDEA_PERF_BENCH_SCENARIO") != nil
+    let select: (DocumentPreviewMode) -> Void
+
+    final class Target: NSView {
+        var select: ((DocumentPreviewMode) -> Void)?
+    }
+
+    func makeNSView(context: Context) -> Target { Target() }
+    func updateNSView(_ view: Target, context: Context) { view.select = select }
 }
 
 /// Observes `EditorChromeModel` directly so Find/Replace (`⌘F` / `⌘R`) and Inline AI Edit (`⌘K`)

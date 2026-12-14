@@ -1959,6 +1959,10 @@ struct CodeEditorView: NSViewRepresentable {
         private var customFoldRegions: [JavaFoldRegion] = []
         private var appliedShowInlayHints = true
         private var highlightedRanges = HighlightedRangeCache()
+
+        func hasHighlightedViewport(_ range: NSRange) -> Bool {
+            range.length > 0 && highlightedRanges.uncoveredRanges(in: range).isEmpty
+        }
         private var appliedFontSize: CGFloat?
         private var appliedFontFamily: String?
         private var appliedLineHeightMultiple: Double?

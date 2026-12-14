@@ -75,19 +75,12 @@ function runAllCleanupsSync() {
   }
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    console.error(`\n[bench] Received ${signal}; tearing down spawned processes and temp artifacts...`);
-    runAllCleanupsSync();
-    process.exit(signal === "SIGINT" ? 130 : 143);
-  });
-}
-
 function usage() {
   return `Usage:
   scripts/bench-integration-baseline.mjs [options]
 
 Options:
+  --suite multi-project-e2e       Run the five-workspace benchmark (use --suite multi-project-e2e --help)
   --json <path>                  Write structured JSON report to <path>
   --markdown <path>              Write formatted Markdown report to <path>
   --compare <baseline.json>      Compare this run against a prior baseline JSON
@@ -3871,7 +3864,22 @@ function renderMarkdownReport(report) {
 // ============================================================================
 
 async function main() {
-  const options = parseArgs(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const suite = args.indexOf("--suite");
+  if (suite !== -1) {
+    const [, name] = args.splice(suite, 2);
+    if (name !== "multi-project-e2e") throw new Error("Unknown benchmark suite: " + name);
+    const multiProject = await import("./bench-multi-project-e2e.mjs");
+    return multiProject.main(args.map(arg => arg === "--skip-ide-launch" ? "--skip-app-launch" : arg));
+  }
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      console.error(`\n[bench] Received ${signal}; tearing down spawned processes and temp artifacts...`);
+      runAllCleanupsSync();
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    });
+  }
+  const options = parseArgs(args);
   if (options.help) {
     process.stdout.write(usage());
     return;

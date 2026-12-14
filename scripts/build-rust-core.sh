@@ -38,4 +38,24 @@ if [[ "$PROFILE" == "release" ]]; then
     BUILD_ARGS+=(--release)
 fi
 cargo "${BUILD_ARGS[@]}"
+if [[ "$PROFILE" == release && -f "$OUTPUT_DIR/$PROFILE/libmacidea_core.dylib" ]]; then
+    # The GUI links the archive statically. Stamp the companion dylib produced by
+    # this same Cargo invocation so the separate C ABI benchmark can verify it.
+    node --input-type=module - "$OUTPUT_DIR/$PROFILE/libmacidea_core.dylib" <<'JS'
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+const file = process.argv[2];
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+let revision = null, dirty = null;
+try {
+    revision = git('rev-parse', '--verify', 'HEAD');
+    dirty = git('status', '--porcelain', '--untracked-files=normal') !== '';
+} catch { /* Exported source trees have no Git provenance. */ }
+const sha256 = createHash('sha256').update(readFileSync(file)).digest('hex');
+const stamp = file + '.build.json', tmp = stamp + '.' + randomUUID();
+writeFileSync(tmp, JSON.stringify({ revision, dirty, configuration: 'release', sha256 }) + '\n', { flag: 'wx' });
+renameSync(tmp, stamp);
+JS
+fi
 "$ROOT_DIR/scripts/prepare-rust-core-link.sh" "$OUTPUT_DIR/$PROFILE/libmacidea_core.a"
