@@ -108,6 +108,39 @@ struct MarkdownPreviewPipelineTests {
     }
 
     @Test
+    func phase3RemountRestoresPreviewOriginRatioAfterContentAndWidth() async throws {
+        let probe = PreviewNavigation()
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(probe, name: "entered")
+        let web = WKWebView(frame: .zero, configuration: config)
+        let coordinator = MarkdownPreviewWebView.Coordinator()
+        web.navigationDelegate = probe
+        defer {
+            web.configuration.userContentController.removeScriptMessageHandler(forName: "entered")
+            MarkdownPreviewWebView.dismantleNSView(web, coordinator: coordinator)
+        }
+        web.loadHTMLString("""
+            <script>let width, html;
+            window.MacIDEAPreview = {
+                setLayoutMode(mode) { width = mode; },
+                update(payload) { html = payload.html; },
+                setScrollRatio(r) {
+                    if (r === 0.375 && width === 'narrow' && html === '<p>Restored</p>')
+                        window.webkit.messageHandlers.entered.postMessage(true);
+                }
+            };</script>
+            """, baseURL: nil)
+        try #require(await probe.ready.waitUntilOpen(timeout: .seconds(2)))
+        let channel = MarkdownPreviewScrollChannel()
+        channel.update(ratio: 0.375, source: .preview)
+        let preference = MarkdownPreviewWidthPreference(mode: .narrow) { _ in }
+        coordinator.update(.init(html: "<p>Restored</p>", documentURL: URL(fileURLWithPath: "/fixture/doc.md"),
+                                 workspaceURL: nil, appearance: "light"), width: preference, channel: channel, in: web)
+        coordinator.webView(web, didFinish: nil)
+        #expect(await probe.entered.waitUntilOpen(timeout: .seconds(2)))
+    }
+
+    @Test
     func teardownReleasesCoordinatorWhileWebKitPromiseIsPending() async throws {
         let probe = PreviewNavigation()
         let configuration = WKWebViewConfiguration()

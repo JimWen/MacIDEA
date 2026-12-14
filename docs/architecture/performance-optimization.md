@@ -1,10 +1,25 @@
 # MacIDEA 性能优化、老代码审查闭环与演进方案
 
-> **最后同步**：2026-12-14（新增 v14 Phase 2 验证记录）。2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
+> **最后同步**：2026-12-14（新增 v14 Phase 3 验证记录）。2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
 > **核心目标**：保持 **轻量、高性能、原生 macOS 界面（AppKit / `NSTextView` + Rust Core）**，零热路径 O(N²)、零 `@MainActor` 阻塞 I/O、零空闲轮询唤醒、零静默数据丢失。
 > **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)（可重复集成与 CPU/内存/磁盘基准）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
 
 ---
+
+## v14 Phase 3 后台窗口与文件打开（2026-12-14）
+
+### 生命周期与窗口资源
+
+模块停止操作返回后，如果资源仍然活跃，原作用域继续持有它。仅隔离中的作用域以 50 ms 至 1 s 的退避间隔复查，注销也会触发复查。最后一个停止操作完成且所有资源失活后只通知一次。超时等待直接移除本次完成回调，底层清理可以继续，避免留下永久等待 `Task.value` 的任务。
+
+项目窗口失焦后保留 800 ms 宽限期。期间切回可取消休眠。到期后只保留该窗口当前的暖编辑器，文档、脏缓冲区和原生撤销栈继续归窗口所有。Markdown 预览在宽限期内尝试捕获长边不超过 1,024 像素的静帧，随后卸载 WebKit 视图。重新聚焦时按文档恢复滚动比例、预览模式和宽度，复用已渲染的 HTML。严重内存压力立即释放后台预览和静帧，直到窗口重新聚焦。
+
+### 打开文件、项目刷新与进程回收
+
+- 工作区读取先校验解析符号链接后的路径边界。常规文件由 `FileStorage` 直接读取，读取前后检查 32 MiB 原始字节上限。解码器负责 UTF-8 校验、BOM 与旧编码转换。随后一次后台遍历检查控制字节、统计换行、计算折行指标、分级并生成 UTF-16 行索引。文本变更后丢弃打开时的缓存。
+- TextKit 在写入字符串前设置字体、段落、颜色与连字。大文件与无专用语法的普通文本跳过稀疏语法索引。虚拟文档打开时在后台预读首屏 128 行，视图覆盖原编辑区，保留已挂载的编辑器和 Markdown 预览。
+- 工作区树与扁平文件列表共享 URL。Go、Cargo 工具窗口按需探测。内置和官方测试提供方在后台共享一次文件名集合，旧代结果不能覆盖新代。仅支持原协议的插件仍在主线程调用。语言包与语法包按原始字节复用解码结果，继续执行路径、签名和每窗工厂检查。
+- Rust 工作区快照核对可见性、路径集合、排除规则和文件戳。不能证明索引新鲜时淘汰对应缓存。LSP 写操作由已有监视器限时，停止请求在等待出站锁前启动计时。Unix 子进程独立建组，先发送 TERM，最多等待 200 ms 后向进程组发送 KILL 并回收子进程。HTTP 常驻进程归 `tool.http-client` 所有，模块休眠、关闭和同窗切项目时关闭旧工作进程。
 
 ## v14 Phase 2 多项目内存治理（2026-12-14）
 

@@ -557,15 +557,7 @@ extension AppModel {
             snapshotID: snapshotID
         )
         guard isCurrentWorkspace(identity) else { return }
-        // Cargo metadata is a project service too, and recognizing its manifests
-        // needs an applied scan. Warming it here keeps the first open of the
-        // tool window free of toolchain probes. It is a no-op unless Rust
-        // support is present and nothing has been loaded or failed yet.
-        prewarmCargoProject()
-        // Go metadata is a project service too, and recognizing its modules
-        // needs an applied scan. Same warm-up contract as Cargo: a no-op
-        // unless Go support is present and nothing has been loaded or failed.
-        prewarmGoProject()
+        // Project tool windows probe the Go/Cargo toolchain only when opened.
         guard resumesDeferredRunAction else { return }
         resumeDeferredRunAction(
             execution.runFeature,
@@ -1263,7 +1255,9 @@ extension AppModel {
                       testService: execution.tests
                   ),
                   isCurrentLanguageTestDiscovery(operationID) else { return }
-            execution.tests.discover(workspaceURL: workspaceURL, files: projectFiles)
+            let discovery = execution.tests.discover(workspaceURL: workspaceURL, files: projectFiles)
+            await withTaskCancellationHandler { await discovery.value } onCancel: { discovery.cancel() }
+            guard !discovery.isCancelled, isCurrentLanguageTestDiscovery(operationID) else { return }
 
             let baseItems = execution.tests.itemsByProviderID["java"] ?? []
             let javaFiles = baseItems.filter { $0.kind == .file && $0.fileURL != nil }

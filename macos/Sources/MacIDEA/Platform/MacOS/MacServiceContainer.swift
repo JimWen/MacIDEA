@@ -660,6 +660,7 @@ final class MacServiceContainer {
                 fileStorage: fileStorage, processRunner: processRunner, core: rustCore
             )
         )
+        services.resetPluginWorkers = { await pluginSidecarService.resetWorkers() }
         services.updateIndexFocus = { url in
             MacMemoryPressureCoordinator.setFocus(url)
         }

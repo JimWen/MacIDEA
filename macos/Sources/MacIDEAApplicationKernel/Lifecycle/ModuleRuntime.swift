@@ -13,7 +13,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
         var hasCalledShutdown = false
         let instance: any MacIDEAModule
         let scope: ModuleResourceScope
-        var teardownTask: Task<Void, Never>!
+        var teardownTask: ModuleTask!
         var declined: Error?
         var finished = false
 
@@ -516,10 +516,9 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
         removeCapabilities(providedBy: id)
         removeContributions(for: id)
         inFlightTeardowns[id] = record
-        record.teardownTask = Task { @MainActor in await runTeardown(record, id: id) }
-        Task { @MainActor in
-            await record.teardownTask.value
-            finish(record, id: id)
+        record.teardownTask = ModuleTask {
+            await self.runTeardown(record, id: id)
+            self.finish(record, id: id)
         }
         publishStateChanged(id)
         return record
@@ -556,7 +555,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
         record.phase = .stoppingResources
         await record.scope.stopAllResources(timeoutPerResource: teardownTimeout)
         // Keep the sole owner available for a shutdown upgrade even after a caller timed out.
-        while let stop = record.scope.inFlightStops.values.first { await stop.value }
+        while let stop = record.scope.inFlightStops.values.first { await stop.task.value }
         if !record.scope.drained { upgrade(record, id: id) }
         await shutdownIfNeeded(record)
         record.phase = .completed
@@ -569,7 +568,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
     }
 
     private func join(_ record: ModuleTeardownRecord, id: ModuleID) async throws {
-        if await joinModuleTask(record.teardownTask, timeout: teardownTimeout) {
+        if await record.teardownTask.join(timeout: teardownTimeout) {
             finish(record, id: id)
         } else if inFlightTeardowns[id] === record {
             quarantine(record, id: id)

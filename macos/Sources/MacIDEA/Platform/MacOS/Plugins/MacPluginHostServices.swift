@@ -144,7 +144,7 @@ final class MacPluginPackageResourceService: PluginPackageResourceProviding {
 /// `macidea-http-sidecar`) or one-shot `MacProcessRunner`, with live pre-spawn
 /// `SecStaticCodeCheckValidity` and post-spawn `SecCodeCopyGuestWithAttributes`
 /// (PID) zero-TOCTOU verification.
-final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable {
+final class MacPluginSidecarService: PluginSidecarExecuting, PluginSidecarWorkerResetting, @unchecked Sendable {
     private static let persistentCapableSidecars: Set<String> = ["macidea-http-sidecar"]
 
     private let processRunner: any ProcessRunner
@@ -152,7 +152,11 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
     private let processRegistry: ManagedProcessRegistry?
     private let persistentServeEnabled: Bool
     private let idleTimeoutMilliseconds: Int
+    private let onResetSnapshot: (@Sendable () -> Void)?
     private let stateLock = NSLock()
+    private let drainLock = NSLock()
+    private var resettingDepth: Int = 0
+    private var resetGeneration: UInt64 = 0
     private var workersByKey: [String: MacPersistentSidecarWorker] = [:]
     private var operationToWorkerKey: [String: (workerKey: String, wireRequestID: String)] = [:]
     private var isShutDown = false
@@ -162,7 +166,8 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
         resources: MacPluginPackageResourceService,
         processRegistry: ManagedProcessRegistry? = nil,
         persistentServeEnabled: Bool? = nil,
-        idleTimeoutMilliseconds: Int = 60_000
+        idleTimeoutMilliseconds: Int = 60_000,
+        onResetSnapshot: (@Sendable () -> Void)? = nil
     ) {
         self.processRunner = processRunner
         self.resources = resources
@@ -174,6 +179,7 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
             self.persistentServeEnabled = !(envMode == "oneshot" || envMode == "one_shot")
         }
         self.idleTimeoutMilliseconds = max(200, idleTimeoutMilliseconds)
+        self.onResetSnapshot = onResetSnapshot
     }
 
     deinit {
@@ -181,13 +187,36 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
     }
 
     func shutdown() {
+        drainWorkers(permanently: true)
+    }
+
+    func resetWorkers() async {
+        stateLock.withLock {
+            resettingDepth += 1
+            resetGeneration += 1
+        }
+        defer { stateLock.withLock { resettingDepth -= 1 } }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [self] in
+                drainWorkers(permanently: false)
+                continuation.resume()
+            }
+        }
+    }
+
+    private func drainWorkers(permanently: Bool) {
+        // A second reset must wait for workers already removed by the first.
+        // Keep process teardown outside stateLock so requests can cancel promptly.
+        drainLock.lock()
+        defer { drainLock.unlock() }
         let workers: [MacPersistentSidecarWorker] = stateLock.withLock {
-            isShutDown = true
+            if permanently { isShutDown = true }
             let all = Array(workersByKey.values)
             workersByKey.removeAll()
             operationToWorkerKey.removeAll()
             return all
         }
+        if !permanently { onResetSnapshot?() }
         for worker in workers {
             worker.shutdown()
         }
@@ -210,8 +239,11 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
 
     func execute(_ request: PluginSidecarRequest) async throws -> PluginSidecarResponse {
         guard !Task.isCancelled else { throw PluginSidecarError.cancelled }
-        guard !stateLock.withLock({ isShutDown }) else {
-            throw PluginSidecarError.cancelled
+        // Resolution and JSON parsing can span an entire reset. One-shot requests
+        // do not need a worker and remain available during a temporary reset.
+        let requestGeneration: UInt64? = try stateLock.withLock {
+            guard !isShutDown else { throw PluginSidecarError.cancelled }
+            return resettingDepth == 0 ? resetGeneration : nil
         }
         guard let resolved = resources.resolveSidecarURL(
             named: request.executableName,
@@ -224,6 +256,7 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
         }
 
         let eligibleForPersistent = persistentServeEnabled
+            && request.pluginID == OfficialPluginCatalog.httpClientPluginID
             && Self.persistentCapableSidecars.contains(request.executableName)
             && request.arguments.isEmpty
             && request.workingDirectory == nil
@@ -233,8 +266,9 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
            let inputData = request.standardInput,
            let commandObj = try? JSONSerialization.jsonObject(with: inputData) {
             let workerKey = "\(request.pluginID.rawValue)::\(resolved.url.path)"
-            guard let worker = workerFor(
+            guard let requestGeneration, let worker = workerFor(
                 key: workerKey,
+                generation: requestGeneration,
                 pluginID: request.pluginID,
                 executableURL: resolved.url,
                 requiresCodeSignatureVerification: !resolved.isDevelopmentFallback
@@ -245,7 +279,8 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
                 let wireRequestID = UUID().uuidString
                 let operationID = request.operationID
                 if let operationID {
-                    stateLock.withLock {
+                    try stateLock.withLock {
+                        guard workersByKey[workerKey] === worker else { throw PluginSidecarError.cancelled }
                         operationToWorkerKey[operationID] = (workerKey: workerKey, wireRequestID: wireRequestID)
                     }
                 }
@@ -305,12 +340,13 @@ final class MacPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable
 
     private func workerFor(
         key: String,
+        generation: UInt64,
         pluginID: PluginID,
         executableURL: URL,
         requiresCodeSignatureVerification: Bool
     ) -> MacPersistentSidecarWorker? {
         stateLock.withLock {
-            guard !isShutDown else { return nil }
+            guard !isShutDown, resettingDepth == 0, generation == resetGeneration else { return nil }
             if let existing = workersByKey[key] {
                 return existing
             }
@@ -671,7 +707,8 @@ private final class MacPersistentSidecarWorker: @unchecked Sendable {
                 executableURL: executableURL,
                 arguments: ["--serve"],
                 processRegistry: processRegistry,
-                moduleID: ModuleID(pluginID.rawValue),
+                moduleID: pluginID == OfficialPluginCatalog.httpClientPluginID
+                    ? OfficialPluginCatalog.httpClientModuleManifest.id : ModuleID(pluginID.rawValue),
                 postSpawnVerifier: verifier
             )
         } catch MacPersistentNDJSONSessionError.postSpawnVerificationFailed {
@@ -1056,7 +1093,7 @@ private final class ScopedPluginPackageResourceService: PluginPackageResourcePro
     }
 }
 
-private final class ScopedPluginSidecarService: PluginSidecarExecuting, @unchecked Sendable {
+private final class ScopedPluginSidecarService: PluginSidecarExecuting, PluginSidecarWorkerResetting, @unchecked Sendable {
     private let boundPluginID: PluginID
     private let target: any PluginSidecarExecuting
 
@@ -1083,6 +1120,11 @@ private final class ScopedPluginSidecarService: PluginSidecarExecuting, @uncheck
             operationID: request.operationID.map { "\(boundPluginID.rawValue).\($0)" }
         )
         return try await target.execute(scopedRequest)
+    }
+
+    func resetWorkers() async {
+        guard boundPluginID == OfficialPluginCatalog.httpClientPluginID else { return }
+        await (target as? any PluginSidecarWorkerResetting)?.resetWorkers()
     }
 
     func cancel(operationID: String) {

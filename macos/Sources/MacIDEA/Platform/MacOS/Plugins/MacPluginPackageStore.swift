@@ -78,7 +78,33 @@ struct PluginPackageScanResult: Equatable {
     let issues: [PluginPackageScanIssue]
 }
 
+/// Cache only the pure decode step, keyed by the exact bytes read this time.
+/// Path checks, live signature validation and per-window factories stay outside.
+final class PluginJSONCache<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Data: Value] = [:]
+    private var byteCount = 0
+    private let limit = 2 * 1024 * 1024
+
+    func value(for data: Data, decode: () throws -> Value) rethrows -> Value {
+        guard data.count <= limit else { return try decode() }
+        return try lock.withLock {
+            if let value = values[data] { return value }
+            let value = try decode()
+            if byteCount + data.count > limit || values.count >= 64 {
+                values.removeAll()
+                byteCount = 0
+            }
+            values[data] = value
+            byteCount += data.count
+            return value
+        }
+    }
+}
+
 final class MacPluginPackageStore {
+    private static let syntaxCache = PluginJSONCache<LoadedSyntaxDefinition>()
+    private static let messagesCache = PluginJSONCache<[String: String]>()
     // Keep old installations on disk, but never register or load retired code.
     static let retiredPluginIDs: Set<PluginID> = [PluginID("dev.macidea.plugin.linux-do-support")]
 
@@ -581,21 +607,25 @@ final class MacPluginPackageStore {
             } catch {
                 throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, error.localizedDescription)
             }
-            let profile: LanguageSyntaxProfile
-            let enrichment: LanguageSyntaxEnrichment
+            let definition: LoadedSyntaxDefinition
             do {
-                profile = try decoder.decode(LanguageSyntaxProfile.self, from: data)
-                enrichment = try decoder.decode(LanguageSyntaxEnrichment.self, from: data)
+                definition = try syntaxCache.value(for: data) {
+                    LoadedSyntaxDefinition(
+                        profile: try decoder.decode(LanguageSyntaxProfile.self, from: data),
+                        enrichment: try decoder.decode(LanguageSyntaxEnrichment.self, from: data)
+                    )
+                }
             } catch {
                 throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, error.localizedDescription)
             }
+            let profile = definition.profile
             guard profile.languageID == support.id else {
                 throw PluginPackageStoreError.invalidSyntaxProfile(
                     manifest.id,
                     "syntax profile languageID '\(profile.languageID)' does not match '\(support.id)'"
                 )
             }
-            definitions.append(LoadedSyntaxDefinition(profile: profile, enrichment: enrichment))
+            definitions.append(definition)
         }
         return definitions
     }
@@ -654,7 +684,9 @@ final class MacPluginPackageStore {
         }
         let messages: [String: String]
         do {
-            messages = try JSONDecoder().decode([String: String].self, from: data)
+            messages = try messagesCache.value(for: data) {
+                try JSONDecoder().decode([String: String].self, from: data)
+            }
         } catch {
             throw PluginPackageStoreError.invalidSyntaxProfile(manifest.id, error.localizedDescription)
         }

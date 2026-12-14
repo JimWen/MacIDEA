@@ -1477,6 +1477,16 @@ impl RuntimeSession {
     }
 
     fn stop(&self) -> Result<(), CoreError> {
+        // The previous writer may be parked in write_all while holding outbound_order.
+        // Start the clock before joining that queue, without changing protocol order.
+        {
+            let mut state = self.lock_state()?;
+            if state.terminal_event_emitted || state.shutdown_deadline.is_some() {
+                return Ok(());
+            }
+            state.shutdown_deadline = Some(Instant::now() + state.shutdown_timeout);
+            self.maintenance_signal.notify_all();
+        }
         let outbound_order = self.lock_outbound_order()?;
         let (messages, force_kill) = {
             let mut state = self.lock_state()?;
@@ -1500,7 +1510,6 @@ impl RuntimeSession {
             clear_runtime_diagnostics(self, &mut state);
             transition_locked(self, &mut state, LspLifecycleState::Stopping, None);
             state.initialize_deadline = None;
-            state.shutdown_deadline = Some(Instant::now() + state.shutdown_timeout);
             self.maintenance_signal.notify_all();
             if state.client.initialized {
                 let response = client_shutdown(ClientShutdownRequest {
@@ -2378,13 +2387,9 @@ impl RuntimeSession {
         if messages.is_empty() {
             return;
         }
-        state.maintenance_write_deadline = Some(Instant::now() + state.request_timeout);
         drop(state);
         // Process termination by the monitor releases a blocked native stdin write.
         let _ = self.send_messages_or_fail(&outbound_order, messages, "outboundMaintenance");
-        if let Ok(mut state) = self.lock_state() {
-            state.maintenance_write_deadline = None;
-        }
     }
 
     fn expire_deadlines(&self) {
@@ -2461,10 +2466,9 @@ impl RuntimeSession {
                 }
                 cancellations.push(request_id);
             }
-            if state.lifecycle == LspLifecycleState::Stopping
-                && state
-                    .shutdown_deadline
-                    .is_some_and(|deadline| now >= deadline)
+            if state
+                .shutdown_deadline
+                .is_some_and(|deadline| now >= deadline)
             {
                 state.shutdown_deadline = None;
                 shutdown_timeout = true;
@@ -2674,11 +2678,20 @@ impl RuntimeSession {
         _outbound_order: &MutexGuard<'_, ()>,
         messages: Vec<String>,
     ) -> Result<(), CoreError> {
-        for message in messages {
-            let frame = frame_message(FrameMessageRequest { message })?.frame;
-            self.process.write_input(frame.as_bytes())?;
+        // All writers own outbound_order. One monitor deadline therefore covers
+        // the entire batch and can be disarmed on both success and error.
+        {
+            let mut state = self.lock_state()?;
+            state.maintenance_write_deadline =
+                Some(Instant::now() + state.request_timeout.min(Duration::from_secs(10)));
+            self.maintenance_signal.notify_all();
         }
-        Ok(())
+        let result = messages.into_iter().try_for_each(|message| {
+            let frame = frame_message(FrameMessageRequest { message })?.frame;
+            self.process.write_input(frame.as_bytes())
+        });
+        self.lock_state()?.maintenance_write_deadline = None;
+        result
     }
 
     fn kill_process(&self) {
@@ -4504,6 +4517,90 @@ mod tests {
             .collect();
         assert!(completed.contains(&hover) && completed.contains(&definition));
         assert!(harness.snapshot().pending_operation_ids.is_empty());
+    }
+
+    /// A real pipe must release a writer even when the server stops reading
+    /// after the first header and cannot handle SIGTERM.
+    #[cfg(unix)]
+    #[test]
+    fn paused_system_child_releases_a_large_write_at_its_deadline() {
+        let engine = LspEngine::new();
+        let mut request = start_request(&ScriptedServer::new());
+        request.executable_path = "/bin/sh".into();
+        request.arguments = vec!["-c".into(), "IFS= read -r header; kill -STOP $$".into()];
+        request.working_directory = std::env::temp_dir().to_string_lossy().into_owned();
+        let id = engine.start_server(request).unwrap().session_id;
+        let session = engine.session(&id).unwrap();
+        session.lock_state().unwrap().request_timeout = Duration::from_millis(100);
+        let writer = session.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let write = thread::spawn(move || {
+            let order = writer.lock_outbound_order().unwrap();
+            let message = json!({"jsonrpc":"2.0", "method":"test", "params":["x".repeat(1 << 20)]});
+            let _ = tx.send(
+                writer
+                    .send_messages(&order, vec![message.to_string()])
+                    .is_err(),
+            );
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            session.kill_process();
+        }
+        assert!(result.expect("outbound deadline did not release the pipe"));
+        write.join().unwrap();
+        assert!(session.process.exit_status().is_some());
+    }
+
+    #[test]
+    fn blocked_foreground_write_is_released_by_monitor_and_prelock_stop_deadline() {
+        for stop in [false, true] {
+            let harness = Harness::ready();
+            let session = harness.session();
+            struct Cleanup(Arc<RuntimeSession>);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    self.0.kill_process();
+                }
+            }
+            let _cleanup = Cleanup(session.clone());
+            harness.server.pause_input();
+            let writer = session.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let written = tx.clone();
+            let write = thread::spawn(move || {
+                let order = writer.lock_outbound_order().unwrap();
+                let _ = written.send(writer.send_messages(&order, vec!["{}".into()]).is_err());
+            });
+            assert!(harness.server.await_input_pause());
+            {
+                let mut state = session.lock_state().unwrap();
+                assert!(state.maintenance_write_deadline.is_some());
+                if stop {
+                    state.shutdown_timeout = Duration::ZERO;
+                } else {
+                    state.maintenance_write_deadline = Some(Instant::now());
+                    session.maintenance_signal.notify_all();
+                }
+            }
+            let stopping = stop.then(|| {
+                let session = session.clone();
+                thread::spawn(move || {
+                    let _ = session.stop();
+                    let _ = tx.send(true);
+                })
+            });
+            for _ in 0..=usize::from(stop) {
+                assert!(rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("blocked LSP writer or stop"));
+            }
+            write.join().unwrap();
+            if let Some(stopping) = stopping {
+                stopping.join().unwrap();
+            }
+            assert!(session.process.exit_status().is_some());
+        }
     }
 
     /// A blocked advisory cancellation must not occupy the deadline monitor.

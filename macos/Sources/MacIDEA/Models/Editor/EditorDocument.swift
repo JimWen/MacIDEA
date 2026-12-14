@@ -8,6 +8,12 @@ struct EditorLineEndingCounts: Equatable, Sendable {
     private(set) var crlfCount = 0
     private(set) var crOnlyCount = 0
 
+    init(lf: Int, crlf: Int, cr: Int) {
+        lfOnlyCount = lf
+        crlfCount = crlf
+        crOnlyCount = cr
+    }
+
     init(_ text: String) {
         var previousWasCR = false
         for byte in text.utf8 {
@@ -79,7 +85,14 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
     let displayPath: String?
     /// Preview subscribers receive live edits without invalidating the editor hierarchy.
     let textDidChange = PassthroughSubject<Void, Never>()
-    private var storedText: String
+    private(set) var openingScan: EditorBufferScan?
+    private(set) var firstVirtualPage: [VirtualizedDocumentBridge.LineItem]?
+    private var storedText: String {
+        didSet {
+            openingScan = nil
+            firstVirtualPage = nil
+        }
+    }
     var text: String {
         get { storedText }
         set {
@@ -155,7 +168,8 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         displayPath: String? = nil,
         tier: EditorDocumentTier? = nil,
         fileEncoding: EditorFileEncoding = .utf8,
-        lineEndingCounts: EditorLineEndingCounts? = nil
+        openingScan: EditorBufferScan? = nil,
+        firstVirtualPage: [VirtualizedDocumentBridge.LineItem]? = nil
     ) {
         self.url = url
         self.isProductReadOnly = isReadOnly
@@ -166,7 +180,9 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         self.ownedVirtualHandle = resolvedTier.virtualHandle
         self.isReadOnly = isReadOnly || !isFileWritable || resolvedTier.isVirtualized
         self.displayPath = displayPath
-        self.lineEndingCounts = lineEndingCounts ?? EditorLineEndingCounts(text)
+        self.openingScan = openingScan
+        self.firstVirtualPage = firstVirtualPage
+        self.lineEndingCounts = openingScan?.endings ?? EditorLineEndingCounts(text)
         self.storedText = text
         self.savedText = text
         self.lifecycleState = .clean(revision: 0)

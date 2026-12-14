@@ -82,12 +82,14 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     private var synchronizedDocuments: [URL: LanguageServerSynchronizedDocumentSnapshot] = [:]
     private var pollTask: Task<Void, Never>?
     private var stopRequest: Task<Void, Never>?
-    package var ownsBackend: Bool { sessionID != nil }
+    private var retiringTeardowns: [UInt64: Task<Void, Never>] = [:]
+    package var ownsBackend: Bool { sessionID != nil || !retiringTeardowns.isEmpty }
 
-    // The module's bounded join owns the timeout. Keep the pump and registry
-    // entry alive through both the stop request and terminal Rust destruction.
+    // A stop must reach its terminal event before destruction can be joined.
+    // A retry may already have a live pump that isn't part of this shutdown.
     package func waitForTeardown() async {
-        await pollTask?.value
+        if stopRequest != nil { await pollTask?.value }
+        while let teardown = retiringTeardowns.values.first { await teardown.value }
     }
 
     private nonisolated static func performTeardown(_ body: @escaping @Sendable () -> Void) async {
@@ -193,8 +195,8 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
             if let processID {
                 processRegistry?.registerLanguageServerProcess(pid: processID, moduleID: moduleID)
             }
-            transition(to: Self.sessionState(payload.state) ?? .initializing)
             startPolling()
+            transition(to: Self.sessionState(payload.state) ?? .initializing)
         case .failure(let error):
             let message = "Language server failed to start: \(error.userMessage)"
             let failure = LanguageServerSessionFailure(
@@ -657,13 +659,8 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
             while !Task.isCancelled {
                 guard let sessionID, sessionID == activeSessionID else { return }
                 let events = core.pollLanguageServerEvents(sessionID: sessionID)
-                var reachedTerminalState = false
-                for event in events where handle(event) {
-                    reachedTerminalState = true
-                }
-                if reachedTerminalState {
-                    await releaseSession()
-                    return
+                for event in events {
+                    if handle(event) { return }
                 }
                 let isIdle = events.isEmpty && pendingOperations.isEmpty
                 do {
@@ -723,19 +720,13 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
                 guard !Task.isCancelled, self.sessionID == activeSessionID else { return }
                 switch outcome {
                 case .events(let events):
-                    var reachedTerminalState = false
-                    for event in events where self.handle(event) {
-                        reachedTerminalState = true
-                    }
-                    if reachedTerminalState {
-                        await self.releaseSession()
-                        return
+                    for event in events {
+                        if self.handle(event) { return }
                     }
                 case .sessionEnded:
                     if self.isRunning {
                         self.transition(to: .stopped)
                     }
-                    await self.releaseSession()
                     return
                 case .failed(let runtimeFailure):
                     if self.isRunning {
@@ -747,7 +738,6 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
                         self.transition(to: .failed(failure))
                         self.onLog?(.error, "Language server event wait failed", failure.message, nil)
                     }
-                    await self.releaseSession()
                     return
                 }
             }
@@ -848,29 +838,38 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
         }
     }
 
-    /// Hands the session back to the runtime once it has reached a terminal state.
-    private func releaseSession() async {
-        failPendingOperations(with: LanguageServerRuntimeSessionError.sessionStopped)
-        await stopRequest?.value
-        if let sessionID {
-            await Self.performTeardown { [core] in core.destroyLanguageServer(sessionID: sessionID) }
-        }
-        stopEventPump()
-        stopRequest = nil
+    /// Detach before any callback can restart this instance. Only the retiring
+    /// generation's stop, destruction and process registration outlive this turn.
+    private func releaseSession() {
+        guard let retiredSessionID = sessionID else { return }
+        let retiredGeneration = sessionGeneration
+        let retiredStopRequest = stopRequest
+        let retiredProcessID = processID
+        let hadFeatures = !features.isEmpty
+        let hadServerInfo = serverInfo != nil
+
         sessionID = nil
+        stopRequest = nil
+        processID = nil
         synchronizedDocuments = [:]
-        if let processID {
-            processRegistry?.unregisterLanguageServerProcess(pid: processID, moduleID: moduleID)
-            self.processID = nil
+        features = []
+        serverInfo = nil
+        stopEventPump()
+
+        retiringTeardowns[retiredGeneration] = Task { @MainActor [self] in
+            await retiredStopRequest?.value
+            await Self.performTeardown { [core] in
+                core.destroyLanguageServer(sessionID: retiredSessionID)
+            }
+            if let retiredProcessID {
+                processRegistry?.unregisterLanguageServerProcess(pid: retiredProcessID, moduleID: moduleID)
+            }
+            retiringTeardowns[retiredGeneration] = nil
         }
-        if !features.isEmpty {
-            features = []
-            onFeaturesChange?([])
-        }
-        if serverInfo != nil {
-            serverInfo = nil
-            onServerInfoChange?(nil)
-        }
+
+        failPendingOperations(with: LanguageServerRuntimeSessionError.sessionStopped)
+        if hadFeatures { onFeaturesChange?([]) }
+        if hadServerInfo { onServerInfoChange?(nil) }
     }
 
     private func failPendingOperations(with error: Error) {
@@ -907,6 +906,13 @@ package final class LanguageServerRuntimeSession: LanguageServerSession {
     private func transition(to updatedState: LanguageServerSessionState) {
         guard state != updatedState else { return }
         state = updatedState
+        switch updatedState {
+        case .failed, .stopped:
+            releaseSession()
+        default:
+            break
+        }
+        guard state == updatedState else { return }
         onStateChange?(updatedState)
     }
 

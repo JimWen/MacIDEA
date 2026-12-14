@@ -27,6 +27,7 @@ struct VirtualizedCodeView: View {
             topBanner
             Divider().overlay(MacIDEATheme.divider)
             VirtualizedCodeCanvas(
+                firstPage: document.firstVirtualPage,
                 handle: handle,
                 lineCount: lineCount,
                 fontSize: CGFloat(settings.editorFontSize),
@@ -214,6 +215,7 @@ struct VirtualizedCodeView: View {
 }
 
 private struct VirtualizedCodeCanvas: NSViewRepresentable {
+    let firstPage: [VirtualizedDocumentBridge.LineItem]?
     let handle: UInt64
     let lineCount: Int
     let fontSize: CGFloat
@@ -233,6 +235,7 @@ private struct VirtualizedCodeCanvas: NSViewRepresentable {
         scrollView.drawsBackground = false
 
         let docView = VirtualizedDocumentNSView(
+            firstPage: firstPage,
             handle: handle,
             lineCount: lineCount,
             fontSize: fontSize,
@@ -293,7 +296,7 @@ final class VirtualizedDocumentNSView: NSView {
 
     // Small bounded page cache (128 lines per page, max 8 pages = ~1024 cached lines).
     // All Rust FFI page reads run asynchronously off the AppKit drawing path.
-    private static let pageSize = 128
+    private static let pageSize = VirtualizedDocumentBridge.pageSize
     private static let maxCachedPages = 8
     private var pageCache: [Int: [VirtualizedDocumentBridge.LineItem]] = [:]
     private var pageOrder: [Int] = []
@@ -308,6 +311,7 @@ final class VirtualizedDocumentNSView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     init(
+        firstPage: [VirtualizedDocumentBridge.LineItem]? = nil,
         handle: UInt64,
         lineCount: Int,
         fontSize: CGFloat,
@@ -322,6 +326,10 @@ final class VirtualizedDocumentNSView: NSView {
         self.colorTheme = colorTheme
         self.editorColorSchemeID = editorColorSchemeID
         super.init(frame: .zero)
+        if let firstPage, !firstPage.isEmpty {
+            pageCache[0] = firstPage
+            pageOrder = [0]
+        }
         updateDocumentFrame()
         requestPageLoad(0)
     }

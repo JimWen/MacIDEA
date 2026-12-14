@@ -5,7 +5,7 @@ import MacIDEAModuleAPI
 public final class ModuleLifecycleCoordinator {
     private let runtime: ModuleRuntime
     private let evaluationInterval: Duration
-    private var activeTask: Task<Void, Never>?
+    private var activeTask: ModuleTask?
     private var restartRequested = false
     public private(set) var isStopped = true
     public private(set) var isFocused = true
@@ -48,7 +48,7 @@ public final class ModuleLifecycleCoordinator {
         if activeTask != nil { restartRequested = isStopped; return }
         isStopped = false
         let interval = evaluationInterval
-        activeTask = Task { @MainActor [weak self] in
+        activeTask = ModuleTask { @MainActor [weak self] in
             defer {
                 self?.activeTask = nil
                 if self?.restartRequested == true {
@@ -67,15 +67,15 @@ public final class ModuleLifecycleCoordinator {
     public func stop() {
         isStopped = true
         restartRequested = false
-        activeTask?.cancel()
+        activeTask?.task.cancel()
     }
 
     @discardableResult
     public func stopAndJoin(timeout: Duration = .seconds(2)) async -> Bool {
         stop()
         guard let activeTask else { return true }
-        return await joinModuleTask(activeTask, timeout: timeout)
+        return await activeTask.join(timeout: timeout)
     }
 
-    deinit { activeTask?.cancel() }
+    deinit { activeTask?.task.cancel() }
 }

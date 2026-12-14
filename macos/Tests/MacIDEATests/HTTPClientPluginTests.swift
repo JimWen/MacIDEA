@@ -9,6 +9,33 @@ import Testing
 @MainActor
 struct HTTPClientPluginTests {
     @Test
+    func phase3ScopedHTTPModuleDrainsWorkersOnSleepAndShutdown() async throws {
+        let storage = MacFileStorage()
+        let processes = ManagedProcessRegistry()
+        let sidecar = MacPluginSidecarService(processRunner: MacProcessRunner(),
+            resources: MacPluginPackageResourceService(fileStorage: storage),
+            processRegistry: processes, persistentServeEnabled: true)
+        defer { sidecar.shutdown() }
+        let registry = MacPluginHostServiceRegistry()
+        registry.register(sidecar, for: .sidecarV1)
+        let id = OfficialPluginCatalog.httpClientPluginID
+        let context = PluginHostContext(resolver: ScopedPluginHostServiceResolver(
+            pluginID: id, base: PluginHostContext(resolver: registry)))
+        let scoped = try #require(context.service(.sidecarV1) as? any PluginSidecarExecuting)
+        let module = HTTPClientToolModule(sidecar: scoped, storage: nil, secrets: nil)
+        for sleep in [true, false] {
+            let response = try await scoped.execute(PluginSidecarRequest(
+                pluginID: id, executableName: "macidea-http-sidecar",
+                standardInput: Data(#"{"command":"version"}"#.utf8), timeoutSeconds: 1))
+            #expect(response.succeeded)
+            #expect(processes.processIDs(for: module.manifest.id).count == 1)
+            if sleep { await module.sleep() } else { await module.shutdown() }
+            #expect(sidecar.activeWorkerCount() == 0)
+            #expect(processes.processIDs(for: module.manifest.id).isEmpty)
+        }
+    }
+
+    @Test
     func pluginStorageAndResourceServicesRejectTraversalAndScopeData() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("macidea-http-plugin-host-\(UUID().uuidString)", isDirectory: true)

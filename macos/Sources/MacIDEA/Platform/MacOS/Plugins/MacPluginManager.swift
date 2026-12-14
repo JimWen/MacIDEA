@@ -45,7 +45,7 @@ final class MacPluginManager: PluginManaging {
         issues = startup.issues.map {
             PluginManagementIssue(pluginID: $0.pluginID, message: $0.message)
         }
-        synchronizeInstalledSyntaxProfiles()
+        synchronizeInstalledSyntaxProfiles(registeredLanguagePacks: startup.registeredLanguagePacks)
     }
 
     var snapshots: [PluginManagementSnapshot] {
@@ -348,7 +348,7 @@ final class MacPluginManager: PluginManaging {
         ModuleID("plugin.\(pluginID.rawValue)")
     }
 
-    private func synchronizeInstalledSyntaxProfiles() {
+    private func synchronizeInstalledSyntaxProfiles(registeredLanguagePacks: Set<PluginID> = []) {
         let runtimeSnapshots = Dictionary(
             uniqueKeysWithValues: moduleRuntime.snapshots().map { ($0.manifest.id, $0) }
         )
@@ -364,10 +364,10 @@ final class MacPluginManager: PluginManaging {
                 enabled: snap.isEnabled && !snap.isSuppressedBySafeMode,
                 for: installed.manifest
             )
-            applyLocalizationPackState(
-                enabled: snap.isEnabled && !snap.isSuppressedBySafeMode,
-                for: installed.manifest
-            )
+            let enabled = snap.isEnabled && !snap.isSuppressedBySafeMode
+            if !enabled || !registeredLanguagePacks.contains(installed.manifest.id) {
+                applyLocalizationPackState(enabled: enabled, for: installed.manifest)
+            }
         }
     }
 

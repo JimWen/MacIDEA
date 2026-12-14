@@ -5,8 +5,9 @@ import MacIDEACoreContracts
 public final class PythonExecutionCapability: NSObject,
     LanguageRunExtensionProviding,
     LanguageTestExtensionProviding,
+    BackgroundLanguageTestDiscovering,
     LanguageDebugExtensionProviding {
-    public let languageID = pythonLanguageID
+    public nonisolated let languageID = pythonLanguageID
     public let debugAdapterLaunch = LanguageDebugAdapterLaunch(
         adapterID: "python",
         transport: .stdio,
@@ -45,8 +46,14 @@ public final class PythonExecutionCapability: NSObject,
     public func discoverTests(
         for request: LanguageTestExtensionDiscoveryRequest
     ) throws -> [LanguageTestExtensionItem] {
+        try discoverTests(for: request, projectFileNames: nil)
+    }
+
+    public nonisolated func discoverTests(
+        for request: LanguageTestExtensionDiscoveryRequest, projectFileNames: Set<String>?
+    ) throws -> [LanguageTestExtensionItem] {
         let paths = try request.relativeProjectFilePaths.map(Self.checkedRelativePath)
-        guard Self.isPythonTestProject(paths) else { return [] }
+        guard Self.isPythonTestProject(paths, names: projectFileNames) else { return [] }
         let files = paths
             .filter(Self.isTestFile)
             .sorted()
@@ -105,7 +112,7 @@ public final class PythonExecutionCapability: NSObject,
         )
     }
 
-    private static func checkedRelativePath(_ value: String) throws -> String {
+    private nonisolated static func checkedRelativePath(_ value: String) throws -> String {
         let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty,
               !path.hasPrefix("/"),
@@ -115,15 +122,15 @@ public final class PythonExecutionCapability: NSObject,
         return path
     }
 
-    private static func isPythonTestProject(_ paths: [String]) -> Bool {
-        let names = Set(paths.map { $0.split(separator: "/").last.map(String.init)?.lowercased() ?? "" })
+    private nonisolated static func isPythonTestProject(_ paths: [String], names: Set<String>? = nil) -> Bool {
+        let names = names ?? Set(paths.map { $0.split(separator: "/").last.map(String.init)?.lowercased() ?? "" })
         if !names.isDisjoint(with: ["pyproject.toml", "pytest.ini", "setup.cfg", "setup.py", "tox.ini", "requirements.txt"]) {
             return true
         }
         return paths.contains(where: isTestFile)
     }
 
-    private static func isTestFile(_ path: String) -> Bool {
+    private nonisolated static func isTestFile(_ path: String) -> Bool {
         let name = path.split(separator: "/").last.map(String.init)?.lowercased() ?? ""
         return (name.hasPrefix("test_") && name.hasSuffix(".py")) || name.hasSuffix("_test.py")
     }

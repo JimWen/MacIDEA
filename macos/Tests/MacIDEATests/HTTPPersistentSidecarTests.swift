@@ -44,7 +44,7 @@ struct HTTPPersistentSidecarTests {
             #expect((firstObj["protocolVersion"] as? Int) == 2)
             #expect(service.activeWorkerCount() == 1)
 
-            let moduleID = ModuleID(pluginID.rawValue)
+            let moduleID = OfficialPluginCatalog.httpClientModuleManifest.id
             let initialPIDs = registry.processIDs(for: moduleID)
             #expect(initialPIDs.count == 1)
 
@@ -75,6 +75,17 @@ struct HTTPPersistentSidecarTests {
 
             // Exact same PID stayed alive across all 7 requests.
             #expect(registry.processIDs(for: moduleID) == initialPIDs)
+            #expect(moduleID == .toolExtension("http-client"))
+            #expect(registry.processIDs(for: ModuleID(pluginID.rawValue)).isEmpty)
+            await service.resetWorkers()
+            #expect(registry.processIDs(for: moduleID).isEmpty)
+            #expect(service.activeWorkerCount() == 0)
+            let restarted = try await service.execute(PluginSidecarRequest(
+                pluginID: pluginID, executableName: "macidea-http-sidecar",
+                standardInput: versionPayload, timeoutSeconds: 2, operationID: "after-reset"
+            ))
+            #expect(restarted.succeeded)
+            #expect(registry.processIDs(for: moduleID).count == 1)
 
             await service.shutdownAsync()
             #expect(service.activeWorkerCount() == 0)
@@ -83,6 +94,55 @@ struct HTTPPersistentSidecarTests {
             await service.shutdownAsync()
             throw error
         }
+    }
+
+    @Test
+    func persistentRequestDuringResetCannotLeaveAReplacementWorker() async throws {
+        let registry = ManagedProcessRegistry()
+        let pluginID = OfficialPluginCatalog.httpClientPluginID
+        let moduleID = OfficialPluginCatalog.httpClientModuleManifest.id
+        let resources = try await Self.makeResourcesAndVerifyBinary(for: pluginID)
+        let snapshotTaken = TestGate()
+        let allowShutdown = TestGate()
+        let service = MacPluginSidecarService(
+            processRunner: MacProcessRunner(),
+            resources: resources,
+            processRegistry: registry,
+            persistentServeEnabled: true,
+            onResetSnapshot: {
+                snapshotTaken.open()
+                #expect(allowShutdown.waitSynchronously(timeout: 5), "Reset was never released")
+            }
+        )
+        let request = PluginSidecarRequest(
+            pluginID: pluginID, executableName: "macidea-http-sidecar",
+            standardInput: Data(#"{"command":"version"}"#.utf8), timeoutSeconds: 2
+        )
+
+        do {
+            let first = try await service.execute(request)
+            try #require(first.succeeded)
+            let originalPIDs = registry.processIDs(for: moduleID)
+            try #require(originalPIDs.count == 1)
+
+            // Hold the old process alive after detaching it from the pool.
+            async let reset: Void = service.resetWorkers()
+            defer { allowShutdown.open() }
+            try #require(await snapshotTaken.waitUntilOpen(), "Reset did not detach the worker")
+            #expect(service.activeWorkerCount() == 0)
+            #expect(registry.processIDs(for: moduleID) == originalPIDs)
+            await #expect(throws: PluginSidecarError.cancelled) {
+                _ = try await service.execute(request)
+            }
+            allowShutdown.open()
+            await reset
+            #expect(service.activeWorkerCount() == 0)
+            #expect(registry.processIDs(for: moduleID).isEmpty)
+        } catch {
+            await service.shutdownAsync()
+            throw error
+        }
+        await service.shutdownAsync()
     }
 
     @Test
@@ -161,7 +221,7 @@ struct HTTPPersistentSidecarTests {
                 await stalledServer.acceptedGate.waitUntilOpen(timeout: .seconds(3)),
                 "Stalled loopback server did not accept the HTTP request before deadline"
             )
-            let moduleID = ModuleID(pluginID.rawValue)
+            let moduleID = OfficialPluginCatalog.httpClientModuleManifest.id
             let pidsBeforeCancel = registry.processIDs(for: moduleID)
             #expect(pidsBeforeCancel.count == 1)
 
@@ -225,7 +285,7 @@ struct HTTPPersistentSidecarTests {
                 #expect(error == .cancelled)
             }
             await service.shutdownAsync()
-            #expect(registry.processIDs(for: ModuleID(pluginID.rawValue)).isEmpty)
+            #expect(registry.processIDs(for: OfficialPluginCatalog.httpClientModuleManifest.id).isEmpty)
         } catch {
             await service.shutdownAsync()
             throw error
@@ -255,7 +315,7 @@ struct HTTPPersistentSidecarTests {
             #expect(resp.succeeded)
             #expect(service.activeWorkerCount() == 1)
 
-            let moduleID = ModuleID(pluginID.rawValue)
+            let moduleID = OfficialPluginCatalog.httpClientModuleManifest.id
             let deadline = ContinuousClock.now.advanced(by: .seconds(3))
             while (service.activeWorkerCount() > 0 || !registry.processIDs(for: moduleID).isEmpty)
                 && ContinuousClock.now < deadline {

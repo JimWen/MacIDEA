@@ -4,6 +4,7 @@ import MacIDEARustCore
 /// Safe Swift wrapper around the handle-based Rust `memmap2` + `ropey` + `memchr`
 /// virtualized large-file C ABI (`macidea_vdoc_*`).
 enum VirtualizedDocumentBridge {
+    static let pageSize = 128
     struct OpenInfo: Decodable, Sendable, Equatable {
         let handle: UInt64
         let byteLength: UInt64

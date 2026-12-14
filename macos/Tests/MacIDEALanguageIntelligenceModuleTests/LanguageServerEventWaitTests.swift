@@ -1,11 +1,93 @@
 import Foundation
 import MacIDEACoreContracts
 @testable import MacIDEALanguageIntelligenceModule
+import MacIDEAModuleAPI
 import Testing
 
 @MainActor
 @Suite("Language server push event wait pump")
 struct LanguageServerEventWaitTests {
+    @Test
+    func failureObserverCanRestartWhilePreviousBackendIsBeingDestroyed() async throws {
+        let destroying = AsyncSignal()
+        let releaseDestroy = DispatchSemaphore(value: 0)
+        let core = FakeWaitableLanguageServerCore { sessionID in
+            guard sessionID == "session-wait-1" else { return }
+            destroying.signal()
+            #expect(releaseDestroy.wait(timeout: .now() + 3) == .success)
+        }
+        let registry = TestProcessRegistry()
+        let root = URL(fileURLWithPath: "/fixture")
+        let file = root.appendingPathComponent("main.go")
+        let session = LanguageServerRuntimeSession(
+            providerID: "go", executableURL: root.appendingPathComponent("gopls"),
+            arguments: [], environment: [:], core: core, processRegistry: registry
+        )
+        defer {
+            session.onStateChange = nil
+            releaseDestroy.signal()
+            core.shutdown()
+        }
+
+        let ready = AsyncSignal()
+        session.onStateChange = { state in
+            if case .failed = state {
+                #expect(session.ownsBackend)
+                #expect(session.features.isEmpty)
+                #expect(session.serverInfo == nil)
+                do {
+                    try session.start(rootURL: root, workspaceFingerprint: nil)
+                } catch {
+                    Issue.record(error)
+                }
+            } else if state == .ready {
+                ready.signal()
+            }
+        }
+        try session.start(rootURL: root, workspaceFingerprint: nil)
+        core.enqueue(.events([
+            .init(type: "featuresChanged", capabilities: ["hover"]),
+            .init(type: "serverInfoChanged", serverInfo: .init(name: "old", version: nil)),
+            .init(type: "stateChanged", state: "failed"),
+            .init(type: "stateChanged", state: "stopped"),
+        ]))
+        try await destroying.wait(timeout: .seconds(1))
+        try #require(session.isRunning)
+        #expect(registry.pids == [1, 2])
+        core.enqueue(.events([
+            .init(type: "featuresChanged", capabilities: ["definition"]),
+            .init(type: "serverInfoChanged", serverInfo: .init(name: "new", version: nil)),
+            .init(type: "stateChanged", state: "ready"),
+        ]))
+        try await ready.wait(timeout: .seconds(1))
+        try session.synchronize(fileURL: file, text: "package main", languageID: "go")
+
+        releaseDestroy.signal()
+        try await joinTeardown(of: session)
+        #expect(registry.pids == [2])
+        #expect(core.destroyedSessionIDs == ["session-wait-1"])
+        #expect(session.sessionIdentity == "session-wait-2")
+        #expect(session.synchronizedDocumentSnapshot(for: file)?.sourceText == "package main")
+        #expect(session.features == [.definition])
+        #expect(session.serverInfo?.name == "new")
+
+        session.stop()
+        try await joinTeardown(of: session)
+        #expect(!session.ownsBackend)
+        #expect(registry.pids.isEmpty)
+        #expect(core.destroyedSessionIDs == ["session-wait-1", "session-wait-2"])
+    }
+
+    private func joinTeardown(of session: LanguageServerRuntimeSession) async throws {
+        let joined = AsyncSignal()
+        let waiter = Task { @MainActor in
+            await session.waitForTeardown()
+            joined.signal()
+        }
+        defer { waiter.cancel() }
+        try await joined.wait(timeout: .seconds(1))
+    }
+
     @Test
     func phase2BackendRemainsOwnedUntilTerminalDeliveryAndDestroy() async throws {
         let core = FakeWaitableLanguageServerCore(deferTerminal: true)
@@ -345,12 +427,31 @@ private final class AsyncSignal: @unchecked Sendable {
     }
 }
 
+@MainActor
+private final class TestProcessRegistry: LanguageServerProcessRegistry {
+    private(set) var pids: Set<Int32> = []
+
+    func registerLanguageServerProcess(pid: Int32, moduleID: ModuleID) {
+        pids.insert(pid)
+    }
+
+    func unregisterLanguageServerProcess(pid: Int32, moduleID: ModuleID) {
+        pids.remove(pid)
+    }
+}
+
 private final class FakeWaitableLanguageServerCore: WaitableLanguageServerRuntimeCore, @unchecked Sendable {
     let destroyed = AsyncSignal()
     let stopRequested = AsyncSignal()
     private let deferTerminal: Bool
 
-    init(deferTerminal: Bool = false) { self.deferTerminal = deferTerminal }
+    private let beforeDestroy: @Sendable (String) -> Void
+    private var nextSessionNumber: Int32 = 0
+
+    init(deferTerminal: Bool = false, beforeDestroy: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.deferTerminal = deferTerminal
+        self.beforeDestroy = beforeDestroy
+    }
 
     private let condition = NSCondition()
     private var queue: [LanguageServerWaitEventsOutcome] = []
@@ -416,7 +517,12 @@ private final class FakeWaitableLanguageServerCore: WaitableLanguageServerRuntim
         requestTimeout _: TimeInterval,
         shutdownTimeout _: TimeInterval
     ) -> Result<LanguageServerRuntimeStart, LanguageServerRuntimeFailure> {
-        .success(LanguageServerRuntimeStart(sessionID: "session-wait-1", state: "initializing", processID: nil))
+        condition.lock()
+        defer { condition.unlock() }
+        nextSessionNumber += 1
+        return .success(LanguageServerRuntimeStart(
+            sessionID: "session-wait-\(nextSessionNumber)", state: "initializing", processID: nextSessionNumber
+        ))
     }
 
     func stopLanguageServer(sessionID _: String) {
@@ -494,6 +600,7 @@ private final class FakeWaitableLanguageServerCore: WaitableLanguageServerRuntim
     }
 
     func destroyLanguageServer(sessionID: String) {
+        beforeDestroy(sessionID)
         defer { destroyed.signal() }
         condition.lock()
         _destroyedSessionIDs.append(sessionID)

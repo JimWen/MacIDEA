@@ -1382,22 +1382,22 @@ struct EditorAreaView: View {
             MediaViewerView(media: media)
                 .id(media.id)
         } else if let document = model.activeDocument {
-            if case let .virtualized(handle, byteCount, lineCount) = document.documentTier {
-                VirtualizedCodeView(
-                    document: document,
-                    handle: handle,
-                    byteCount: byteCount,
-                    lineCount: lineCount
-                )
-                .id(document.id)
-            } else {
+            let virtual = document.documentTier.isVirtualized
+            ZStack {
                 DocumentPreviewPanes(
                     document: document,
-                    kind: EditorDocumentPreviewCapability.previewKind(for: document.url, isWebPreviewEnabled: model.isWebPreviewEnabled),
-                    mode: selectedDocumentPreviewMode,
+                    kind: virtual ? nil : EditorDocumentPreviewCapability.previewKind(for: document.url, isWebPreviewEnabled: model.isWebPreviewEnabled),
+                    mode: virtual ? .editor : selectedDocumentPreviewMode,
                     closePreview: { documentPreviewModes[document.id] = .editor }
                 ) { channel, showsEditor in
-                    warmPooledCodeEditor(activeDocument: document, channel: channel, showsEditor: showsEditor)
+                    warmPooledCodeEditor(activeDocument: document, channel: channel, showsEditor: showsEditor && !virtual)
+                }
+                .opacity(virtual ? 0 : 1)
+                .allowsHitTesting(!virtual)
+                .accessibilityHidden(virtual)
+                if case let .virtualized(handle, byteCount, lineCount) = document.documentTier {
+                    VirtualizedCodeView(document: document, handle: handle, byteCount: byteCount, lineCount: lineCount)
+                        .id(document.id)
                 }
             }
         } else {
@@ -1420,7 +1420,7 @@ struct EditorAreaView: View {
                 && usesWarmPlainCodePool(doc)
                 && (doc.id == activeDocument.id || doc.text.utf8.count <= WarmEditorTabs.maxWarmEditorByteCount)
         }
-        if !documents.contains(where: { $0.id == activeDocument.id }) {
+        if usesWarmPlainCodePool(activeDocument), !documents.contains(where: { $0.id == activeDocument.id }) {
             documents.append(activeDocument)
         }
         return documents

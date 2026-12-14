@@ -33,6 +33,7 @@ struct DocumentPreviewPanes<Editor: View>: View {
     @EnvironmentObject private var model: AppModel
     @State private var lastMarkdownID: UUID?
     @State private var channels = ScrollChannels()
+    @StateObject private var surface = MarkdownPreviewSurface()
     let document: EditorDocument
     let kind: EditorDocumentPreviewKind?
     let mode: DocumentPreviewMode
@@ -67,12 +68,17 @@ struct DocumentPreviewPanes<Editor: View>: View {
                         document: markdown,
                         workspaceURL: model.workspaceURL,
                         renderer: model.services.markdownRenderer,
-                        scrollChannel: sync,
-                        isVisible: showMarkdown
+                        scrollChannel: channels.channel(for: markdown.id),
+                        isVisible: showMarkdown,
+                        surface: surface
                     )
                     .opacity(showMarkdown ? 1 : 0)
                     .allowsHitTesting(showMarkdown)
                     .accessibilityHidden(!showMarkdown)
+                }
+                if showMarkdown, model.previewActivity == .hibernated,
+                   surface.documentID == document.id, let image = surface.frozen {
+                    Image(nsImage: image).resizable().accessibilityHidden(true)
                 }
                 if mode != .editor && !model.suppressIdlePreviews {
                     switch kind {
@@ -84,6 +90,13 @@ struct DocumentPreviewPanes<Editor: View>: View {
             },
             mode: mode
         )
+        .onChange(of: model.previewActivity) { activity in
+            switch activity {
+            case .coolingDown: if showMarkdown { surface.capture(document.id) }
+            case .critical, .active: surface.clear()
+            case .hibernated: break
+            }
+        }
         .onAppear { if showMarkdown { lastMarkdownID = document.id } }
         .onChange(of: showMarkdown ? document.id : nil) { id in
             if let id { lastMarkdownID = id }

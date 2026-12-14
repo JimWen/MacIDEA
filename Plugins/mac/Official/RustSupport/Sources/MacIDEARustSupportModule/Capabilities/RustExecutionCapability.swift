@@ -5,8 +5,9 @@ import MacIDEACoreContracts
 public final class RustExecutionCapability: NSObject,
     LanguageRunExtensionProviding,
     LanguageTestExtensionProviding,
+    BackgroundLanguageTestDiscovering,
     LanguageDebugExtensionProviding {
-    public let languageID = rustLanguageID
+    public nonisolated let languageID = rustLanguageID
     public let debugAdapterLaunch = LanguageDebugAdapterLaunch(
         adapterID: "lldb",
         transport: .stdio,
@@ -51,10 +52,21 @@ public final class RustExecutionCapability: NSObject,
     public func discoverTests(
         for request: LanguageTestExtensionDiscoveryRequest
     ) throws -> [LanguageTestExtensionItem] {
+        try discoverTests(for: request, projectFileNames: nil)
+    }
+
+    public nonisolated func discoverTests(
+        for request: LanguageTestExtensionDiscoveryRequest, projectFileNames: Set<String>?
+    ) throws -> [LanguageTestExtensionItem] {
         let paths = try request.relativeProjectFilePaths.map(Self.checkedRelativePath)
-        guard Self.isCargoProject(paths) else { return [] }
+        guard projectFileNames?.contains("cargo.toml") ?? Self.isCargoProject(paths) else { return [] }
+        let manifests = Set(paths.compactMap { path -> String? in
+            let parts = path.split(separator: "/")
+            guard parts.last?.lowercased() == "cargo.toml" else { return nil }
+            return parts.dropLast().joined(separator: "/")
+        })
         let files = paths
-            .filter { Self.isTestFile($0, projectPaths: paths) }
+            .filter { Self.isTestFile($0, manifests: manifests) }
             .sorted()
             .map { path in
                 LanguageTestExtensionItem(
@@ -128,7 +140,7 @@ public final class RustExecutionCapability: NSObject,
         )
     }
 
-    private static func checkedRelativePath(_ value: String) throws -> String {
+    private nonisolated static func checkedRelativePath(_ value: String) throws -> String {
         let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty,
               !path.hasPrefix("/"),
@@ -138,7 +150,7 @@ public final class RustExecutionCapability: NSObject,
         return path
     }
 
-    private static func isCargoProject(_ paths: [String]) -> Bool {
+    private nonisolated static func isCargoProject(_ paths: [String]) -> Bool {
         paths.contains { path in
             path.split(separator: "/").last.map(String.init)?.lowercased() == "cargo.toml"
         }
@@ -217,7 +229,7 @@ public final class RustExecutionCapability: NSObject,
         return nil
     }
 
-    private static func owningCrateRoot(for relativePath: String, projectPaths: [String]) -> String {
+    private nonisolated static func owningCrateRoot(for relativePath: String, projectPaths: [String]) -> String {
         let manifestDirs: [String] = projectPaths.compactMap { candidate in
             let parts = candidate.split(separator: "/").map(String.init)
             guard parts.last?.lowercased() == "cargo.toml" else { return nil }
@@ -252,14 +264,15 @@ public final class RustExecutionCapability: NSObject,
         return modulePrefix(fromRelativeComponents: rel)
     }
 
-    private static func isTestFile(_ path: String, projectPaths: [String]) -> Bool {
+    private nonisolated static func isTestFile(_ path: String, manifests: Set<String>) -> Bool {
         let parts = path.split(separator: "/").map(String.init)
         let name = parts.last?.lowercased() ?? ""
         guard name.hasSuffix(".rs") else { return false }
         if name.hasSuffix("_test.rs") { return true }
-        let crateRoot = owningCrateRoot(for: path, projectPaths: projectPaths)
-        let prefixCount = crateRoot.isEmpty ? 0 : crateRoot.split(separator: "/").count
-        let crateRel = Array(parts.dropFirst(prefixCount))
-        return crateRel.count >= 2 && crateRel[0].lowercased() == "tests"
+        for depth in parts.indices.reversed() where depth > 0 {
+            let directory = parts.prefix(depth).joined(separator: "/")
+            if manifests.contains(directory) { return parts[depth].lowercased() == "tests" }
+        }
+        return parts.count >= 2 && parts.first?.lowercased() == "tests"
     }
 }

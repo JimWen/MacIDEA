@@ -126,7 +126,13 @@ final class GlobalWarmEditorBudgetArbiter {
         }
     }
 
-    func trim(sessionID: UUID) { owners[sessionID]?.pool?.trim() }
+    @discardableResult
+    func trim(sessionID: UUID) -> Bool {
+        guard let pool = owners[sessionID]?.pool else { return false }
+        let before = pool.members.count
+        pool.trim()
+        return pool.members.count < before
+    }
 }
 
 @MainActor

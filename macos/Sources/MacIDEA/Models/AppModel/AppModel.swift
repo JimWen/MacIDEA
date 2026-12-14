@@ -222,7 +222,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     let githubFeature: GitHubFeatureModel
     let editorTabOrderFeature = EditorTabOrderFeatureModel()
     var deferredTabs: [UUID: URL] = [:]
-    @Published var suppressIdlePreviews = false
+    @Published var previewActivity: PreviewActivity = .active
+    var idlePreviewTask: Task<Void, Never>?
     let workbenchDockFeature = WorkbenchDockFeatureModel()
     let mediaFeature = MediaDocumentFeatureModel()
     let terminalPlacementFeature: TerminalPlacementFeatureModel
@@ -794,6 +795,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
 
     deinit {
+        idlePreviewTask?.cancel()
         shortcutDetector?.stop()
         workspaceActivationTask?.cancel()
         sidebarRefreshTask?.cancel()
@@ -826,12 +828,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     func setProjectSessionActive(_ isActive: Bool) {
         guard isProjectSessionActive != isActive else { return }
         isProjectSessionActive = isActive
-        services.moduleLifecycleCoordinator.setFocused(isActive)
-        updateIndexFocus(isActive ? workspaceURL : nil)
-        refreshActivityLeases()
+        updateEditorActivity(isActive)
         if isActive {
-            suppressIdlePreviews = false
-            wakeBackgroundModules()
             shortcutDetector?.start()
             refreshObservationIfNeeded()
         } else {
@@ -842,6 +840,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     }
 
     func shutdownProjectSession() async {
+        idlePreviewTask?.cancel()
+        idlePreviewTask = nil
         updateIndexFocus(nil)
         acceptsLanguageEdits = false
         languageEditGeneration &+= 1
@@ -898,9 +898,11 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         coordinator.stop()
         sleptModules.removeAll()
         let moduleRuntime = services.moduleRuntime
+        let resetWorkers = services.resetPluginWorkers
         moduleRuntimeShutdownTask = Task { @MainActor [weak self] in
             await coordinator.stopAndJoin(timeout: .seconds(2))
             await moduleRuntime.shutdownAll()
+            await resetWorkers()
             self?.releaseActivityLeases()
             guard let self else { return }
             self.moduleRuntimeShutdownTask = nil

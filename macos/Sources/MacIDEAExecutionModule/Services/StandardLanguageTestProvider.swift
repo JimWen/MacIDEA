@@ -37,7 +37,7 @@ package struct StandardLanguageTestProvider: LanguageTestProvider {
     }
 
     package func discoverTests(workspaceURL: URL, files: [URL]) -> [LanguageTestItem] {
-        makeTestItems(workspaceURL: workspaceURL, files: files)
+        makeTestItems(workspaceURL: workspaceURL, files: files.map(\.standardizedFileURL))
     }
 
     /// Real workspace discovery carries project markers so a plain source
@@ -62,8 +62,7 @@ package struct StandardLanguageTestProvider: LanguageTestProvider {
             fileURL: nil
         )
         let discovered = files
-            .map(\.standardizedFileURL)
-            .filter { isInsideWorkspace($0, root: root) && isTestFile($0, root: root) }
+            .filter { !Task.isCancelled && isInsideWorkspace($0, root: root) && isTestFile($0, root: root) }
             .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             .map { url in
                 LanguageTestItem(

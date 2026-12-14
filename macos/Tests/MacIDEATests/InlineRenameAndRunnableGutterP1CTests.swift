@@ -143,6 +143,10 @@ struct InlineRenameAndRunnableGutterP1CTests {
     @MainActor
     func rustExecutionCapabilityQualifiesNestedUnitTestsAndTargetsBinOrIntegrationFiles() throws {
         let capability = RustExecutionCapability(executionSession: StubGoExecutionSession())
+        let discovered = try capability.discoverTests(for: .init(relativeProjectFilePaths: [
+            "Cargo.toml", "Lib/Cargo.toml", "Lib/tests/sample.rs", "lib/tests/unrelated.rs"
+        ]), projectFileNames: ["cargo.toml", "sample.rs", "unrelated.rs"])
+        #expect(discovered.compactMap(\.relativeFilePath) == ["Lib/tests/sample.rs"])
         let nestedPlan = try capability.testPlan(for: LanguageTestExtensionRequest(
             scope: .testCase(identifier: "adds_numbers", relativeFilePath: "src/math/ops.rs"),
             relativeProjectFilePaths: ["Cargo.toml", "src/math/ops.rs"]

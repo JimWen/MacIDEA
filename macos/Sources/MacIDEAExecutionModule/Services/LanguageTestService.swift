@@ -57,6 +57,7 @@ package final class LanguageTestService: ObservableObject {
     ) -> Bool {
         guard provider.languageID == support.id,
               support.testingModuleID != nil else { return false }
+        cancelDiscovery()
         languageTestExtensions[support.id] = RegisteredLanguageTestExtension(
             support: support,
             provider: provider
@@ -66,42 +67,83 @@ package final class LanguageTestService: ObservableObject {
 
     package func unregisterLanguageTestExtension(languageID: String) {
         if activePlan?.providerID == languageID { stop() }
+        cancelDiscovery()
         languageTestExtensions[languageID] = nil
         itemsByProviderID[languageID] = nil
     }
 
-    package func discover(workspaceURL: URL, files: [URL]) {
-        var discovered: [String: [LanguageTestItem]] = [:]
-        // All extension providers receive the same sorted inventory for this snapshot.
-        lazy var relativeFiles = relativeProjectPaths(files, workspaceURL: workspaceURL)
-        let context = LanguageTestContext(
-            workspaceURL: workspaceURL,
-            projectFiles: files
-        )
+    private var discoveryTask: Task<Void, Never>?
+    private var discoveryGeneration: UInt64 = 0
+
+    package func cancelDiscovery() {
+        discoveryGeneration &+= 1
+        discoveryTask?.cancel()
+        discoveryTask = nil
+    }
+
+    deinit { discoveryTask?.cancel() }
+
+    /// Only collect provider references on the main actor. Automatic refresh
+    /// does not delay run readiness. Explicit refresh can join the returned task.
+    @discardableResult
+    package func discover(workspaceURL: URL, files: [URL]) -> Task<Void, Never> {
+        cancelDiscovery()
+        let generation = discoveryGeneration
+        typealias Discover = @Sendable (LanguageTestContext, [String]) async throws -> [LanguageTestItem]
+        var providers: [(String, Discover)] = []
+        var needsPaths = false
         for descriptor in catalog.descriptors where descriptor.capabilities.contains(.testing) {
-            let items: [LanguageTestItem]
-            let extensionProvider = languageTestExtensions[descriptor.id]?.provider
-            if extensionRequiredLanguageIDs.contains(descriptor.id), extensionProvider == nil {
-                continue
-            }
-            if let provider = extensionProvider {
-                do {
-                    items = try provider.discoverTests(for: LanguageTestExtensionDiscoveryRequest(
-                        relativeProjectFilePaths: relativeFiles
-                    )).compactMap {
-                        testItem(from: $0, providerID: descriptor.id, workspaceURL: context.workspaceURL)
+            let id = descriptor.id
+            if let registration = languageTestExtensions[id], let provider = registration.provider {
+                let background = provider as? any BackgroundLanguageTestDiscovering
+                needsPaths = true
+                let discover: Discover = { context, paths in
+                    let request = LanguageTestExtensionDiscoveryRequest(relativeProjectFilePaths: paths)
+                    let items: [LanguageTestExtensionItem]
+                    if let background {
+                        items = try background.discoverTests(for: request, projectFileNames: context.projectFileNames)
+                    } else {
+                        items = try await MainActor.run {
+                            try Task.checkCancellation()
+                            return try registration.provider?.discoverTests(for: request) ?? []
+                        }
                     }
-                } catch {
-                    errorMessage = error.localizedDescription
-                    continue
+                    return items.compactMap {
+                        Self.testItem(from: $0, providerID: id, workspaceURL: context.workspaceURL)
+                    }
                 }
-            } else {
-                guard let provider = registry.provider(id: descriptor.id) else { continue }
-                items = provider.discoverTests(context: context)
+                providers.append((id, discover))
+            } else if !extensionRequiredLanguageIDs.contains(id), let provider = registry.provider(id: id) {
+                let discover: Discover = { context, _ in provider.discoverTests(context: context) }
+                providers.append((id, discover))
             }
-            if !items.isEmpty { discovered[descriptor.id] = items }
         }
-        if itemsByProviderID != discovered { itemsByProviderID = discovered }
+        let task = Task.detached(priority: .utility) { [weak self, providers, needsPaths] in
+            var result: [String: [LanguageTestItem]] = [:]
+            var failure: String?
+            if !providers.isEmpty {
+                let context = LanguageTestContext(workspaceURL: workspaceURL, projectFiles: files)
+                guard !Task.isCancelled else { return }
+                let paths = needsPaths ? Self.relativeProjectPaths(context.projectFiles, workspaceURL: workspaceURL) : []
+                for (id, discover) in providers {
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let items = try await discover(context, paths)
+                        if !items.isEmpty { result[id] = items }
+                    } catch {
+                        failure = error.localizedDescription
+                    }
+                }
+            }
+            await MainActor.run { [weak self, result, failure] in
+                guard let self, !Task.isCancelled, self.discoveryGeneration == generation else { return }
+                self.discoveryTask = nil
+                if self.itemsByProviderID != result { self.itemsByProviderID = result }
+                if let failure { self.errorMessage = failure }
+            }
+        }
+        discoveryTask = task
+        return task
     }
 
     package func replaceDiscoveredItems(
@@ -136,7 +178,7 @@ package final class LanguageTestService: ObservableObject {
             if let extensionProvider {
                 let request = LanguageTestExtensionRequest(
                     scope: try extensionScope(scope, workspaceURL: root),
-                    relativeProjectFilePaths: relativeProjectPaths(
+                    relativeProjectFilePaths: Self.relativeProjectPaths(
                         projectFiles,
                         workspaceURL: root
                     )
@@ -232,6 +274,7 @@ package final class LanguageTestService: ObservableObject {
     package func stop() { stop(markCancelled: true) }
 
     package func reset() {
+        cancelDiscovery()
         stop(markCancelled: false)
         itemsByProviderID = [:]
         activePlan = nil
@@ -329,7 +372,7 @@ package final class LanguageTestService: ObservableObject {
         extensionSession = nil
     }
 
-    private func relativeProjectPaths(_ files: [URL], workspaceURL: URL) -> [String] {
+    nonisolated private static func relativeProjectPaths(_ files: [URL], workspaceURL: URL) -> [String] {
         let root = workspaceURL.standardizedFileURL.path
         let prefix = root == "/" ? "/" : root + "/"
         let prefixLength = prefix.count
@@ -348,7 +391,7 @@ package final class LanguageTestService: ObservableObject {
         return String(filePath.dropFirst(prefix.count))
     }
 
-    private func testItem(
+    nonisolated private static func testItem(
         from item: LanguageTestExtensionItem,
         providerID: String,
         workspaceURL: URL

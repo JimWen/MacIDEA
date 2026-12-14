@@ -85,9 +85,27 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore, FullSnaps
         }
 
         func makeSnapshot(at rootURL: URL, canonicalRootPath physicalRoot: String) -> WorkspaceSnapshot {
-            WorkspaceSnapshot(
-                root: root.makeFileNode(at: rootURL, canonicalRoot: physicalRoot, insideSourceRoot: false),
-                files: files.map { rootURL.appendingPathComponent($0) },
+            // Rust appends file paths in the same DFS order as the tree. Keep
+            // the wire list authoritative for partial trees and older payloads.
+            var urls: [URL] = []
+            urls.reserveCapacity(files.count)
+            let node = root.makeFileNode(at: rootURL, canonicalRoot: physicalRoot, insideSourceRoot: false) { path, url in
+                if urls.count < files.count, files[urls.count] == path { urls.append(url) }
+            }
+            if urls.count != files.count {
+                var byPath: [String: URL] = [:]
+                func collect(_ node: FileNode) {
+                    if node.isDirectory { node.children?.forEach(collect) }
+                    else { byPath[node.url.path] = node.url }
+                }
+                collect(node)
+                urls = files.map { relative in
+                    let path = rootURL.path == "/" ? "/" + relative : rootURL.path + "/" + relative
+                    return byPath[path] ?? rootURL.appendingPathComponent(relative)
+                }
+            }
+            return WorkspaceSnapshot(
+                root: node, files: urls,
                 canonicalRootPath: physicalRoot, hasJavaSourceFiles: hasJavaSourceFiles
             )
         }
@@ -3803,7 +3821,7 @@ private extension RustCoreBridge.WorkspaceNodePayload {
     /// 规则对齐 TreeViewUtil.isEmptyMiddlePackage：唯一的子节点是目录、且当前
     /// 目录下没有文件时才压缩。只在源码根之下压缩，src/main/java 之外的目录树
     /// 保持原样，否则普通项目里任意的单层目录也会被合并，反而更难看懂。
-    func makeFileNode(at rootURL: URL, canonicalRoot: String, insideSourceRoot: Bool) -> FileNode {
+    func makeFileNode(at rootURL: URL, canonicalRoot: String, insideSourceRoot: Bool, onFile: (String, URL) -> Void) -> FileNode {
         func canonical(_ relativePath: String) -> String {
             if relativePath.isEmpty { return canonicalRoot }
             return (canonicalRoot == "/" ? "/" : canonicalRoot + "/") + relativePath
@@ -3811,6 +3829,7 @@ private extension RustCoreBridge.WorkspaceNodePayload {
         let url = path.isEmpty ? rootURL : rootURL.appendingPathComponent(path)
 
         guard isDirectory else {
+            onFile(path, url)
             return FileNode(url: url, isDirectory: false, children: nil, canonicalPath: canonical(path))
         }
 
@@ -3837,7 +3856,7 @@ private extension RustCoreBridge.WorkspaceNodePayload {
             url: nodeURL,
             isDirectory: true,
             children: node.children?.map {
-                $0.makeFileNode(at: rootURL, canonicalRoot: canonicalRoot, insideSourceRoot: childrenInsideSourceRoot)
+                $0.makeFileNode(at: rootURL, canonicalRoot: canonicalRoot, insideSourceRoot: childrenInsideSourceRoot, onFile: onFile)
             },
             collapsedAncestorPaths: collapsed,
             isInsideSourceRoot: insideSourceRoot,

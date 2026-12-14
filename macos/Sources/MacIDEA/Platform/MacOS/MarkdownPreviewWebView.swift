@@ -271,6 +271,36 @@ final class MarkdownPreviewAssetSchemeHandler: NSObject, WKURLSchemeHandler, @un
     }
 }
 
+/// One bounded still per pane. Snapshot completion never owns the live renderer.
+@MainActor
+final class MarkdownPreviewSurface: ObservableObject {
+    weak var webView: WKWebView?
+    @Published private(set) var frozen: NSImage?
+    private(set) var documentID: UUID?
+    private var generation = 0
+
+    func capture(_ id: UUID) {
+        guard let webView, !webView.bounds.isEmpty else { return }
+        generation &+= 1
+        documentID = id
+        let config = WKSnapshotConfiguration()
+        let size = webView.bounds.size
+        let scale = webView.window?.backingScaleFactor ?? 2
+        let factor = min(1, 1024 / (max(size.width, size.height) * scale))
+        config.snapshotWidth = NSNumber(value: Double(size.width * factor))
+        webView.takeSnapshot(with: config) { [weak self, generation] image, _ in
+            guard let self, self.generation == generation else { return }
+            self.frozen = image
+        }
+    }
+
+    func clear() {
+        generation &+= 1
+        documentID = nil
+        if frozen != nil { frozen = nil }
+    }
+}
+
 struct MarkdownPreviewWebView: NSViewRepresentable {
     struct Payload: Equatable {
         let html: String
@@ -314,6 +344,7 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
     let payload: Payload
     let widthPreference: MarkdownPreviewWidthPreference
     var scrollChannel: MarkdownPreviewScrollChannel?
+    var surface: MarkdownPreviewSurface? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -340,6 +371,7 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsMagnification = true
         webView.setValue(false, forKey: "drawsBackground")
+        surface?.webView = webView
         context.coordinator.loadTemplate(in: webView)
         return webView
     }
@@ -419,7 +451,7 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
             }
             if self.channel !== channel {
                 self.channel = channel
-                pendingRatio = channel?.position.source == .editor ? channel?.position.ratio : nil
+                pendingRatio = channel?.position.source == nil ? nil : channel?.position.ratio
                 subscription = channel?.changes
                     .throttle(for: .milliseconds(16), scheduler: RunLoop.main, latest: true)
                     .sink { [weak self, weak webView, weak channel] position in
@@ -494,7 +526,7 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
 
         private func dispatchPending(in webView: WKWebView) {
             guard isReady, dispatchSlot == nil,
-                  pendingPayload != nil || pendingRatio != nil else { return }
+                  pendingPayload != nil || (pendingRatio != nil && lastPayload?.html.isEmpty == false) else { return }
             let work = DispatchWorkItem { [weak self, weak webView] in
                 guard let self, let webView, self.isReady else { return }
                 self.sendPending(in: webView)
@@ -511,7 +543,7 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
                 args["payload"] = value
                 pendingPayload = nil
             }
-            if let ratio = pendingRatio {
+            if let ratio = pendingRatio, lastPayload?.html.isEmpty == false {
                 args["ratio"] = ratio
                 pendingRatio = nil
             }

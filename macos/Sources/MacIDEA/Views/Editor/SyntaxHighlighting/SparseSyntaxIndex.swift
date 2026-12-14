@@ -60,6 +60,9 @@ enum SparseSyntaxRules: Sendable {
         case .generic:
             let registry = LanguageSyntaxProfileRegistry.shared
             let profile = registry.profile(forFileName: fileName, fileExtension: fileExtension)
+            // Plain text inherits the generic fallback. Preserve explicit
+            // file-name (CMakeLists.txt) or plugin-supplied language matches.
+            if fileExtension.lowercased() == "txt", profile.languageID == "generic" { return nil }
             self = .generic(.init(profile: profile, enrichment: registry.enrichment(for: profile.languageID)))
         default: return nil
         }

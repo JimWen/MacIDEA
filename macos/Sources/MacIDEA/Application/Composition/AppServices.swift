@@ -7,6 +7,7 @@ import MacIDEADebugModule
 /// Platform composition roots construct this graph with their own adapters.
 @MainActor
 final class AppServices {
+    var resetPluginWorkers: @Sendable () async -> Void = {}
     var updateIndexFocus: (URL?) -> Void = { _ in }
     let moduleRuntime: ModuleRuntime
     let moduleLifecycleCoordinator: ModuleLifecycleCoordinator

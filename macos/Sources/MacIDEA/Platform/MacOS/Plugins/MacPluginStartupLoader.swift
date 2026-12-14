@@ -15,6 +15,7 @@ struct MacPluginStartupResult {
     let factoriesByPlugin: [PluginID: [ModuleFactory]]
     let syntaxProfilesByPlugin: [PluginID: [LanguageSyntaxProfile]]
     let syntaxEnrichmentsByPlugin: [PluginID: [String: LanguageSyntaxEnrichment]]
+    let registeredLanguagePacks: Set<PluginID>
     let issues: [PluginStartupIssue]
 
     init(
@@ -23,6 +24,7 @@ struct MacPluginStartupResult {
         factoriesByPlugin: [PluginID: [ModuleFactory]],
         syntaxProfilesByPlugin: [PluginID: [LanguageSyntaxProfile]] = [:],
         syntaxEnrichmentsByPlugin: [PluginID: [String: LanguageSyntaxEnrichment]] = [:],
+        registeredLanguagePacks: Set<PluginID> = [],
         issues: [PluginStartupIssue]
     ) {
         self.installedPlugins = installedPlugins
@@ -30,6 +32,7 @@ struct MacPluginStartupResult {
         self.factoriesByPlugin = factoriesByPlugin
         self.syntaxProfilesByPlugin = syntaxProfilesByPlugin
         self.syntaxEnrichmentsByPlugin = syntaxEnrichmentsByPlugin
+        self.registeredLanguagePacks = registeredLanguagePacks
         self.issues = issues
     }
 
@@ -127,6 +130,7 @@ final class MacPluginStartupLoader {
             candidateManifests.removeAll()
         }
 
+        var registeredLanguagePacks = Set<PluginID>()
         var activeNativeManifests: [PluginManifest] = []
         var syntaxProfilesByPlugin: [PluginID: [LanguageSyntaxProfile]] = [:]
         var syntaxEnrichmentsByPlugin: [PluginID: [String: LanguageSyntaxEnrichment]] = [:]
@@ -151,6 +155,7 @@ final class MacPluginStartupLoader {
                         at: installed.packageURL,
                         manifest: installed.manifest
                     ) {
+                        registeredLanguagePacks.insert(installed.manifest.id)
                         MacIDEALocalizationRuntime.shared.registerPack(
                             pluginID: installed.manifest.id.rawValue,
                             locale: pack.declaration.locale,
@@ -226,6 +231,7 @@ final class MacPluginStartupLoader {
             factoriesByPlugin: factoriesByPlugin,
             syntaxProfilesByPlugin: syntaxProfilesByPlugin,
             syntaxEnrichmentsByPlugin: syntaxEnrichmentsByPlugin,
+            registeredLanguagePacks: registeredLanguagePacks,
             issues: issues
         )
     }

@@ -1,34 +1,43 @@
 import Foundation
 
-/// A task group would wait for its losing child even after cancellation.
-private final class ModuleDeadline: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Bool, Never>?
+/// Awaiting Task.value ignores cancellation. Subscribe to completion instead so a
+/// timed-out join leaves no suspended waiter attached to a stuck teardown.
+@MainActor
+final class ModuleTask {
+    nonisolated let task: Task<Void, Never>
+    private let completion = Completion()
 
-    init(_ continuation: CheckedContinuation<Bool, Never>) {
-        self.continuation = continuation
+    init(_ operation: @escaping @MainActor () async -> Void) {
+        task = Task { @MainActor [completion] in
+            await operation()
+            completion.finish()
+        }
     }
 
-    func finish(_ completed: Bool) {
-        let target = lock.withLock {
-            defer { continuation = nil }
-            return continuation
-        }
-        target?.resume(returning: completed)
+    func join(timeout: Duration) async -> Bool {
+        await completion.join(timeout: timeout)
     }
-}
 
-func joinModuleTask(_ task: Task<Void, Never>, timeout: Duration) async -> Bool {
-    let parts = timeout.components
-    let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
-    return await withCheckedContinuation { continuation in
-        let race = ModuleDeadline(continuation)
-        DispatchQueue.global().asyncAfter(deadline: .now() + max(0, seconds)) {
-            race.finish(false)
+    @MainActor private final class Completion {
+        private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+        private var completed = false
+
+        func finish() {
+            completed = true
+            let pending = waiters.values
+            waiters.removeAll()
+            for waiter in pending { waiter.resume(returning: true) }
         }
-        Task {
-            await task.value
-            race.finish(true)
+
+        func join(timeout: Duration) async -> Bool {
+            if completed { return true }
+            let id = UUID()
+            let timer = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                self?.waiters.removeValue(forKey: id)?.resume(returning: false)
+            }
+            defer { timer.cancel() }
+            return await withCheckedContinuation { waiters[id] = $0 }
         }
     }
 }

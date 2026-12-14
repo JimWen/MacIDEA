@@ -446,7 +446,7 @@ final class DocumentFeatureModel: ObservableObject {
                 modificationDate: EditorDocument.modificationDate(for: normalizedURL),
                 isReadOnly: false,
                 isFileWritable: fileStorage.metadata(for: normalizedURL)?.isWritable ?? true,
-                tier: decoded.tier, fileEncoding: decoded.encoding, lineEndingCounts: decoded.counts
+                tier: decoded.scan.tier, fileEncoding: decoded.encoding, openingScan: decoded.scan
             )
             self.openDocuments = [document]
             self.activeDocumentID = document.id
@@ -460,9 +460,10 @@ final class DocumentFeatureModel: ObservableObject {
         at url: URL,
         using fileStorage: any FileStorage,
         defaultEncoding: EditorFileEncoding,
-        effectiveNewFileEncoding: EditorFileEncoding
-    ) -> Result<(text: String, encoding: EditorFileEncoding, tier: EditorDocumentTier, counts: EditorLineEndingCounts), StandaloneFileOpenFailure> {
-        guard let metadata = fileStorage.metadata(for: url) else {
+        effectiveNewFileEncoding: EditorFileEncoding,
+        metadata: FileMetadata? = nil
+    ) -> Result<(text: String, encoding: EditorFileEncoding, scan: EditorBufferScan), StandaloneFileOpenFailure> {
+        guard let metadata = metadata ?? fileStorage.metadata(for: url) else {
             return .failure(.unavailable)
         }
         guard !metadata.isDirectory else { return .failure(.directory) }
@@ -483,10 +484,10 @@ final class DocumentFeatureModel: ObservableObject {
         }
         let fallbackEncoding = data.isEmpty ? effectiveNewFileEncoding : defaultEncoding
         guard let decoded = EditorFileEncoding.decode(data, fallback: fallbackEncoding),
-              WorkspaceTextFilePolicy.isPlainText(decoded.text) else {
+              let scan = EditorBufferScan(text: decoded.text) else {
             return .failure(.notText)
         }
-        return .success((decoded.text, decoded.encoding, EditorDocumentTier.classify(text: decoded.text), EditorLineEndingCounts(decoded.text)))
+        return .success((decoded.text, decoded.encoding, scan))
     }
 
     func openFileAsync(
@@ -567,102 +568,64 @@ final class DocumentFeatureModel: ObservableObject {
         }
 
         enum BackgroundFileLoadOutcome: Sendable {
-            case virtualized(VirtualizedDocumentBridge.OpenInfo, FileMetadata?)
-            case text(String, EditorFileEncoding, EditorDocumentTier, EditorLineEndingCounts, FileMetadata?)
+            case virtualized(VirtualizedDocumentBridge.OpenInfo, [VirtualizedDocumentBridge.LineItem]?, FileMetadata?)
+            case text(String, EditorFileEncoding, EditorBufferScan, FileMetadata?)
             case standaloneFailure(StandaloneFileOpenFailure)
-            case unreadableText
+            case outsideWorkspace
+            case unreadableText(URL)
         }
 
         let fileStorage = self.fileStorage
-        let operations = self.operations
         let encodingPolicy = resolvedEncodingPolicy()
         let backgroundOutcome: BackgroundFileLoadOutcome = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let probedMeta = fileStorage.metadata(for: normalizedURL)
-                if let probedMeta,
-                   probedMeta.isRegularFile,
-                   !probedMeta.isDirectory,
-                   let byteCount = probedMeta.byteCount,
-                   byteCount > EditorDocumentTier.virtualizedThresholdBytes {
-                    let opened = VirtualizedDocumentBridge.open(path: normalizedURL.path)
-                    if case let .success(info) = opened, !info.isBinary, info.handle != 0 {
-                        continuation.resume(returning: .virtualized(info, probedMeta))
+                let target = normalizedURL.resolvingSymlinksInPath().standardizedFileURL
+                if relativePath != nil {
+                    let root = openingWorkspaceURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard target.path == root || target.path.hasPrefix(root == "/" ? "/" : root + "/") else {
+                        continuation.resume(returning: .outsideWorkspace)
                         return
-                    }
-                    if case let .success(info) = opened, info.handle != 0 {
-                        VirtualizedDocumentBridge.close(handle: info.handle)
                     }
                 }
-                let configuredDefault = encodingPolicy.defaultEncoding
-                let effectiveNew = encodingPolicy.effectiveNewFileEncoding
-                if let relativePath {
-                    if let content = operations.readFile(at: openingWorkspaceURL, relativePath: relativePath) {
-                        // Re-decode raw bytes when BOM / empty / non-UTF-8 fallback may refine encoding or BOM-less UTF-16.
-                        if (configuredDefault != .utf8 || content.isEmpty || content.hasPrefix("\u{FEFF}") || content.utf8.contains(0)),
-                           let rawBytes = try? fileStorage.readData(from: normalizedURL, options: []),
-                           rawBytes.count <= WorkspaceTextFilePolicy.standaloneFileByteLimit,
-                           let decoded = EditorFileEncoding.decode(
-                               rawBytes,
-                               fallback: rawBytes.isEmpty ? effectiveNew : configuredDefault
-                           ),
-                           WorkspaceTextFilePolicy.isPlainText(decoded.text) {
-                            let tier = EditorDocumentTier.classify(text: decoded.text)
-                            continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, EditorLineEndingCounts(decoded.text), probedMeta))
-                            return
-                        }
-                        let fallbackForEmpty = content.isEmpty ? effectiveNew : .utf8
-                        let tier = EditorDocumentTier.classify(text: content)
-                        continuation.resume(returning: .text(content, fallbackForEmpty, tier, EditorLineEndingCounts(content), probedMeta))
+                let probedMeta = fileStorage.metadata(for: target)
+                if let probedMeta, probedMeta.isRegularFile, !probedMeta.isDirectory,
+                   let byteCount = probedMeta.byteCount, byteCount > EditorDocumentTier.virtualizedThresholdBytes,
+                   case let .success(info) = VirtualizedDocumentBridge.open(path: target.path), info.handle != 0 {
+                    if !info.isBinary {
+                        let first = try? VirtualizedDocumentBridge.readLines(
+                            handle: info.handle, startLine: 0,
+                            lineCount: UInt64(VirtualizedDocumentBridge.pageSize),
+                            maxCharsPerLine: 2_048
+                        ).get()
+                        continuation.resume(returning: .virtualized(info, first?.lines, probedMeta))
                         return
                     }
-                    // Rust `file.read` strictly requires UTF-8. Fall back to encoding-aware decode
-                    // within canonical workspace containment for UTF-16 / GB18030 / ISO-8859-1 / BOM files.
-                    let canonicalRoot = openingWorkspaceURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    let canonicalFile = normalizedURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    let isContained = canonicalFile.hasPrefix(canonicalRoot + "/")
-                    if isContained,
-                       let probedMeta,
-                       probedMeta.isRegularFile,
-                       !probedMeta.isDirectory,
-                       (probedMeta.byteCount ?? 0) <= WorkspaceTextFilePolicy.standaloneFileByteLimit,
-                       let rawBytes = try? fileStorage.readData(from: normalizedURL, options: []),
-                       rawBytes.count <= WorkspaceTextFilePolicy.standaloneFileByteLimit,
-                       let decoded = EditorFileEncoding.decode(
-                           rawBytes,
-                           fallback: rawBytes.isEmpty ? effectiveNew : configuredDefault
-                       ),
-                       WorkspaceTextFilePolicy.isPlainText(decoded.text) {
-                        let tier = EditorDocumentTier.classify(text: decoded.text)
-                        continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, EditorLineEndingCounts(decoded.text), probedMeta))
-                        return
-                    }
-                    continuation.resume(returning: .unreadableText)
-                    return
+                    VirtualizedDocumentBridge.close(handle: info.handle)
                 }
                 switch Self.readStandaloneFile(
-                    at: normalizedURL,
-                    using: fileStorage,
-                    defaultEncoding: configuredDefault,
-                    effectiveNewFileEncoding: effectiveNew
+                    at: target, using: fileStorage,
+                    defaultEncoding: encodingPolicy.defaultEncoding,
+                    effectiveNewFileEncoding: encodingPolicy.effectiveNewFileEncoding,
+                    metadata: probedMeta
                 ) {
                 case .success(let decoded):
-                    continuation.resume(returning: .text(decoded.text, decoded.encoding, decoded.tier, decoded.counts, probedMeta))
+                    continuation.resume(returning: .text(decoded.text, decoded.encoding, decoded.scan, probedMeta))
                 case .failure(let failure):
-                    continuation.resume(returning: .standaloneFailure(failure))
+                    continuation.resume(returning: relativePath == nil ? .standaloneFailure(failure) : .unreadableText(target))
                 }
             }
         }
 
         guard !Task.isCancelled, workspaceURLProvider() == openingWorkspaceURL,
               pendingFileOpenRequests[filePath]?.id == requestID else {
-            if case let .virtualized(info, _) = backgroundOutcome, info.handle != 0 {
+            if case let .virtualized(info, _, _) = backgroundOutcome, info.handle != 0 {
                 VirtualizedDocumentBridge.close(handle: info.handle)
             }
             return
         }
 
         switch backgroundOutcome {
-        case let .virtualized(info, probedMeta):
+        case let .virtualized(info, firstPage, probedMeta):
             let document = EditorDocument(
                 url: normalizedURL,
                 text: "",
@@ -674,7 +637,8 @@ final class DocumentFeatureModel: ObservableObject {
                     handle: info.handle,
                     byteCount: Int64(info.byteLength),
                     lineCount: Int(info.lineCount)
-                )
+                ),
+                firstVirtualPage: firstPage
             )
             guard !openDocuments.contains(where: {
                 $0.url.standardizedFileURL.path == filePath
@@ -696,15 +660,19 @@ final class DocumentFeatureModel: ObservableObject {
             }
             return
 
-        case .unreadableText:
+        case .outsideWorkspace:
+            notify?("This file is outside the current workspace")
+            return
+
+        case .unreadableText(let target):
             if pendingFileOpenRequests[filePath]?.isPreview == true { return }
-            // `file.read` accepts plain text regardless of suffix and rejects
+            // Direct reads accept plain text regardless of suffix and reject
             // binary content. Only after that path fails do we probe a small
             // header for an explicitly registered binary viewer. With the
             // default empty registry this falls through to the rejection below.
             let header = await Task.detached(priority: .userInitiated) {
                 try? fileStorage.readPrefix(
-                    from: normalizedURL,
+                    from: target,
                     byteCount: BinaryFileViewerRegistry.headerByteCount
                 )
             }.value
@@ -722,7 +690,7 @@ final class DocumentFeatureModel: ObservableObject {
             notify?("This file cannot be displayed as text")
             return
 
-        case let .text(text, resolvedEncoding, resolvedTier, counts, probedMeta):
+        case let .text(text, resolvedEncoding, scan, probedMeta):
             let document = EditorDocument(
                 url: normalizedURL,
                 text: text,
@@ -730,9 +698,9 @@ final class DocumentFeatureModel: ObservableObject {
                 isReadOnly: isReadOnly,
                 isFileWritable: probedMeta?.isWritable ?? true,
                 displayPath: displayPath,
-                tier: resolvedTier,
+                tier: scan.tier,
                 fileEncoding: resolvedEncoding,
-                lineEndingCounts: counts
+                openingScan: scan
             )
             guard !openDocuments.contains(where: {
                 $0.url.standardizedFileURL.path == filePath
@@ -1460,8 +1428,9 @@ final class DocumentFeatureModel: ObservableObject {
     private func workspaceRelativePath(for url: URL, root: URL) -> String? {
         let normalizedRoot = root.standardizedFileURL.path
         let normalizedPath = url.standardizedFileURL.path
-        guard normalizedPath.hasPrefix(normalizedRoot + "/") else { return nil }
-        return String(normalizedPath.dropFirst(normalizedRoot.count + 1))
+        let prefix = normalizedRoot == "/" ? "/" : normalizedRoot + "/"
+        guard normalizedPath.hasPrefix(prefix) else { return nil }
+        return String(normalizedPath.dropFirst(prefix.count))
     }
 
     private func urlContains(_ parent: URL, child: URL) -> Bool {

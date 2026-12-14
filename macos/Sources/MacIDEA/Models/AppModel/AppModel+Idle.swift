@@ -2,6 +2,52 @@ import Foundation
 import MacIDEAModuleAPI
 
 extension AppModel {
+    enum PreviewActivity: Equatable, Sendable { case active, coolingDown, hibernated, critical }
+    var suppressIdlePreviews: Bool { previewActivity == .hibernated || previewActivity == .critical }
+
+    func suppressPreviewsForCriticalPressure() {
+        guard !isProjectSessionActive else { return }
+        idlePreviewTask?.cancel()
+        idlePreviewTask = nil
+        previewActivity = .critical
+    }
+
+    func hibernateBackgroundEditors() {
+        guard !isProjectSessionActive, idlePreviewTask != nil, previewActivity != .critical else { return }
+        idlePreviewTask?.cancel()
+        idlePreviewTask = nil
+        if GlobalWarmEditorBudgetArbiter.shared.trim(sessionID: id) {
+            MacMemoryPressureCoordinator.releaseEvictedEditorMemory()
+        }
+        previewActivity = .hibernated
+    }
+
+    func updateEditorActivity(_ isActive: Bool) {
+        services.moduleLifecycleCoordinator.setFocused(isActive)
+        updateIndexFocus(isActive ? workspaceURL : nil)
+        refreshActivityLeases()
+        idlePreviewTask?.cancel()
+        idlePreviewTask = nil
+        if isActive {
+            if previewActivity != .active { previewActivity = .active }
+            wakeBackgroundModules()
+        } else {
+            // Quick switches need neither a new view update nor a WebKit
+            // snapshot. Reserve the last 200 ms of the grace period for capture.
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(800))
+            idlePreviewTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(until: deadline - .milliseconds(200), clock: .continuous)
+                    try Task.checkCancellation()
+                    self?.previewActivity = .coolingDown
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    try Task.checkCancellation()
+                    self?.hibernateBackgroundEditors()
+                } catch { return }
+            }
+        }
+    }
+
     private static weak var indexFocusOwner: AppModel?
 
     func updateIndexFocus(_ root: URL?) {

@@ -78,8 +78,9 @@ public final class BundledLanguageExecutionModule: MacIDEAModule {
 public final class BundledLanguageExecutionCapability: NSObject,
     LanguageRunExtensionProviding,
     LanguageTestExtensionProviding,
+    BackgroundLanguageTestDiscovering,
     LanguageDebugExtensionProviding {
-    public let languageID: String
+    public nonisolated let languageID: String
     public var debugAdapterLaunch: LanguageDebugAdapterLaunch {
         switch languageID {
         case "node":
@@ -122,8 +123,14 @@ public final class BundledLanguageExecutionCapability: NSObject,
     }
 
     public func discoverTests(for request: LanguageTestExtensionDiscoveryRequest) throws -> [LanguageTestExtensionItem] {
+        try discoverTests(for: request, projectFileNames: nil)
+    }
+
+    public nonisolated func discoverTests(
+        for request: LanguageTestExtensionDiscoveryRequest, projectFileNames: Set<String>?
+    ) throws -> [LanguageTestExtensionItem] {
         let paths = try request.relativeProjectFilePaths.map(Self.checkedPath)
-        guard supportsProject(paths) else { return [] }
+        guard supportsProject(paths, names: projectFileNames) else { return [] }
         let files = paths.filter(isTestFile).sorted().map {
             LanguageTestExtensionItem(id: "\(languageID):file:\($0)", label: $0, kind: .file, relativeFilePath: $0)
         }
@@ -157,15 +164,15 @@ public final class BundledLanguageExecutionCapability: NSObject,
         LanguageTestExtensionPlan(label: label, frameworkID: framework, launchPlan: LanguageRunExtensionPlan(executable: executable, arguments: arguments))
     }
 
-    private func supportsProject(_ paths: [String]) -> Bool {
-        let names = Set(paths.map { $0.split(separator: "/").last.map(String.init)?.lowercased() ?? "" })
+    private nonisolated func supportsProject(_ paths: [String], names: Set<String>? = nil) -> Bool {
+        let names = names ?? Set(paths.map { $0.split(separator: "/").last.map(String.init)?.lowercased() ?? "" })
         switch languageID {
         case "node": return names.contains("package.json")
         default: return false
         }
     }
 
-    private func isTestFile(_ path: String) -> Bool {
+    private nonisolated func isTestFile(_ path: String) -> Bool {
         let name = path.split(separator: "/").last.map(String.init)?.lowercased() ?? ""
         switch languageID {
         case "node": return name.contains(".test.") || name.contains(".spec.")
@@ -173,7 +180,7 @@ public final class BundledLanguageExecutionCapability: NSObject,
         }
     }
 
-    private static func checkedPath(_ value: String) throws -> String {
+    private nonisolated static func checkedPath(_ value: String) throws -> String {
         let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty, !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else {
             throw LanguageTestExtensionError.invalidRelativePath

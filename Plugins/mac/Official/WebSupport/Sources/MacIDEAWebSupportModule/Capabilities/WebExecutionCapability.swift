@@ -55,9 +55,10 @@ public final class WebExecutionCapability: NSObject,
     ProjectToolActionProviding,
     DocumentRunnableProviding,
     LanguageTestExtensionProviding,
+    BackgroundLanguageTestDiscovering,
     LanguageTestManifestAwareExtensionProviding,
     LanguageDebugExtensionProviding {
-    public let languageID = webLanguageID
+    public nonisolated let languageID = webLanguageID
     public let testManifestFileNames: [String] = ["package.json"]
     public let debugAdapterLaunch = LanguageDebugAdapterLaunch(
         adapterID: "pwa-node",
@@ -203,8 +204,14 @@ public final class WebExecutionCapability: NSObject,
     public func discoverTests(
         for request: LanguageTestExtensionDiscoveryRequest
     ) throws -> [LanguageTestExtensionItem] {
+        try discoverTests(for: request, projectFileNames: nil)
+    }
+
+    public nonisolated func discoverTests(
+        for request: LanguageTestExtensionDiscoveryRequest, projectFileNames: Set<String>?
+    ) throws -> [LanguageTestExtensionItem] {
         let paths = try request.relativeProjectFilePaths.map(Self.checkedRelativePath)
-        guard Self.isWebTestProject(paths) else { return [] }
+        guard Self.isWebTestProject(paths, names: projectFileNames) else { return [] }
         let files = paths
             .filter(Self.isTestFile)
             .sorted()
@@ -415,7 +422,7 @@ public final class WebExecutionCapability: NSObject,
         }
     }
 
-    public static func isTypeScriptFile(_ path: String) -> Bool {
+    public nonisolated static func isTypeScriptFile(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.hasSuffix(".ts")
             || lower.hasSuffix(".tsx")
@@ -449,7 +456,7 @@ public final class WebExecutionCapability: NSObject,
         return isTypeScriptFile(path) && !isJSXOrTSXFile(path)
     }
 
-    public static func isJavaScriptFile(_ path: String) -> Bool {
+    public nonisolated static func isJavaScriptFile(_ path: String) -> Bool {
         let lower = path.lowercased()
         return lower.hasSuffix(".js")
             || lower.hasSuffix(".jsx")
@@ -466,7 +473,7 @@ public final class WebExecutionCapability: NSObject,
         return name.contains(".bench.")
     }
 
-    public static func isTestFile(_ path: String) -> Bool {
+    public nonisolated static func isTestFile(_ path: String) -> Bool {
         let normalized = path.lowercased()
         guard isTypeScriptFile(normalized) || isJavaScriptFile(normalized) else {
             return false
@@ -479,8 +486,8 @@ public final class WebExecutionCapability: NSObject,
         return parts.dropLast().contains("__tests__")
     }
 
-    private static func isWebTestProject(_ paths: [String]) -> Bool {
-        let names = Set(paths.map { $0.split(separator: "/").last.map(String.init)?.lowercased() ?? "" })
+    private nonisolated static func isWebTestProject(_ paths: [String], names: Set<String>? = nil) -> Bool {
+        let names = names ?? Set(paths.map { $0.split(separator: "/").last.map(String.init)?.lowercased() ?? "" })
         if !names.isDisjoint(with: [
             "package.json", "tsconfig.json", "jsconfig.json", "pnpm-workspace.yaml"
         ]) {
@@ -645,7 +652,7 @@ public final class WebExecutionCapability: NSObject,
         return nil
     }
 
-    private static func checkedRelativePath(_ value: String) throws -> String {
+    private nonisolated static func checkedRelativePath(_ value: String) throws -> String {
         let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty,
               !path.hasPrefix("/"),

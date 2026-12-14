@@ -8,11 +8,7 @@ enum MacIDEATextViewportLayout {
     static let softWrapMaximumUTF8Bytes = 4 * 1024 * 1024
     static let softWrapMaximumLineLength = 4_096
 
-    struct TextWrapMetrics: Sendable {
-        let lineCount: Int
-        let utf8ByteCount: Int
-        let maxLineLength: Int
-    }
+    typealias TextWrapMetrics = EditorTextWrapMetrics
 
     static func isSoftWrapSupported(
         lineCount: Int,

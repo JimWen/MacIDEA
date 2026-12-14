@@ -210,17 +210,31 @@ package enum LanguageTestScope: Equatable, Sendable {
     case testCase(identifier: String, fileURL: URL?)
 }
 
+/// Optional, pure discovery for providers that do not need actor-bound sessions.
+/// Existing v1 providers continue to receive their original request on the main actor.
+public protocol BackgroundLanguageTestDiscovering: Sendable {
+    nonisolated func discoverTests(
+        for request: LanguageTestExtensionDiscoveryRequest, projectFileNames: Set<String>?
+    ) throws -> [LanguageTestExtensionItem]
+}
+
 package struct LanguageTestContext: Equatable, Sendable {
     package let workspaceURL: URL
     package let projectFiles: [URL]
+    package let projectFileNames: Set<String>
 
     package init(workspaceURL: URL, projectFiles: [URL] = []) {
         self.workspaceURL = workspaceURL.standardizedFileURL
-        self.projectFiles = projectFiles.map(\.standardizedFileURL)
-    }
-
-    package var projectFileNames: Set<String> {
-        Set(projectFiles.map { $0.lastPathComponent.lowercased() })
+        var files: [URL] = []
+        var names = Set<String>()
+        files.reserveCapacity(projectFiles.count)
+        for url in projectFiles {
+            let file = url.standardizedFileURL
+            files.append(file)
+            names.insert(file.lastPathComponent.lowercased())
+        }
+        self.projectFiles = files
+        self.projectFileNames = names
     }
 }
 

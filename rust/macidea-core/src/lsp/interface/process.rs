@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
@@ -100,6 +102,8 @@ impl LspProcessLauncher for SystemProcessLauncher {
             handle: Arc::new(SystemProcess {
                 input: Mutex::new(Some(stdin)),
                 child: Mutex::new(child),
+                #[cfg(unix)]
+                group_closed: Default::default(),
             }),
             output: Box::new(stdout),
             errors: Box::new(stderr),
@@ -207,7 +211,9 @@ fn apply_language_server_creation_flags(command: &mut Command) {
     #[cfg(target_os = "windows")]
     command.creation_flags(language_server_process_creation_flags());
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(not(any(unix, target_os = "windows")))]
     let _ = command;
 }
 
@@ -220,6 +226,8 @@ fn language_server_process_creation_flags() -> u32 {
 struct SystemProcess {
     input: Mutex<Option<ChildStdin>>,
     child: Mutex<Child>,
+    #[cfg(unix)]
+    group_closed: std::sync::atomic::AtomicBool,
 }
 
 impl LspProcessHandle for SystemProcess {
@@ -260,20 +268,52 @@ impl LspProcessHandle for SystemProcess {
     }
 
     fn exit_status(&self) -> Option<Option<i32>> {
-        self.child
-            .lock()
-            .ok()
-            .and_then(|mut child| child.try_wait().ok().flatten())
-            .map(|status| status.code())
+        let mut child = self.child.lock().ok()?;
+        let status = child.try_wait().ok()??;
+        // A helper may still hold stdin open after the leader exited.
+        #[cfg(unix)]
+        self.close_group(&mut child);
+        Some(status.code())
     }
 
     fn terminate(&self) {
         if let Ok(mut child) = self.child.lock() {
+            #[cfg(unix)]
+            self.close_group(&mut child);
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
             }
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(unix)]
+impl SystemProcess {
+    // Serialize with reaping and signal each owned group only once, never again
+    // from a later Drop when the OS could have recycled the process ID.
+    fn close_group(&self, child: &mut Child) {
+        use std::time::{Duration, Instant};
+        let pgid = child.id() as libc::pid_t;
+        if pgid <= 0
+            || self
+                .group_closed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if unsafe { libc::killpg(pgid, libc::SIGTERM) } != 0 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The leader can exit before a TERM-resistant descendant.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
 }
 
@@ -378,4 +418,46 @@ mod tests {
         assert_eq!(output, arguments.join("\r\n"));
         fs::remove_dir_all(root).ok();
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn terminating_server_reaps_group_including_a_term_resistant_grandchild() {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+    let server = SystemProcessLauncher
+        .launch(LspProcessSpec {
+            executable: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                "trap '' TERM; /bin/sleep 4 & echo $!; wait".into(),
+            ],
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        })
+        .unwrap();
+    let leader = server.handle.process_id().unwrap() as libc::pid_t;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(server.output).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("grandchild PID");
+    reader.join().unwrap();
+    let helper: libc::pid_t = line.trim().parse().unwrap();
+    assert_eq!(unsafe { libc::getpgid(helper) }, leader);
+    server.handle.terminate();
+    assert!(server.handle.exit_status().is_some());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while unsafe { libc::getpgid(helper) } == leader && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_ne!(
+        unsafe { libc::getpgid(helper) },
+        leader,
+        "grandchild survived termination"
+    );
 }

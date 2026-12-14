@@ -954,7 +954,7 @@ struct RunConfigurationIntegrationTests {
             processFactory: { processFactory.make() }
         )
 
-        service.discover(workspaceURL: root, files: [source, manifest])
+        await service.discover(workspaceURL: root, files: [source, manifest]).value
         #expect(processFactory.processes.isEmpty)
         #expect(service.itemsByProviderID["go"]?.count == 2)
 

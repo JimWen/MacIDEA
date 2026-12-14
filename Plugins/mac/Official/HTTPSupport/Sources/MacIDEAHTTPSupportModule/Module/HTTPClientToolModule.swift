@@ -43,10 +43,12 @@ public final class HTTPClientToolModule: MacIDEAModule {
 
     public func sleep() async {
         runtime?.cancelAllOperations()
+        await (sidecar as? any PluginSidecarWorkerResetting)?.resetWorkers()
     }
 
     public func shutdown() async {
         runtime?.cancelAllOperations()
+        await (sidecar as? any PluginSidecarWorkerResetting)?.resetWorkers()
         runtime = nil
     }
 

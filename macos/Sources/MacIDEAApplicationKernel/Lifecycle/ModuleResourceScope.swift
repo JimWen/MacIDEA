@@ -12,8 +12,34 @@ public final class ModuleResourceScope: ModuleResourceManaging, ModuleLeaseManag
     private var resources: [UUID: RegisteredResource] = [:]
     private var isSealed = false
     private var retiring: [UUID: RegisteredResource] = [:]
-    private(set) var inFlightStops: [ObjectIdentifier: Task<Void, Never>] = [:]
-    var onDrain: (() -> Void)?
+    private(set) var inFlightStops: [ObjectIdentifier: ModuleTask] = [:]
+    private var drainCheck: Task<Void, Never>?
+    var onDrain: (() -> Void)? {
+        didSet {
+            drainCheck?.cancel()
+            drainCheck = nil
+            if onDrain != nil { checkDrain() }
+        }
+    }
+
+    // A stop can return at its own deadline before a terminal event arrives.
+    // Some resources do not unregister explicitly. Observe only quarantined
+    // scopes, without retaining them or issuing a second stop.
+    private func checkDrain(after delay: Duration = .milliseconds(50)) {
+        guard inFlightStops.isEmpty else { return }
+        retiring = retiring.filter { $0.value.value.isModuleResourceActive }
+        guard let onDrain else { return }
+        if drained {
+            self.onDrain = nil
+            onDrain()
+        } else if drainCheck == nil {
+            drainCheck = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                self?.drainCheck = nil
+                self?.checkDrain(after: min(delay * 2, .seconds(1)))
+            }
+        }
+    }
     public var activeResourceCount: Int {
         resources.values.filter { $0.value.isModuleResourceActive }.count
             + retiring.values.filter { $0.value.isModuleResourceActive }.count
@@ -44,12 +70,13 @@ public final class ModuleResourceScope: ModuleResourceManaging, ModuleLeaseManag
     }
 
     public func unregisterResource(id: UUID) {
-        guard let resource = resources[id] else { return }
+        guard let resource = resources[id] ?? retiring[id] else { return }
         guard !resource.value.isModuleResourceActive else {
             touch()
             return
         }
         resources.removeValue(forKey: id)
+        if retiring.removeValue(forKey: id) != nil { checkDrain() }
         touch()
     }
 
@@ -94,13 +121,10 @@ public final class ModuleResourceScope: ModuleResourceManaging, ModuleLeaseManag
     private func startStop(_ entry: RegisteredResource) {
         let key = ObjectIdentifier(entry.value)
         guard inFlightStops[key] == nil else { return }
-        inFlightStops[key] = Task { @MainActor in
+        inFlightStops[key] = ModuleTask { [self] in
             await entry.value.stopModuleResource()
             inFlightStops[key] = nil
-            if inFlightStops.isEmpty {
-                retiring = retiring.filter { $0.value.value.isModuleResourceActive }
-                if drained { onDrain?() }
-            }
+            checkDrain()
         }
     }
 
@@ -113,7 +137,7 @@ public final class ModuleResourceScope: ModuleResourceManaging, ModuleLeaseManag
         for entry in retiring.values { startStop(entry) }
         while let stop = inFlightStops.values.first {
             let remaining = ContinuousClock.now.duration(to: deadline)
-            guard remaining > .zero, await joinModuleTask(stop, timeout: remaining) else { break }
+            guard remaining > .zero, await stop.join(timeout: remaining) else { break }
         }
         // A resource which explicitly refused to stop stays visible for a later retry.
         releaseStoppedResources()

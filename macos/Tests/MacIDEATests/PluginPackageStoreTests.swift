@@ -6,6 +6,25 @@ import Testing
 
 struct PluginPackageStoreTests {
     @Test
+    func phase3DecodeReuseRequiresExactBytesAndDoesNotCacheFailures() throws {
+        let cache = PluginJSONCache<[String: String]>()
+        var decodes = 0
+        func load(_ raw: String) throws -> [String: String] {
+            let data = Data(raw.utf8)
+            return try cache.value(for: data) {
+                decodes += 1
+                return try JSONDecoder().decode([String: String].self, from: data)
+            }
+        }
+        for _ in 0..<3 { #expect(try load(#"{"key":"one"}"#)["key"] == "one") }
+        #expect(decodes == 1)
+        #expect(try load(#"{"key":"two"}"#)["key"] == "two")
+        #expect(decodes == 2)
+        for _ in 0..<2 { #expect(throws: DecodingError.self) { try load("{") } }
+        #expect(decodes == 4)
+    }
+
+    @Test
     func bundledOfficialPluginIsVisibleWithoutAUserInstallation() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("macidea-plugin-store-\(UUID().uuidString)", isDirectory: true)

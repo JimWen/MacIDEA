@@ -9,6 +9,43 @@ import Testing
 @MainActor
 struct ExecutionModuleTests {
     @Test
+    func phase3BackgroundDiscoverySupersedesStaleInventory() async throws {
+        let provider = try #require(LanguageTestProviderRegistry.standard().provider(id: "go"))
+        let service = LanguageTestService(
+            registry: LanguageTestProviderRegistry(providers: [BackgroundDiscoveryProbe(descriptor: provider.descriptor)]),
+            executableResolver: TestExecutableResolver(), processFactory: { TestStreamingProcess() })
+        defer { service.reset() }
+        let root = URL(fileURLWithPath: "/workspace")
+        let manifest = root.appendingPathComponent("go.mod")
+        let stale = service.discover(workspaceURL: root, files: [manifest, root.appendingPathComponent("old_test.go")])
+        let current = service.discover(workspaceURL: root, files: [manifest, root.appendingPathComponent("new_test.go")])
+        #expect(stale.isCancelled)
+        await current.value
+        await stale.value
+        #expect(service.itemsByProviderID["go"]?.map(\.label) == ["new_test.go"])
+        let last = service.discover(workspaceURL: root, files: [manifest])
+        service.reset()
+        await last.value
+        #expect(last.isCancelled && service.itemsByProviderID.isEmpty)
+    }
+
+    private struct BackgroundDiscoveryProbe: LanguageTestProvider {
+        let descriptor: LanguageProviderDescriptor
+        func discoverTests(workspaceURL: URL, files: [URL]) -> [LanguageTestItem] { [] }
+        func discoverTests(context: LanguageTestContext) -> [LanguageTestItem] {
+            #expect(!Thread.isMainThread)
+            #expect(context.projectFileNames.contains("go.mod"))
+            return context.projectFiles.filter { $0.pathExtension == "go" }.map {
+                LanguageTestItem(id: $0.path, providerID: descriptor.id, label: $0.lastPathComponent,
+                                 kind: .file, fileURL: $0)
+            }
+        }
+        func testPlan(scope: LanguageTestScope, context: LanguageTestContext) throws -> LanguageTestPlan {
+            throw CancellationError()
+        }
+    }
+
+    @Test
     func resolvedDefaultTracksTheCurrentProjectAndClearsOnReset() async {
         let configuration = RunConfiguration(
             id: "python:service", name: "Service", kind: .process(provider: "python.script"),
@@ -412,7 +449,7 @@ struct ExecutionModuleTests {
     }
 
     @Test
-    func goTestsRunThroughExtensionOwnedSession() throws {
+    func goTestsRunThroughExtensionOwnedSession() async throws {
         let builtInProcess = TestStreamingProcess()
         let extensionSession = TestLanguageExecutionSession()
         let service = LanguageTestService(
@@ -438,7 +475,7 @@ struct ExecutionModuleTests {
             root.appendingPathComponent("go.mod"),
             root.appendingPathComponent("cmd/api/main_test.go")
         ]
-        service.discover(workspaceURL: root, files: files)
+        await service.discover(workspaceURL: root, files: files).value
         #expect(service.itemsByProviderID["go"]?.map(\.id) == [
             "go:workspace", "go:file:cmd/api/main_test.go"
         ])
@@ -453,7 +490,7 @@ struct ExecutionModuleTests {
         #expect(extensionSession.startRequests.first?.arguments == ["test", "./cmd/api"])
 
         service.unregisterLanguageTestExtension(languageID: "go")
-        service.discover(workspaceURL: root, files: files)
+        await service.discover(workspaceURL: root, files: files).value
         #expect(service.itemsByProviderID["go"] == nil)
         #expect(!service.run(
             providerID: "go",

@@ -1233,14 +1233,12 @@ struct CodeEditorView: NSViewRepresentable {
         }
         textView.delegate = context.coordinator
         textView.layoutManager?.delegate = textView
-        textView.string = document.text
-        textView.rebuildLineIndex()
-        textView.isRichText = false
-        textView.importsGraphics = false
+        textView.installInitialBuffer(document, editorFont: MacIDEATheme.editorFont(size: settings.editorFontSize),
+                                      palette: palette, isTransparent: isTransparent)
         // 软换行按 AppSettings 全局开关应用；超大文件超出行数阈值时退回
         // 不换行几何，避免拖分栏时整文件 rewrap 卡顿。makeNSView 的缓冲
         // 区就是本次待显示内容，无需 incoming 修正。
-        let initialMetrics = MacIDEATextViewportLayout.metrics(of: document.text)
+        let initialMetrics = document.openingScan?.metrics ?? MacIDEATextViewportLayout.metrics(of: document.text)
         let softWrapResolution = MacIDEATextViewportLayout.resolveSoftWrap(
             enabled: settings.editorSoftWrapEnabled,
             bufferedLineCount: textView.lineCount(),
@@ -1267,28 +1265,6 @@ struct CodeEditorView: NSViewRepresentable {
         }
         textView.textContainerInset = NSSize(width: EditorLayoutMetrics.leadingInset, height: 0)
         textView.textContainer?.lineFragmentPadding = EditorLayoutMetrics.lineFragmentPadding
-        let editorFont = MacIDEATheme.editorFont(size: settings.editorFontSize)
-        let editorParagraphStyle = MacIDEATheme.editorParagraphStyle
-        let editorLigature = MacIDEATheme.editorLigatureAttribute
-        textView.font = editorFont
-        textView.defaultParagraphStyle = editorParagraphStyle
-        textView.typingAttributes = [
-            .font: editorFont,
-            .paragraphStyle: editorParagraphStyle,
-            .foregroundColor: palette.text,
-            .ligature: editorLigature
-        ]
-        if let storage = textView.textStorage, storage.length > 0 {
-            let fullRange = NSRange(location: 0, length: storage.length)
-            storage.beginEditing()
-            storage.addAttributes([
-                .font: editorFont,
-                .paragraphStyle: editorParagraphStyle,
-                .foregroundColor: palette.text,
-                .ligature: editorLigature
-            ], range: fullRange)
-            storage.endEditing()
-        }
         textView.indentationWidth = settings.tabWidth
         textView.useTabCharacter = settings.editorUseTabCharacter
         textView.smartEnterEnabled = settings.editorSmartEnterIndent
@@ -1307,9 +1283,8 @@ struct CodeEditorView: NSViewRepresentable {
         gutter.showGutterIcons = settings.editorShowGutterIcons
         gutter.showFoldingOutline = settings.editorShowFoldingOutline
         gutter.highlightCurrentLine = settings.editorHighlightCurrentLine
-        textView.applyAppearance(palette, isTransparent: isTransparent)
         let viewportState = viewportStore.state(for: document.id)
-        let textLength = (textView.string as NSString).length
+        let textLength = textView.currentLineIndex.textLength
         let selectionLocation = min(viewportState.selectionLocation, textLength)
         let selectionLength = min(viewportState.selectionLength, textLength - selectionLocation)
         textView.setSelectedRange(
@@ -3215,7 +3190,8 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         private func prepareSyntaxIndex(for storage: NSTextStorage, editedRange: NSRange?) {
-            guard storage.length > SparseSyntaxIndex.stride, let document else {
+            guard storage.length > SparseSyntaxIndex.stride, let document,
+                  !document.documentTier.isLargeFileMode else {
                 if sparseRules != nil { resetHighlightCache() }
                 return
             }
@@ -4670,118 +4646,6 @@ struct CodeEditorView: NSViewRepresentable {
     }
 }
 
-/// 编辑器逻辑行索引：行终止符为 `\n` 或独立 `\r`（CRLF 只算一次），
-/// 结尾换行不产生新行。模块内可见供 `MacIDEATextViewportLayout` 复用
-/// 同一套行数语义。
-struct TextLineIndex {
-    var textLength: Int
-    var starts: [Int]
-
-    init(source: NSString) {
-        let length = source.length
-        textLength = length
-        var starts: [Int] = []
-        starts.reserveCapacity(max(16, length / 32 + 2))
-        starts.append(0)
-        if length > 0 {
-            let chunkSize = 4_096
-            withUnsafeTemporaryAllocation(of: unichar.self, capacity: chunkSize) { buffer in
-                guard let base = buffer.baseAddress else { return }
-                var offset = 0
-                var pendingCR = false
-                while offset < length {
-                    let count = min(chunkSize, length - offset)
-                    source.getCharacters(base, range: NSRange(location: offset, length: count))
-                    var index = 0
-                    if pendingCR {
-                        if base[0] == 10 {
-                            starts.append(offset + 1)
-                            index = 1
-                        } else {
-                            starts.append(offset)
-                        }
-                        pendingCR = false
-                    }
-                    while index < count {
-                        let unit = base[index]
-                        if unit == 10 {
-                            starts.append(offset + index + 1)
-                            index += 1
-                        } else if unit == 13 {
-                            if index + 1 < count {
-                                if base[index + 1] == 10 {
-                                    starts.append(offset + index + 2)
-                                    index += 2
-                                } else {
-                                    starts.append(offset + index + 1)
-                                    index += 1
-                                }
-                            } else {
-                                pendingCR = true
-                                index += 1
-                            }
-                        } else {
-                            index += 1
-                        }
-                    }
-                    offset += count
-                }
-                if pendingCR {
-                    starts.append(length)
-                }
-            }
-        }
-        self.starts = starts
-    }
-
-    /// Shift line starts after a single-line insert/delete. Returns false when
-    /// the replaced range crossed a line break and the index must be rebuilt.
-    mutating func applySingleLineEdit(replacedRange: NSRange, insertedLength: Int) -> Bool {
-        let replacedEnd = NSMaxRange(replacedRange)
-        if starts.contains(where: { $0 > replacedRange.location && $0 <= replacedEnd }) {
-            return false
-        }
-        let delta = insertedLength - replacedRange.length
-        guard delta != 0 else { return true }
-        textLength = max(0, textLength + delta)
-        for index in starts.indices where starts[index] > replacedRange.location {
-            starts[index] += delta
-        }
-        return true
-    }
-
-    var lineCount: Int {
-        guard textLength > 0, starts.last == textLength else { return starts.count }
-        return max(1, starts.count - 1)
-    }
-
-    func characterOffset(forLine line: Int) -> Int {
-        starts[min(max(0, line), starts.count - 1)]
-    }
-
-    func lineNumber(at location: Int) -> Int {
-        let safeLocation = min(max(0, location), textLength)
-        var lowerBound = 0
-        var upperBound = starts.count
-        while lowerBound < upperBound {
-            let midpoint = (lowerBound + upperBound) / 2
-            if starts[midpoint] <= safeLocation {
-                lowerBound = midpoint + 1
-            } else {
-                upperBound = midpoint
-            }
-        }
-        return max(0, lowerBound - 1)
-    }
-
-    func lineRange(forLine line: Int) -> NSRange {
-        let safeLine = min(max(0, line), starts.count - 1)
-        let start = starts[safeLine]
-        let end = safeLine + 1 < starts.count ? starts[safeLine + 1] : textLength
-        return NSRange(location: start, length: max(0, end - start))
-    }
-}
-
 final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     var externalUndoManager: UndoManager?
     var isExternalEditSuspended: (() -> Bool)?
@@ -5165,6 +5029,27 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         ) {
             onLayoutGeometryChanged?()
         }
+    }
+
+    /// Seed the empty TextKit storage before the first insertion. The initial
+    /// lexical pass may subsequently recolor just the visible spans.
+    func installInitialBuffer(_ document: EditorDocument, editorFont: NSFont,
+                              palette: CodeEditorPalette, isTransparent: Bool) {
+        self.isRichText = false
+        self.importsGraphics = false
+        self.applyAppearance(palette, isTransparent: isTransparent)
+        let editorParagraphStyle = MacIDEATheme.editorParagraphStyle
+        let editorLigature = MacIDEATheme.editorLigatureAttribute
+        self.font = editorFont
+        self.defaultParagraphStyle = editorParagraphStyle
+        self.typingAttributes = [
+            .font: editorFont,
+            .paragraphStyle: editorParagraphStyle,
+            .foregroundColor: palette.text,
+            .ligature: editorLigature
+        ]
+        self.string = document.text
+        self.rebuildLineIndex(seed: document.openingScan?.lineIndex)
     }
 
     fileprivate func applyAppearance(_ palette: CodeEditorPalette, isTransparent: Bool = false) {
@@ -5669,14 +5554,14 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
     var currentLineIndex: TextLineIndex { lineIndex }
 
     func syncLineIndexIfNeeded() {
-        let currentLength = (string as NSString).length
+        let currentLength = textStorage?.length ?? 0
         if lineIndex.textLength != currentLength {
             rebuildLineIndex()
         }
     }
 
-    func rebuildLineIndex() {
-        lineIndex = TextLineIndex(source: string as NSString)
+    func rebuildLineIndex(seed: TextLineIndex? = nil) {
+        lineIndex = seed ?? TextLineIndex(source: string as NSString)
         lineIndexEditRevision &+= 1
     }
 

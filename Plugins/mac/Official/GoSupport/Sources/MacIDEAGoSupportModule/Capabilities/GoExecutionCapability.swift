@@ -5,8 +5,9 @@ import MacIDEACoreContracts
 public final class GoExecutionCapability: NSObject,
     ProjectToolActionProviding,
     LanguageTestExtensionProviding,
+    BackgroundLanguageTestDiscovering,
     LanguageDebugExtensionProviding {
-    public let languageID = goLanguageID
+    public nonisolated let languageID = goLanguageID
     public let debugAdapterLaunch = LanguageDebugAdapterLaunch(
         adapterID: "go",
         transport: .dlvServer,
@@ -54,8 +55,14 @@ public final class GoExecutionCapability: NSObject,
     public func discoverTests(
         for request: LanguageTestExtensionDiscoveryRequest
     ) throws -> [LanguageTestExtensionItem] {
+        try discoverTests(for: request, projectFileNames: nil)
+    }
+
+    public nonisolated func discoverTests(
+        for request: LanguageTestExtensionDiscoveryRequest, projectFileNames: Set<String>?
+    ) throws -> [LanguageTestExtensionItem] {
         let paths = try request.relativeProjectFilePaths.map(Self.checkedRelativePath)
-        guard Self.isGoProject(paths) else { return [] }
+        guard projectFileNames.map({ $0.contains("go.mod") || $0.contains("go.work") }) ?? Self.isGoProject(paths) else { return [] }
         let files = paths
             .filter { $0.lowercased().hasSuffix("_test.go") }
             .sorted()
@@ -135,7 +142,7 @@ public final class GoExecutionCapability: NSObject,
         )
     }
 
-    private static func checkedRelativePath(_ value: String) throws -> String {
+    private nonisolated static func checkedRelativePath(_ value: String) throws -> String {
         let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty,
               !path.hasPrefix("/"),
@@ -145,7 +152,7 @@ public final class GoExecutionCapability: NSObject,
         return path
     }
 
-    private static func isGoProject(_ paths: [String]) -> Bool {
+    private nonisolated static func isGoProject(_ paths: [String]) -> Bool {
         paths.contains { path in
             let name = path.split(separator: "/").last.map(String.init)?.lowercased()
             return name == "go.mod" || name == "go.work"

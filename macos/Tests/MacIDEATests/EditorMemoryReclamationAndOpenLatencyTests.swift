@@ -13,6 +13,207 @@ import WebKit
 @Suite("Editor memory reclamation and open latency", .serialized)
 struct EditorMemoryReclamationAndOpenLatencyTests {
     @Test
+    func phase3PreviewGracePressureAndFocusRemount() async throws {
+        let (model, settings, _, markdown) = nativePreviewFixture()
+        settings.markdownPreviewWidth.select(.narrow)
+        let panes = DocumentPreviewPanes(document: markdown, kind: .markdown, mode: .preview,
+                                          closePreview: {}) { _, _ in Color.clear }
+            .environmentObject(model).environmentObject(settings)
+        let host = NSHostingView(rootView: panes)
+        let window = nativeHostWindow(host)
+        defer { window.contentView = nil; window.close(); model.documentFeature.reset() }
+        let original = try await mounted(in: host, WKWebView.self) { !$0.visibleRect.isEmpty }
+        model.setProjectSessionActive(false)
+        #expect(model.previewActivity == .active && model.idlePreviewTask != nil)
+        model.setProjectSessionActive(true)
+        model.hibernateBackgroundEditors()
+        #expect(!model.suppressIdlePreviews && original.superview != nil)
+        model.setProjectSessionActive(false)
+        model.hibernateBackgroundEditors()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while original.navigationDelegate != nil && ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            await Task.yield()
+        }
+        try #require(original.navigationDelegate == nil, "Background preview remained mounted")
+        let pressure = MacMemoryPressureCoordinator(sessions: { [model] }, budget: .shared, trimCore: { _ in })
+        pressure.trigger(.critical)
+        model.setProjectSessionActive(false)
+        model.hibernateBackgroundEditors()
+        #expect(model.previewActivity == .critical)
+        model.setProjectSessionActive(true)
+        let restored = try await mounted(in: host, WKWebView.self) { !$0.visibleRect.isEmpty }
+        #expect(restored !== original)
+        #expect(settings.markdownPreviewWidth.mode == .narrow)
+        #expect(!model.suppressIdlePreviews)
+    }
+
+    @Test
+    func phase3BackgroundTrimKeepsCurrentAndFocusedEditorsWithDirtyUndo() async throws {
+        let (model, _, go, markdown) = nativePreviewFixture()
+        let (focused, _, other, readme) = nativePreviewFixture()
+        let left = WarmEditorTabs(), right = WarmEditorTabs()
+        left.bind(model.id)
+        right.bind(focused.id)
+        defer { left.retain([]); right.retain([]) }
+        let undo = model.services.workspaceTextEditUndoController.sharedUndoManager
+        let original = go.text
+        undo.beginUndoGrouping()
+        undo.registerUndo(withTarget: go) { $0.text = original }
+        undo.endUndoGrouping()
+        go.text = "unsaved"
+        for doc in [go, markdown] { left.record(doc, lookup: model.documentFeature.document(withID:)) }
+        for doc in [other, readme] { right.record(doc, lookup: focused.documentFeature.document(withID:)) }
+        model.setProjectSessionActive(false)
+        model.hibernateBackgroundEditors()
+        #expect(left.members == [markdown.id])
+        #expect(right.members == [readme.id, other.id])
+        #expect(go.isDirty && go.text == "unsaved")
+        #expect(!focused.services.workspaceTextEditUndoController.sharedUndoManager.canUndo)
+        undo.undo()
+        #expect(go.text == original)
+        await model.shutdownProjectSession()
+        await focused.shutdownProjectSession()
+    }
+
+    @Test
+    func phase3InitialPlainTextHasUniformTextKitAttributes() throws {
+        #expect(SparseSyntaxRules(fileName: "notes.txt", fileExtension: "txt") == nil)
+        #expect(SparseSyntaxRules(fileName: "CMakeLists.txt", fileExtension: "txt") != nil)
+        let source = String(repeating: "if a != b { print(a) }\r\n", count: 800)
+        let doc = EditorDocument(url: URL(fileURLWithPath: "/fixture/large.txt"), text: source, modificationDate: nil,
+                                 openingScan: EditorBufferScan(text: source))
+        let editor = CodeTextView(frame: .zero)
+        let font = MacIDEATheme.editorFont(size: 13)
+        let palette = CodeEditorPalette.dark
+        editor.installInitialBuffer(doc, editorFont: font, palette: palette, isTransparent: false)
+        let storage = try #require(editor.textStorage)
+        #expect(storage.length == source.utf16.count)
+        let range = NSRange(location: 0, length: storage.length)
+        var runs = 0
+        storage.enumerateAttributes(in: range) { attributes, _, _ in
+            runs += 1
+            #expect(attributes[.font] as? NSFont == font)
+            #expect(attributes[.paragraphStyle] as? NSParagraphStyle == MacIDEATheme.editorParagraphStyle)
+            #expect(attributes[.foregroundColor] as? NSColor == palette.text)
+            #expect(attributes[.ligature] as? Int == MacIDEATheme.editorLigatureAttribute)
+        }
+        #expect(runs > 0)
+        #expect(editor.currentLineIndex.starts == TextLineIndex(source: source as NSString).starts)
+    }
+
+    @Test
+    func phase3FusedScanMatchesReferenceAndRejectsBinary() throws {
+        for text in ["", "\r", "\n", "a\r\nb\rc\n", "😀\t中\r\n🤝\n", String(repeating: "é", count: 2049)] {
+            let scan = try #require(EditorBufferScan(text: text))
+            #expect(scan.metrics == MacIDEATextViewportLayout.metrics(of: text))
+            #expect(scan.tier == EditorDocumentTier.classify(text: text))
+            #expect(scan.endings == EditorLineEndingCounts(text))
+            #expect(scan.lineIndex.starts == TextLineIndex(source: text as NSString).starts)
+            #expect(scan.lineIndex.textLength == text.utf16.count)
+        }
+        for value in 0...127 {
+            let text = String(UnicodeScalar(value)!)
+            #expect((EditorBufferScan(text: text) != nil) == WorkspaceTextFilePolicy.isPlainText(text))
+        }
+    }
+
+    @Test
+    func phase3WorkspaceReadChecksCanonicalTargetBeforeDecodingAndPrefetch() async throws {
+        let (model, settings, _, _) = nativePreviewFixture()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = dir.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        model.openProjectDirectly(root)
+        await model.awaitModuleRuntimeShutdown()
+        func open(_ url: URL) async {
+            await model.documentFeature.openFileAsync(url, isReadOnly: false, displayPath: nil, activateWhenReady: true)
+        }
+        let source = "北京\r\n大海\n"
+        for encoding in [EditorFileEncoding.utf8, .utf8BOM, .utf16, .gb18030] {
+            settings.editorDefaultEncoding = encoding == .gb18030 ? .gb18030 : .utf8
+            let url = root.appendingPathComponent(encoding.rawValue + ".txt")
+            try #require(EditorFileEncoding.encode(source, encoding: encoding)).write(to: url)
+            await open(url)
+            let doc = try #require(model.openDocuments.first { $0.url == url })
+            #expect(doc.text == source && doc.fileEncoding == encoding)
+            #expect(doc.openingScan?.endings == EditorLineEndingCounts(source))
+            doc.text += "x"
+            #expect(doc.openingScan == nil)
+        }
+        settings.editorDefaultEncoding = .utf8
+        let invalid = root.appendingPathComponent("binary.txt")
+        try Data([65, 0, 66]).write(to: invalid)
+        await open(invalid)
+        #expect(!model.openDocuments.contains { $0.url == invalid })
+        let large = root.appendingPathComponent("large.txt")
+        let line = String(repeating: "x", count: 1023) + "\n"
+        let data = Data(String(repeating: line, count: 20 * 1024 + 1).utf8)
+        try await Task.detached { try data.write(to: large) }.value
+        let outside = dir.appendingPathComponent("repo-other.txt")
+        try FileManager.default.linkItem(at: large, to: outside)
+        let escape = root.appendingPathComponent("escape.txt")
+        try FileManager.default.createSymbolicLink(at: escape, withDestinationURL: outside)
+        await open(escape)
+        #expect(!model.openDocuments.contains { $0.url == escape })
+        let host = NSHostingView(rootView: EditorAreaView()
+            .environmentObject(model).environmentObject(settings)
+            .environmentObject(model.editorChrome).environmentObject(model.editorDiagnosticsStore))
+        let window = nativeHostWindow(host)
+        defer { window.contentView = nil; window.close() }
+        let native = try await mounted(in: host, CodeTextView.self) { $0.isActiveInPane }
+        await open(large)
+        let virtual = try #require(model.activeDocument)
+        let handle = try #require(virtual.documentTier.virtualHandle)
+        #expect(virtual.firstVirtualPage?.count == VirtualizedDocumentBridge.pageSize)
+        _ = try await mounted(in: host, VirtualizedDocumentNSView.self) { $0.hasFirstPage(handle: handle, minimumLines: 60) }
+        #expect(native.window === window)
+        #expect(!native.isActiveInPane)
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func phase3SnapshotDefersToolchainAndSwitchResetsWorkers() async throws {
+        let (model, _, _, _) = nativePreviewFixture()
+        let reset = TestGate()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = ["go.mod", "Cargo.toml"].map { root.appendingPathComponent($0) }
+        for file in files { try Data().write(to: file) }
+        model.openProjectDirectly(root)
+        await model.awaitModuleRuntimeShutdown()
+        await model.loadProjectServices(at: root, files: files, snapshotID: UUID())
+        #expect(model.goRefreshTask == nil && model.cargoRefreshTask == nil)
+        #expect(!model.isGoActivating && !model.isCargoActivating)
+        model.services.resetPluginWorkers = { reset.open() }
+        let next = root.appendingPathComponent("next", isDirectory: true)
+        try FileManager.default.createDirectory(at: next, withIntermediateDirectories: true)
+        model.openProjectDirectly(next)
+        await model.awaitModuleRuntimeShutdown()
+        #expect(reset.isOpen)
+        await model.shutdownProjectSession()
+    }
+
+    @Test
+    func phase3SnapshotUsesTreeURLsAndPreservesWireOrder() throws {
+        let payload = """
+        {"root":{"name":"repo","path":"","isDirectory":true,"children":[
+          {"name":"go.mod","path":"go.mod","isDirectory":false},
+          {"name":"Cargo.toml","path":"Cargo.toml","isDirectory":false}
+        ]},"files":["go.mod","Cargo.toml"]}
+        """
+        let root = URL(fileURLWithPath: "/repo", isDirectory: true)
+        let wire = try JSONDecoder().decode(RustCoreBridge.WorkspaceSnapshotPayload.self, from: Data(payload.utf8))
+        let snapshot = wire.makeSnapshot(at: root, canonicalRootPath: "/physical")
+        let children = try #require(snapshot.root.children)
+        #expect(snapshot.files == children.map(\.url))
+        #expect(snapshot.hasGoManifest && snapshot.hasCargoManifest)
+        #expect(snapshot.treeURLsByPath["/physical/go.mod"] == children.first?.url)
+    }
+
+    @Test
     func phase2ReservationsKeepEvictingBytesAndViewsCharged() throws {
         let budget = GlobalWarmEditorBudgetArbiter()
         let first = UUID(), second = UUID()

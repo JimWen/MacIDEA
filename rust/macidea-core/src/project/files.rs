@@ -170,10 +170,12 @@ fn default_max_results() -> usize {
 /// Scans visible workspace entries and invalidates any stale search index.
 pub fn snapshot(request: WorkspaceSnapshotRequest) -> Result<WorkspaceSnapshotResponse, CoreError> {
     let root = existing_root(&request.root)?;
-    search_index::invalidate_root(&root);
     let rules = VisibilityRules::new(request.hidden_directory_names, request.hidden_file_patterns);
     let mut files = Vec::new();
-    let node = scan_node(&root, &root, &rules, &mut files)?;
+    let mut stamps =
+        search_index::get_cached(&root).map(|_| search_index::SnapshotStamps::default());
+    let node = scan_node(&root, &root, &rules, &mut files, &mut stamps)?;
+    search_index::validate_snapshot(&root, &rules, &files, stamps.as_ref());
     let has_java_source_files = files.iter().any(|path| {
         Path::new(path)
             .extension()
@@ -842,6 +844,7 @@ fn scan_node(
     root: &Path,
     rules: &VisibilityRules,
     files: &mut Vec<String>,
+    stamps: &mut Option<search_index::SnapshotStamps>,
 ) -> Result<WorkspaceNode, CoreError> {
     crate::protocol::cancellation::check()?;
     let metadata = fs::symlink_metadata(path)?;
@@ -852,6 +855,13 @@ fn scan_node(
         .unwrap_or("Workspace")
         .to_string();
     if !metadata.is_dir() {
+        if let Some(stamps) = stamps {
+            stamps
+                .files
+                .push(super::index_persistence::FileStamp::from_metadata(
+                    &metadata,
+                ));
+        }
         files.push(relative.clone());
         return Ok(WorkspaceNode {
             path: relative,
@@ -866,9 +876,15 @@ fn scan_node(
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let child_path = entry.path();
-            let metadata = fs::symlink_metadata(&child_path).ok()?;
-            if metadata.file_type().is_symlink() {
+            let metadata = entry.file_type().ok()?;
+            if metadata.is_symlink() {
                 return None;
+            }
+            // Match the index walk's parent-before-child order even for hidden rules.
+            if let Some(stamps) = stamps {
+                if metadata.is_file() && child_path.file_name() == Some(".gitignore".as_ref()) {
+                    stamps.gitignores.push(child_path.clone());
+                }
             }
             let child_relative = relative_path(&child_path, root);
             if rules.is_hidden(&child_relative, metadata.is_dir()) {
@@ -898,7 +914,7 @@ fn scan_node(
     let mut visible_children = Vec::new();
     for (child_path, _) in children {
         crate::protocol::cancellation::check()?;
-        if let Ok(child) = scan_node(&child_path, root, rules, files) {
+        if let Ok(child) = scan_node(&child_path, root, rules, files, stamps) {
             visible_children.push(child);
         }
     }

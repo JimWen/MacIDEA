@@ -1,5 +1,5 @@
 import Foundation
-import MacIDEAApplicationKernel
+@testable import MacIDEAApplicationKernel
 import MacIDEAModuleAPI
 import Testing
 
@@ -343,6 +343,46 @@ struct ModuleRuntimeConcurrencyTests {
         #expect(!freshResource.isModuleResourceActive)
         #expect(freshResource.stopCount == 1)
     }
+    @Test
+    func phase3LateTerminalEventReleasesQuarantineWithoutRetry() async throws {
+        let runtime = ModuleRuntime()
+        let module = Phase2GatedModule(gate: ActivationTestGate(), phase: 3)
+        let drained = ActivationTestGate()
+        let token = runtime.observeEvents { event in
+            if event.name == "module.shutdown" { Task { await drained.enterAndWait() } }
+        }
+        defer { drained.release(); runtime.removeEventObserver(token) }
+        try runtime.register(ModuleFactory(manifest: module.manifest) { module })
+        try await runtime.activate(.search)
+        await #expect(throws: ModuleRuntimeError.activeResourcesRemain(module: .search, kinds: ["phase2"])) {
+            try await runtime.shutdown(.search)
+        }
+        #expect(try runtime.snapshot(for: .search).isQuarantined)
+        module.isModuleResourceActive = false
+        try #require(await drained.waitForEntry(timeout: .seconds(1)))
+        #expect(try !runtime.snapshot(for: .search).isQuarantined)
+        #expect(module.stops == 1)
+        try await runtime.activate(.search)
+        module.isModuleResourceActive = false
+        try await runtime.shutdown(.search)
+    }
+
+    @Test
+    func phase3TimedOutJoinReleasesObserverWhileWorkIsStillBlocked() async throws {
+        let gate = ActivationTestGate()
+        var owner: ModuleTask? = ModuleTask { await gate.enterAndWait() }
+        weak var observer = owner
+        let work = try #require(owner?.task)
+        defer { gate.release(); work.cancel() }
+        try #require(await gate.waitForEntry(timeout: .seconds(1)))
+        #expect(await owner?.join(timeout: .zero) == false)
+        owner = nil
+        #expect(observer == nil)
+        #expect(!work.isCancelled)
+        gate.release()
+        await work.value
+    }
+
     @Test(arguments: [0, 1, 2])
     func phase2ActivationTimeoutQuarantinesUntilDrain(phase: Int) async throws {
         let gate = ActivationTestGate()
@@ -490,6 +530,7 @@ private final class Phase2GatedModule: MacIDEAModule, ModuleResource {
     func stopModuleResource() async {
         stops += 1
         if phase == 2 { await gate.enterAndWait() }
+        if phase == 3 { return }
         isModuleResourceActive = false
     }
     func exportedCapabilities() -> [ModuleCapabilityID: AnyObject] { [:] }

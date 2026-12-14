@@ -1809,9 +1809,11 @@ struct MacIDEACoreLogicTests {
         let firstWorkspace = URL(fileURLWithPath: "/workspace-a", isDirectory: true)
         let secondWorkspace = URL(fileURLWithPath: "/workspace-b", isDirectory: true)
         let imageURL = firstWorkspace.appendingPathComponent("preview.png")
-        let storage = InMemoryFileStorage()
-        storage.seed(Data([0x89, 0x50, 0x4E, 0x47]), at: imageURL)
-        let operations = BlockingBinaryWorkspaceOperations()
+        let read = BlockingBinaryRead()
+        let storage = InMemoryFileStorage(read: { _ in
+            read.block()
+            return Data([0x89, 0x50, 0x4E, 0x47, 0])
+        })
         let registry = BinaryFileViewerRegistry()
         var openedURLs: [URL] = []
         registry.register(BinaryFileViewerRegistration(
@@ -1821,7 +1823,7 @@ struct MacIDEACoreLogicTests {
         ))
         var workspaceURL: URL? = firstWorkspace
         let feature = DocumentFeatureModel(
-            operations: operations,
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
             fileStorage: storage,
@@ -1852,15 +1854,15 @@ struct MacIDEACoreLogicTests {
         }
         defer {
             openTask.cancel()
-            operations.releaseRead()
+            read.releaseRead()
         }
-        try #require(await operations.waitUntilReadingStarts())
+        try #require(await read.waitUntilReadingStarts())
         workspaceURL = secondWorkspace
         feature.reset()
-        operations.releaseRead()
+        read.releaseRead()
         await openTask.value
 
-        #expect(!operations.didTimeOut)
+        #expect(!read.didTimeOut)
         #expect(openedURLs.isEmpty)
     }
 
@@ -4837,7 +4839,7 @@ struct EditorDocumentTests {
 
     @Test
     @MainActor
-    func openDocumentOrderCanBeMovedAndRestored() async {
+    func openDocumentOrderCanBeMovedAndRestored() async throws {
         let workspace = URL(fileURLWithPath: "/tmp/macidea-editor-order-tests")
         let urls = [
             workspace.appendingPathComponent("A.swift"),
@@ -4845,10 +4847,10 @@ struct EditorDocumentTests {
             workspace.appendingPathComponent("C.swift")
         ]
         let model = DocumentFeatureModel(
-            operations: EmptyWorkspaceOperations(readFileValue: "text"),
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: InMemoryFileStorage(read: { _ in Data("text".utf8) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -4876,6 +4878,7 @@ struct EditorDocumentTests {
         }
 
         let ids = model.openDocuments.map(\.id)
+        try #require(ids.count == urls.count)
         model.moveDocument(ids[0], before: ids[2])
         #expect(model.openDocuments.map(\.url.lastPathComponent) == ["B.swift", "A.swift", "C.swift"])
 
@@ -4895,13 +4898,13 @@ struct EditorDocumentTests {
         let workspace = URL(fileURLWithPath: "/tmp/macidea-pending-open-tests")
         let fileA = workspace.appendingPathComponent("A.swift")
         let fileB = workspace.appendingPathComponent("B.swift")
-        let operations = BlockingWorkspaceOperations()
+        let operations = BlockingDocumentRead()
         defer { operations.releaseA() }
         let model = DocumentFeatureModel(
-            operations: operations,
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: InMemoryFileStorage(read: { operations.data(at: $0) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -4943,13 +4946,13 @@ struct EditorDocumentTests {
     func foregroundRequestActivatesAnEquivalentPendingBackgroundOpen(asPreview: Bool) async {
         let workspace = URL(fileURLWithPath: "/tmp/macidea-equivalent-pending-open-tests")
         let fileA = workspace.appendingPathComponent("A.swift")
-        let operations = BlockingWorkspaceOperations()
+        let operations = BlockingDocumentRead()
         defer { operations.releaseA() }
         let model = DocumentFeatureModel(
-            operations: operations,
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: InMemoryFileStorage(read: { operations.data(at: $0) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -5009,13 +5012,13 @@ struct EditorDocumentTests {
         let discarded = ending != "none"
         let workspace = URL(fileURLWithPath: "/tmp/macidea-preview-load-tests")
         let fileA = workspace.appendingPathComponent("A.swift")
-        let operations = BlockingWorkspaceOperations(readAValue: readFails ? nil : "A")
+        let operations = BlockingDocumentRead(readAValue: readFails ? nil : "A")
         defer { operations.releaseA() }
         let model = DocumentFeatureModel(
-            operations: operations,
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: InMemoryFileStorage(read: { operations.data(at: $0) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -5094,12 +5097,12 @@ struct EditorDocumentTests {
         try "A".write(to: file, atomically: true, encoding: .utf8)
         // Explicit timestamps avoid depending on filesystem clock resolution or sleeps.
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: file.path)
-        let operations = BlockingWorkspaceOperations()
+        let operations = BlockingDocumentRead()
         operations.releaseA()
         let model = DocumentFeatureModel(
-            operations: operations,
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: PreviewExternalChangeLifecycleDecider(),
-            fileOperations: MacWorkspaceFileOperations(), fileStorage: InMemoryFileStorage(),
+            fileOperations: MacWorkspaceFileOperations(), fileStorage: InMemoryFileStorage(read: { operations.data(at: $0) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry())
         defer { model.reset() }
         model.configure(
@@ -5150,14 +5153,14 @@ struct EditorDocumentTests {
         let explicitOpen = action != "edit"
         let workspace = URL(fileURLWithPath: "/tmp/macidea-preview-promotion-tests")
         let fileA = workspace.appendingPathComponent("A.swift")
-        let operations = BlockingWorkspaceOperations()
+        let operations = BlockingDocumentRead()
         operations.releaseA()
         var openedIDs: [UUID] = []
         let model = DocumentFeatureModel(
-            operations: operations,
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: InMemoryFileStorage(read: { operations.data(at: $0) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -5204,10 +5207,10 @@ struct EditorDocumentTests {
         let fileURL = featureDirectory.appendingPathComponent("Example.swift")
 
         let model = DocumentFeatureModel(
-            operations: EmptyWorkspaceOperations(readFileValue: "original"),
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: EmptyWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: InMemoryFileStorage(read: { _ in Data("original".utf8) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -5356,10 +5359,10 @@ private struct DocumentSaveFixture {
         recordSave: @escaping @MainActor (EditorDocument, String) -> Void = { _, _ in }
     ) -> DocumentFeatureModel {
         let model = DocumentFeatureModel(
-            operations: EmptyWorkspaceOperations(readFileValue: "original\n"),
+            operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: RustDocumentLifecycleDecider(core: RustCoreBridge()),
             fileOperations: MacWorkspaceFileOperations(),
-            fileStorage: InMemoryFileStorage(),
+            fileStorage: MacFileStorage(),
             binaryFileViewerRegistry: BinaryFileViewerRegistry()
         )
         model.configure(
@@ -5591,6 +5594,10 @@ private final class InMemoryFileStorage: FileStorage, GitShelfStorage, DatabaseF
     private var directories: Set<String> = []
     private var executablePaths: Set<String> = []
 
+    private let read: (@Sendable (URL) -> Data?)?
+
+    init(read: (@Sendable (URL) -> Data?)? = nil) { self.read = read }
+
     func homeDirectory() -> URL { support }
     func cacheDirectory() -> URL { support }
     func applicationSupportDirectory() -> URL { support }
@@ -5598,6 +5605,9 @@ private final class InMemoryFileStorage: FileStorage, GitShelfStorage, DatabaseF
     func metadata(for url: URL) -> FileMetadata? {
         lock.lock()
         defer { lock.unlock() }
+        if read != nil {
+            return FileMetadata(byteCount: nil, modificationDate: nil, isRegularFile: true, isDirectory: false)
+        }
         if let data = files[url.path] {
             return FileMetadata(
                 byteCount: data.count,
@@ -5650,6 +5660,10 @@ private final class InMemoryFileStorage: FileStorage, GitShelfStorage, DatabaseF
     }
 
     func readData(from url: URL, options: Data.ReadingOptions = []) throws -> Data {
+        if let read {
+            guard let value = read(url) else { throw CocoaError(.fileReadNoSuchFile) }
+            return value
+        }
         lock.lock()
         defer { lock.unlock() }
         guard let value = files[url.path] else {
@@ -5663,7 +5677,8 @@ private final class InMemoryFileStorage: FileStorage, GitShelfStorage, DatabaseF
     }
 
     func readPrefix(from url: URL, byteCount: Int) throws -> Data {
-        try readData(from: url, options: []).prefix(byteCount)
+        if read != nil { return Data() }
+        return try readData(from: url, options: []).prefix(byteCount)
     }
 
     func writeData(_ data: Data, to url: URL, options: Data.WritingOptions = []) throws {
@@ -5795,7 +5810,7 @@ private struct EmptyWorkspaceOperations: WorkspaceOperations {
     func writeFile(_ text: String, at rootURL: URL, relativePath: String) -> Bool { false }
 }
 
-private final class BlockingWorkspaceOperations: WorkspaceOperations, @unchecked Sendable {
+private final class BlockingDocumentRead: @unchecked Sendable {
     private let readAValue: String?
     private let readLock = NSLock()
     private var readCount = 0
@@ -5823,48 +5838,20 @@ private final class BlockingWorkspaceOperations: WorkspaceOperations, @unchecked
         await startedA.waitUntilOpen()
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? { nil }
-
-    func search(
-        at rootURL: URL,
-        query: String,
-        options: ProjectSearchOptions,
-        visibilityRules: FileVisibilityRules
-    ) -> [FileSearchResult]? { nil }
-
-    func searchEverywhere(
-        at rootURL: URL,
-        query: String,
-        options: ProjectSearchOptions,
-        visibilityRules: FileVisibilityRules
-    ) -> SearchEverywhereResults? { nil }
-
-    func previewReplacement(
-        at rootURL: URL,
-        query: String,
-        replacement: String,
-        options: ProjectSearchOptions,
-        paths: [String],
-        textOverrides: [String: String],
-        visibilityRules: FileVisibilityRules
-    ) -> [ProjectReplacementFile]? { nil }
-
-    func readFile(at rootURL: URL, relativePath: String) -> String? {
-        if relativePath == "A.swift" {
+    func data(at url: URL) -> Data? {
+        if url.lastPathComponent == "A.swift" {
             readLock.lock()
             readCount += 1
             readLock.unlock()
             startedA.open()
             _ = releaseAGate.waitSynchronously()
-            return readAValue
+            return readAValue.map { Data($0.utf8) }
         }
-        return "B"
+        return Data("B".utf8)
     }
-
-    func writeFile(_ text: String, at rootURL: URL, relativePath: String) -> Bool { false }
 }
 
-private final class BlockingBinaryWorkspaceOperations: WorkspaceOperations, @unchecked Sendable {
+private final class BlockingBinaryRead: @unchecked Sendable {
     private let lock = NSLock()
     private let readStarted = TestGate()
     private let releaseReadGate = TestGate()
@@ -5884,43 +5871,14 @@ private final class BlockingBinaryWorkspaceOperations: WorkspaceOperations, @unc
         releaseReadGate.open()
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? { nil }
-
-    func search(
-        at rootURL: URL,
-        query: String,
-        options: ProjectSearchOptions,
-        visibilityRules: FileVisibilityRules
-    ) -> [FileSearchResult]? { nil }
-
-    func searchEverywhere(
-        at rootURL: URL,
-        query: String,
-        options: ProjectSearchOptions,
-        visibilityRules: FileVisibilityRules
-    ) -> SearchEverywhereResults? { nil }
-
-    func previewReplacement(
-        at rootURL: URL,
-        query: String,
-        replacement: String,
-        options: ProjectSearchOptions,
-        paths: [String],
-        textOverrides: [String: String],
-        visibilityRules: FileVisibilityRules
-    ) -> [ProjectReplacementFile]? { nil }
-
-    func readFile(at rootURL: URL, relativePath: String) -> String? {
+    func block() {
         readStarted.open()
         if !releaseReadGate.waitSynchronously() {
             lock.lock()
             timedOut = true
             lock.unlock()
         }
-        return nil
     }
-
-    func writeFile(_ text: String, at rootURL: URL, relativePath: String) -> Bool { false }
 }
 
 private final class SequencedWorkspaceOperations: WorkspaceOperations, @unchecked Sendable {
@@ -6142,9 +6100,9 @@ struct DocumentFeatureGuardedPersistenceTests {
         // These orchestration doubles do not own a disk image. Avoid inventing
         // an external empty-file change when the post-save observer runs.
         files.guardedRead = { throw CocoaError(.fileReadNoPermission) }
-        return DocumentFeatureModel(operations: EmptyWorkspaceOperations(readFileValue: "baseline"),
+        return DocumentFeatureModel(operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: PersistenceDecider(),
-            fileOperations: files, fileStorage: InMemoryFileStorage(),
+            fileOperations: files, fileStorage: InMemoryFileStorage(read: { _ in Data("baseline".utf8) }),
             binaryFileViewerRegistry: BinaryFileViewerRegistry(), autoSaveDelay: delay)
     }
 
@@ -6253,9 +6211,9 @@ struct DocumentFeatureGuardedPersistenceTests {
             #expect(await release.waitUntilOpen(), "Observer read gate timed out")
             return "external"
         })
-        let model = DocumentFeatureModel(operations: EmptyWorkspaceOperations(readFileValue: "baseline"),
+        let model = DocumentFeatureModel(operations: EmptyWorkspaceOperations(),
             documentLifecycleDecider: PreviewExternalChangeLifecycleDecider(), fileOperations: files,
-            fileStorage: InMemoryFileStorage(), binaryFileViewerRegistry: BinaryFileViewerRegistry())
+            fileStorage: InMemoryFileStorage(read: { _ in Data("baseline".utf8) }), binaryFileViewerRegistry: BinaryFileViewerRegistry())
         configure(model)
         defer { release.open(); model.reset() }
         let document = try await open(model)

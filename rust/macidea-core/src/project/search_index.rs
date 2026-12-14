@@ -26,6 +26,8 @@ use std::sync::{
 /// regex, whole-word and unsaved-buffer semantics remain exact.
 pub(crate) struct WorkspaceSearchIndex {
     files: Vec<Option<IndexedFile>>,
+    /// Same repository, ancestor and workspace ignore stamps as the disk cache.
+    gitignore_fingerprint: [u8; 32],
     live_file_ids: RoaringBitmap,
     next_file_id: u32,
     is_compacted: bool,
@@ -560,6 +562,82 @@ pub(crate) fn invalidate_root(root: &Path) {
     invalidate_root_in(cache(), root);
 }
 
+/// Snapshot inputs for checking a live index without a second directory walk.
+#[derive(Default)]
+pub(super) struct SnapshotStamps {
+    /// One stamp for each visible path, in snapshot order.
+    pub(super) files: Vec<FileStamp>,
+    /// Ignore files encountered before applying workspace visibility rules.
+    pub(super) gitignores: Vec<PathBuf>,
+}
+
+/// Keep only indexes proven current by the tree walk and Git ignore metadata.
+/// Different filters, ignored paths, or an in-flight build can make the sets
+/// incomparable. Conservatively evict those slots without blocking other roots.
+pub(super) fn validate_snapshot(
+    root: &Path,
+    rules: &VisibilityRules,
+    paths: &[String],
+    stamps: Option<&SnapshotStamps>,
+) {
+    let Ok(store) = cache().lock() else { return };
+    let slots = store.matching_entries(root);
+    drop(store);
+    if slots.is_empty() {
+        return;
+    }
+    let mut excludes = Sha256::new();
+    if init_git_repo_excludes(root, &mut Vec::new(), &mut excludes) {
+        if let Some(stamps) = stamps {
+            for path in &stamps.gitignores {
+                if let Some(stamp) = ignore_file_stamp(path) {
+                    hash_ignore_file_stamp(&mut excludes, &relative_path(path, root), stamp);
+                }
+            }
+        }
+    }
+    let gitignore_fingerprint: [u8; 32] = excludes.finalize().into();
+    let requested = key(root, rules);
+    for (key, slot) in slots {
+        let fresh = key == requested
+            && stamps.is_some_and(|stamps| {
+                let Ok(entry) = slot.try_lock() else {
+                    return false;
+                };
+                let Some(shared) = entry.as_ref() else {
+                    return false;
+                };
+                let Ok(index) = shared.try_read() else {
+                    return false;
+                };
+                index.gitignore_fingerprint == gitignore_fingerprint
+                    && index.skipped_paths.is_empty()
+                    && paths.len() == index.path_to_id.len()
+                    && paths.len() == stamps.files.len()
+                    && paths.iter().zip(&stamps.files).all(|(path, stamp)| {
+                        index
+                            .id_for_path(path)
+                            .and_then(|id| index.file(id))
+                            .and_then(|file| file.stamp)
+                            == Some(*stamp)
+                    })
+            });
+        if !fresh {
+            if let Ok(mut store) = cache().lock() {
+                if store
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.slot, &slot))
+                {
+                    if let Some(entry) = store.entries.remove(&key) {
+                        entry.cancelled.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn update_cached_file(root: &Path, path: &Path) {
     let slots = {
         let Ok(indexes) = cache().lock() else {
@@ -697,7 +775,8 @@ impl WorkspaceSearchIndex {
         persist_sync: bool,
         batch_size: usize,
     ) -> Result<(Self, usize, Option<PendingSnapshotPersist>), CoreError> {
-        let need_stamps = cache_dir.is_some();
+        // RAM snapshot validation also needs stamps when persistence is disabled.
+        let need_stamps = true;
         let mut collected: Vec<(PathBuf, Option<FileStamp>)> = Vec::new();
         let mut skipped_paths = Vec::new();
         let mut gitignore_hasher = Sha256::new();
@@ -735,6 +814,7 @@ impl WorkspaceSearchIndex {
         let postings_capacity = if collected.len() >= 128 { 16_384 } else { 0 };
         let mut index = Self {
             files: Vec::with_capacity(collected.len()),
+            gitignore_fingerprint,
             live_file_ids: RoaringBitmap::new(),
             next_file_id: 0,
             is_compacted: false,
@@ -1381,6 +1461,11 @@ fn is_gitignore_config_path(relative: &str) -> bool {
     relative == ".gitignore" || relative.ends_with("/.gitignore") || relative == ".git/info/exclude"
 }
 
+fn ignore_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| FileStamp::from_metadata(&meta))
+}
+
 fn hash_ignore_file_stamp(hasher: &mut Sha256, label: &str, stamp: FileStamp) {
     hasher.update((label.len() as u64).to_le_bytes());
     hasher.update(label.as_bytes());
@@ -1622,14 +1707,12 @@ fn collect_files(
 
     let mut pushed_gitignore = false;
     if let Some(gitignore_path) = gitignore_entry_path {
-        if let Ok(meta) = fs::symlink_metadata(&gitignore_path) {
-            if meta.file_type().is_file() {
-                let rel = relative_path(&gitignore_path, root);
-                hash_ignore_file_stamp(gitignore_hasher, &rel, FileStamp::from_metadata(&meta));
-                if let Some(matcher) = build_nonempty_gitignore(path, &gitignore_path) {
-                    ignore_stack.push(matcher);
-                    pushed_gitignore = true;
-                }
+        if let Some(stamp) = ignore_file_stamp(&gitignore_path) {
+            let rel = relative_path(&gitignore_path, root);
+            hash_ignore_file_stamp(gitignore_hasher, &rel, stamp);
+            if let Some(matcher) = build_nonempty_gitignore(path, &gitignore_path) {
+                ignore_stack.push(matcher);
+                pushed_gitignore = true;
             }
         }
     }
@@ -2096,6 +2179,7 @@ void use() {
     #[test]
     fn has_descendant_tracks_directory_counts_across_insert_overwrite_and_remove() {
         let mut index = WorkspaceSearchIndex {
+            gitignore_fingerprint: [0; 32],
             files: Vec::new(),
             live_file_ids: RoaringBitmap::new(),
             next_file_id: 0,
@@ -2365,6 +2449,75 @@ void use() {
                 .expect("recovered build");
         assert_eq!(recovered_reused, 0);
         assert_eq!(recovered.exact_symbols("beta_symbol_renamed").len(), 1);
+    }
+
+    #[test]
+    fn unchanged_snapshot_keeps_live_index_but_external_rewrite_invalidates_it() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, root) = guard.create_workspace("snapshot-reuse");
+        let rules = VisibilityRules::new(vec![], vec![]);
+        let initial = get_or_build(&root, &rules).unwrap();
+        let refresh = || {
+            crate::project::files::snapshot(crate::project::WorkspaceSnapshotRequest {
+                root: root.to_string_lossy().into_owned(),
+                hidden_directory_names: vec![],
+                hidden_file_patterns: vec![],
+            })
+            .unwrap()
+        };
+        refresh();
+        assert!(Arc::ptr_eq(
+            &initial,
+            &get_cached(&root).expect("unchanged index")
+        ));
+        fs::write(
+            root.join("main.go"),
+            "package main\nfunc ChangedByExternalEditor() {}\n",
+        )
+        .unwrap();
+        refresh();
+        assert!(get_cached(&root).is_none());
+        let updated = get_or_build(&root, &rules).unwrap();
+        assert_eq!(
+            updated
+                .read()
+                .unwrap()
+                .exact_symbols("ChangedByExternalEditor")
+                .len(),
+            1
+        );
+        invalidate_root(&root);
+    }
+
+    #[test]
+    fn snapshot_invalidates_cached_index_after_hidden_gitignore_edit() {
+        let mut guard = TempWorkspaceGuard::new();
+        let (_, root) = guard.create_workspace("hidden-gitignore");
+        fs::create_dir(root.join(".git")).unwrap();
+        let ignore = root.join(".gitignore");
+        fs::write(&ignore, "*.log\n").unwrap();
+        let patterns = vec![".*".to_string()];
+        let rules = VisibilityRules::new(vec![], patterns.clone());
+        let refresh = || {
+            crate::project::files::snapshot(crate::project::WorkspaceSnapshotRequest {
+                root: root.to_string_lossy().into_owned(),
+                hidden_directory_names: vec![],
+                hidden_file_patterns: patterns.clone(),
+            })
+            .unwrap()
+        };
+        let initial = get_or_build(&root, &rules).unwrap();
+        assert!(initial.read().unwrap().id_for_path("main.go").is_some());
+        assert_eq!(refresh().files, ["main.go"]);
+        assert!(Arc::ptr_eq(&initial, &get_cached(&root).unwrap()));
+
+        // Change the stamp by size, independent of filesystem timestamp resolution.
+        fs::write(&ignore, "*.log\nmain.go\n").unwrap();
+        assert_eq!(refresh().files, ["main.go"]);
+        assert!(get_cached(&root).is_none());
+        let rebuilt = get_or_build(&root, &rules).unwrap();
+        assert!(rebuilt.read().unwrap().id_for_path("main.go").is_none());
+        invalidate_root(&root);
     }
 
     #[test]

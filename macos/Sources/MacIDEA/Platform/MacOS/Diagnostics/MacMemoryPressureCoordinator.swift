@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MacIDEAGitModule
 
@@ -36,6 +37,14 @@ final class MacMemoryPressureCoordinator {
         self.trimCore = trimCore
     }
 
+    /// Give SwiftUI a turn to dismantle the evicted views before asking malloc
+    /// to return free pages. Avoid trimming live search indexes on ordinary blur.
+    nonisolated static func releaseEvictedEditorMemory() {
+        worker.asyncAfter(deadline: .now() + .milliseconds(100)) {
+            _ = malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
     nonisolated static func setFocus(_ url: URL?) {
         worker.async {
             if case .failure(let error) = RustCoreBridge().indexPolicy(focusedRoot: url?.path ?? "") {
@@ -52,7 +61,7 @@ final class MacMemoryPressureCoordinator {
             model.gitFeatureIfActive?.clearCommitFilesCache()
             guard !model.isProjectSessionActive else { continue }
             budget.trim(sessionID: model.id)
-            if critical { model.suppressIdlePreviews = true }
+            if critical { model.suppressPreviewsForCriticalPressure() }
         }
         trimCore(critical)
     }

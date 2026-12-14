@@ -93,6 +93,11 @@ public protocol PluginSidecarExecuting: AnyObject, Sendable {
     func cancel(operationID: String)
 }
 
+/// Optional lifecycle hook for hosts with reusable sidecar processes.
+public protocol PluginSidecarWorkerResetting: Sendable {
+    func resetWorkers() async
+}
+
 public enum PluginStorageScope: Equatable, Sendable {
     case global
     case workspace(URL)

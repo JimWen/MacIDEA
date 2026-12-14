@@ -71,6 +71,11 @@ enum EditorDocumentTier: Equatable, Sendable {
             lines += 1
         }
         let lineCount = max(1, lines)
+        return classify(metrics: .init(lineCount: lineCount, utf8ByteCount: utf8Count, maxLineLength: maxLineBytes))
+    }
+
+    static func classify(metrics: EditorTextWrapMetrics) -> EditorDocumentTier {
+        let (utf8Count, lineCount, maxLineBytes) = (metrics.utf8ByteCount, metrics.lineCount, metrics.maxLineLength)
         if utf8Count > fastNativeByteThreshold
             || lineCount > fastNativeLineThreshold
             || maxLineBytes > fastNativeMaxLineLengthThreshold {

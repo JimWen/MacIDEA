@@ -212,11 +212,19 @@ final class MacPerfBenchDriver {
             try await openNextProject()
             let (model, window) = try workspace(index)
             for url in config.tabs[index] { try await open(url, in: model, window: window) }
-            if index == 0 { try await showPreview(index) }
+            if index == 0 {
+                try await showPreview(index)
+            } else {
+                // Each marginal sample must include the same rendered preview.
+                // A source-only foreground window would hibernate the sole renderer.
+                try await focus(0)
+                _ = try await readyPreview(workspace(0).1)
+            }
             try await handoff(stageNames[index], projects: index + 1, previews: 1)
         }
         for index in 1..<config.previews.count { try await showPreview(index) }
         try await focus(0)
+        _ = try await readyPreview(workspace(0).1)
         try await handoff("stage1_steady", projects: 5, previews: 3)
         let budget = GlobalWarmEditorBudgetArbiter.shared
         let stats = try await Task.detached(priority: .utility) {
@@ -226,6 +234,7 @@ final class MacPerfBenchDriver {
                       "indexCacheBytes": stats.indexCacheBytes, "evictedStrongReferences": stats.evictedStrongReferences]
         let tools = try await openMixedWorkload()
         try await focus(0)
+        _ = try await readyPreview(workspace(0).1)
         try await handoff("stage1_mixed_tools", projects: 5, previews: 3)
         if config.measurePrecisionIdle {
             guard tools["goplsReady"] as? Bool == true, tools["sqlite"] as? Bool == true else {

@@ -63,6 +63,7 @@ struct MarkdownPreviewView: View {
     let renderer: any MarkdownRendering
     var scrollChannel: MarkdownPreviewScrollChannel? = nil
     var isVisible = true
+    var surface: MarkdownPreviewSurface? = nil
     @State private var html = ""
     @State private var renderedDocumentID: UUID?
     @State private var errorMessage: String?
@@ -99,7 +100,8 @@ struct MarkdownPreviewView: View {
                     cssVariables: cssVariables
                 ),
                 widthPreference: settings.markdownPreviewWidth,
-                scrollChannel: isVisible ? scrollChannel : nil
+                scrollChannel: isVisible ? scrollChannel : nil,
+                surface: surface
             )
 
             if renderedDocumentID != document.id {
