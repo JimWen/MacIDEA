@@ -70,6 +70,8 @@ pub struct WorkspaceNode {
 #[serde(rename_all = "camelCase")]
 /// Complete visible workspace tree and its flattened file paths.
 pub struct WorkspaceSnapshotResponse {
+    /// True when the visible workspace traversal encountered a Java source file.
+    pub has_java_source_files: bool,
     pub root: WorkspaceNode,
     pub files: Vec<String>,
 }

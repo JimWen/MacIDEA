@@ -63,6 +63,14 @@ struct StandaloneEditorParityTests {
 
         // Standalone Markdown uses the document's parent directory as its effective root.
         let standaloneRoot = mdURL.deletingLastPathComponent()
+        let unversioned = makeResourceURL(scope: "document", path: "assets/diagram.png")
+        let tagged = unversioned.appending(queryItems: [URLQueryItem(name: "gen", value: "17")])
+        #expect(MarkdownPreviewAssetResolver.resolve(requestURL: tagged, expectedGeneration: 17,
+            documentURL: mdURL, workspaceURL: standaloneRoot) == localImg.resolvingSymlinksInPath().standardizedFileURL)
+        #expect(MarkdownPreviewAssetResolver.resolve(requestURL: tagged, expectedGeneration: 18,
+            documentURL: mdURL, workspaceURL: standaloneRoot) == nil)
+        #expect(MarkdownPreviewAssetResolver.resolve(requestURL: unversioned, expectedGeneration: 17,
+            documentURL: mdURL, workspaceURL: standaloneRoot) == nil)
         let resolved = MarkdownPreviewAssetResolver.resolve(
             requestURL: makeResourceURL(scope: "document", path: "assets/diagram.png"),
             documentURL: mdURL,

@@ -3,6 +3,30 @@ import MacIDEACoreContracts
 
 @MainActor
 extension AppModel {
+    func openFile(
+        _ url: URL,
+        isReadOnly: Bool = false,
+        displayPath: String? = nil,
+        allowExternal: Bool = false
+    ) {
+        if selectedSidebar == .database {
+            selectedSidebar = .project
+        }
+        if selectedChange != nil { selectedChange = nil }
+        if activeFileComparison != nil { activeFileComparison = nil }
+        closeGitCommitDiff()
+        closeBranchComparison()
+        if editorNavigationTarget != nil { editorNavigationTarget = nil }
+        terminalPlacementFeature.activateDocument()
+        // SVG remains a text document so edits, saves, and previews share one buffer.
+        if let mediaKind = MediaDocumentKind.from(url: url) {
+            openMediaFile(url, kind: mediaKind)
+            return
+        }
+        mediaFeature.deactivate()
+        documentFeature.openFile(url, isReadOnly: isReadOnly, displayPath: displayPath, allowExternal: allowExternal)
+    }
+
     var projectItemClipboard: ProjectItemClipboard? {
         workspaceFeature.itemClipboard
     }

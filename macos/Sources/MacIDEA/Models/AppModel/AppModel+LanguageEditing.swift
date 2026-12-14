@@ -379,6 +379,10 @@ extension AppModel {
         let expectedText = document.text
         let filePath = document.url.lastPathComponent
         let runOfflineFallback: () -> Void = { [weak document] in
+            guard RustEditorLanguageSupport.supportsSymbols(filePath) else {
+                completion([])
+                return
+            }
             Task.detached(priority: .userInitiated) {
                 let symbols = RustCoreBridge().workspaceDocumentSymbols(path: filePath, source: expectedText)
                 await MainActor.run {

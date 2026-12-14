@@ -229,8 +229,8 @@ private func withLanguageEditProject(
 /// Host edit tests must also exercise the Swift-only lane. Fixture loading uses
 /// the native filesystem; Rust file decoding is covered by the Core bridge lane.
 struct LanguageEditFixtureWorkspaceOperations: WorkspaceOperations {
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? {
-        FileSystemWorkspaceSnapshotBuilder().snapshot(at: rootURL, visibilityRules: visibilityRules)
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? {
+        FileSystemWorkspaceSnapshotBuilder().snapshot(at: rootURL, visibilityRules: visibilityRules, canonicalRootPath: canonicalRootPath)
     }
 
     func readFile(at rootURL: URL, relativePath: String) -> String? {

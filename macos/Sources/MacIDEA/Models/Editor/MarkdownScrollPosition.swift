@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 struct MarkdownScrollPosition: Equatable {
@@ -21,6 +22,17 @@ struct MarkdownScrollPosition: Equatable {
         self.source = source
         revision &+= 1
         return true
+    }
+}
+
+/// The two native coordinators observe this channel directly while a split is mounted.
+@MainActor
+final class MarkdownPreviewScrollChannel {
+    private(set) var position = MarkdownScrollPosition()
+    let changes = PassthroughSubject<MarkdownScrollPosition, Never>()
+
+    func update(ratio: Double, source: MarkdownScrollPosition.Source) {
+        if position.update(ratio: ratio, source: source) { changes.send(position) }
     }
 }
 

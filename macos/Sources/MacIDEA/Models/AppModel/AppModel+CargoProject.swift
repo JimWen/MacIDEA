@@ -8,11 +8,8 @@ extension AppModel {
     /// Recognition reads the applied inventory; missing tools remain a visible
     /// error inside Cargo instead of making the entry disappear.
     var isCargoAvailable: Bool {
-        // The contribution lookup is a small in-memory list, so it is asked
-        // first and keeps the manifest scan off the path entirely for projects
-        // that never loaded Rust support.
-        rightSidebarContributions.contains { $0.id == "language.rust.cargo" }
-            && !cargoManifestURLs.isEmpty
+        services.moduleRuntime.offersContribution("language.rust.cargo", at: .rightSidebar)
+            && workspaceFeature.appliedSnapshot?.hasCargoManifest == true
     }
 
     /// Resolves a metadata location to a project file URL. Only the workspace

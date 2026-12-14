@@ -79,6 +79,7 @@ final class MacServiceContainer {
         processRegistry: ManagedProcessRegistry = ManagedProcessRegistry(),
         moduleLaunchMode: ModuleLaunchMode = .normal,
         moduleStore providedModuleStore: MacModuleConfigurationStore? = nil,
+        fileOperations: any WorkspaceFileOperations = MacWorkspaceFileOperations(),
         workspaceOperations providedWorkspaceOperations: (any WorkspaceOperations)? = nil,
         runConfigurationOperations providedRunConfigurationOperations: (any RunConfigurationOperations)? = nil,
         gitWatchContextProvider providedGitWatchContextProvider: (any GitWatchContextProviding)? = nil,
@@ -86,6 +87,7 @@ final class MacServiceContainer {
         pluginRuntimeRecovery: MacPluginRuntimeRecoveryCoordinator? = nil,
         platformUI providedPlatformUI: (any PlatformUI)? = nil,
         gitPerformanceLogger: (any GitPerformanceLogger)? = nil,
+        commandProjectionScheduler: (any CommandProjectionScheduling)? = nil,
         projectEnvironmentInspector providedProjectEnvironmentInspector: (any ProjectEnvironmentInspecting)? = nil
     ) {
         let gitExecutionJournal = GitExecutionJournal()
@@ -103,7 +105,6 @@ final class MacServiceContainer {
         self.runConfigurationStore = runConfigurationStore
         let debugBreakpointStore = MacDebugBreakpointStore(store: store)
         let debugSteppingFilterStore = MacDebugSteppingFilterStore(store: store)
-        let fileOperations = MacWorkspaceFileOperations()
         let processRunner = MacProcessRunner()
         let secureStore = MacLocalSecretStore()
         let databaseSecureStore = MacKeychainSecureStore(
@@ -653,7 +654,7 @@ final class MacServiceContainer {
             directoryWatcherFactory: MacDirectoryWatcherFactory(),
             platformUI: platformUI,
             shortcutDetectorFactory: MacShortcutDetectorFactory(),
-            commandProjectionScheduler: MacCommandProjectionScheduler(),
+            commandProjectionScheduler: commandProjectionScheduler ?? MacCommandProjectionScheduler(),
             diagnosticsExportService: Self.makeDiagnosticsExportService(
                 fileStorage: fileStorage, processRunner: processRunner, core: rustCore
             )

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import MacIDEACoreContracts
 import MacIDEASearchModule
 import Testing
@@ -9,6 +10,125 @@ import WebKit
 @MainActor
 @Suite("Editor memory reclamation and open latency", .serialized)
 struct EditorMemoryReclamationAndOpenLatencyTests {
+    @Test
+    func warmSelectionUpdatesEvictionOrderWithoutRepublishingMembership() {
+        let tabs = WarmEditorTabs()
+        let docs = (0..<17).map {
+            EditorDocument(url: URL(fileURLWithPath: "/fixture/\($0).go"), text: "x", modificationDate: nil)
+        }
+        let byID = Dictionary(uniqueKeysWithValues: docs.map { ($0.id, $0) })
+        var publications = 0
+        let listener = tabs.objectWillChange.sink { publications += 1 }
+        defer { listener.cancel() }
+        for doc in docs.prefix(16) { tabs.record(doc) { byID[$0] } }
+        tabs.record(docs[0]) { byID[$0] }
+        #expect(publications == 16)
+        tabs.record(docs[16]) { byID[$0] }
+        #expect(publications == 17)
+        #expect(tabs.members == Set(docs.map(\.id)).subtracting([docs[1].id]))
+        tabs.retain([docs[0].id])
+        #expect(tabs.members == [docs[0].id])
+    }
+
+    @Test
+    func workspaceGoAndMarkdownTabsRetainBothNativeEditors() async throws {
+        let (model, settings, go, markdown) = nativePreviewFixture()
+        let host = NSHostingView(rootView: EditorAreaView()
+            .environmentObject(model).environmentObject(settings)
+            .environmentObject(model.editorChrome).environmentObject(model.editorDiagnosticsStore))
+        let window = nativeHostWindow(host)
+        defer { window.contentView = nil; window.close(); model.documentFeature.reset() }
+
+        func activeEditor(_ document: EditorDocument) async throws -> CodeTextView {
+            try await mounted(in: host, CodeTextView.self) { $0.documentID == document.id && $0.isActiveInPane }
+        }
+        let originalGo = try await activeEditor(go)
+        model.selectEditorDocument(markdown)
+        let originalMarkdown = try await activeEditor(markdown)
+        model.selectEditorDocument(go)
+        let restoredGo = try await activeEditor(go)
+        #expect(restoredGo === originalGo)
+        model.selectEditorDocument(markdown)
+        let restoredMarkdown = try await activeEditor(markdown)
+        #expect(restoredMarkdown === originalMarkdown)
+    }
+
+    @Test
+    func previewModesRetainOriginalNativeSourceAndWebView() async throws {
+        let (model, settings, go, markdown) = nativePreviewFixture()
+        let viewportStore = EditorViewportStore()
+        func panes(_ document: EditorDocument, _ mode: DocumentPreviewMode) -> some View {
+            DocumentPreviewPanes(document: document,
+                                 kind: EditorDocumentPreviewCapability.previewKind(for: document.url, isWebPreviewEnabled: true),
+                                 mode: mode, closePreview: {}) { channel, showsEditor in
+                CodeEditorView(document: document, shouldFocus: false, isActiveInPane: showsEditor,
+                               markdownScrollPosition: channel, viewportStore: viewportStore)
+                    .id(document.id)
+            }
+            .environmentObject(model).environmentObject(settings)
+            .environmentObject(model.editorChrome).environmentObject(model.editorDiagnosticsStore)
+        }
+        let host = NSHostingView(rootView: panes(markdown, .editor))
+        let window = nativeHostWindow(host)
+        defer { window.contentView = nil; window.close(); model.documentFeature.reset() }
+        let originalEditor = try await mounted(in: host, CodeTextView.self) { $0.documentID == markdown.id && $0.isActiveInPane }
+
+        host.rootView = panes(markdown, .split)
+        let originalWeb = try await mounted(in: host, WKWebView.self) { !$0.visibleRect.isEmpty }
+        #expect(try await mounted(in: host, CodeTextView.self) { $0.isActiveInPane } === originalEditor)
+        host.rootView = panes(markdown, .preview)
+        #expect(try await mounted(in: host, CodeTextView.self) { !$0.isActiveInPane } === originalEditor)
+        #expect(try await mounted(in: host, WKWebView.self) { !$0.visibleRect.isEmpty } === originalWeb)
+        host.rootView = panes(markdown, .editor)
+        #expect(try await mounted(in: host, CodeTextView.self) { $0.isActiveInPane } === originalEditor)
+
+        host.rootView = panes(go, .editor)
+        _ = try await mounted(in: host, CodeTextView.self) { $0.documentID == go.id }
+        host.rootView = panes(markdown, .split)
+        #expect(try await mounted(in: host, WKWebView.self) { !$0.visibleRect.isEmpty } === originalWeb)
+    }
+
+    private func nativePreviewFixture() -> (AppModel, AppSettings, EditorDocument, EditorDocument) {
+        let store = ReclamationTestKeyValueStore()
+        let settings = AppSettings(store: store)
+        let container = MacServiceContainer(store: store, settings: settings, moduleLaunchMode: .safeMode)
+        container.moduleLifecycleCoordinator.stop()
+        let model = AppModel(settings: settings, services: container.services)
+        let go = EditorDocument(url: URL(fileURLWithPath: "/fixture/main.go"), text: "package main", modificationDate: nil)
+        let markdown = EditorDocument(url: URL(fileURLWithPath: "/fixture/README.md"), text: "# Notes", modificationDate: nil)
+        model.documentFeature.attachDocumentForTesting(markdown)
+        model.documentFeature.attachDocumentForTesting(go)
+        model.editorTabOrderFeature.reconcileDocuments(orderedIDs: [go.id, markdown.id])
+        return (model, settings, go, markdown)
+    }
+
+    private func nativeHostWindow(_ host: NSView) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 480), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        return window
+    }
+
+    private func mounted<T: NSView>(in host: NSView, _ type: T.Type, where matches: (T) -> Bool) async throws -> T {
+        func find(_ view: NSView) -> T? {
+            if let native = view as? T, matches(native) { return native }
+            for child in view.subviews {
+                if let match = find(child) { return match }
+            }
+            return nil
+        }
+        // SwiftUI schedules representable updates after model notifications.
+        // Drive layout until the actual mounted AppKit surface reaches the requested state.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            if let view = find(host) { return view }
+            await Task.yield()
+        }
+        return try #require(find(host), "Timed out waiting for a mounted \(type) with the requested document/presentation state")
+    }
+
     @Test(arguments: ["go", "yaml"])
     func codeEditorDismantleReleasesDocumentStorageAndAvoidsZombieViewport(fileExtension: String) throws {
         let store = ReclamationTestKeyValueStore()
@@ -379,7 +499,7 @@ struct EditorMemoryReclamationAndOpenLatencyTests {
         weak var weakCoordinator: MarkdownPreviewWebView.Coordinator?
         let webView: WKWebView
         do {
-            let coordinator = MarkdownPreviewWebView.Coordinator(scrollPosition: nil)
+            let coordinator = MarkdownPreviewWebView.Coordinator()
             weakCoordinator = coordinator
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()

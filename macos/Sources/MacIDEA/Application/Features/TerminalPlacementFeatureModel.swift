@@ -48,6 +48,7 @@ final class TerminalPlacementFeatureModel: ObservableObject {
     }
 
     func activateDocument() {
+        guard activeEditorSessionID != nil else { return }
         activeEditorSessionID = nil
     }
 

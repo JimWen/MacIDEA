@@ -60,6 +60,12 @@ extension AppModel {
                 self?.languageToolingFeature.updateSessionCatalog(catalog)
             }
         )
+        observeModuleFeature(
+            .languageIntelligence,
+            observation: capability.sessions.$languageServerFeatures.dropFirst().sink { [weak self] _ in
+                self?.commandStateFeatureStorage?.invalidate()
+            }
+        )
         capability.tools.onCandidatesChanged = { [weak self] providerID in
             guard let self,
                   self.effectiveLanguageIntelligenceMode == .lsp,

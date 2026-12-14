@@ -191,6 +191,8 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
     private var shortcutSettingsObservation: AnyCancellable?
     private var shortcutRecordingObservation: AnyCancellable?
     private var workbenchBackgroundFeatureObservation: AnyCancellable?
+    private var workspaceActivationTask: Task<Void, Never>?
+    var needsActivationRefresh = false
     private var isProjectSessionActive = true
     private var fileVisibilityRulesObserverID: UUID?
     private var requestProjectOpen: ((URL) -> Void)?
@@ -358,10 +360,13 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         moduleID: ModuleID
     ) {
         moduleCapabilities[id] = CachedModuleCapability(moduleID: moduleID, value: capability)
+        if moduleID == .git { commandStateFeatureStorage?.observeModule(moduleID, changes: gitFeatureIfActive?.objectWillChange) }
+        if moduleID == .debug { commandStateFeatureStorage?.observeModule(moduleID, changes: genericDebugFeatureIfActive?.objectWillChange) }
         scheduleObjectWillChangeRelay()
     }
 
     func clearModuleBindings(for moduleID: ModuleID) {
+        commandStateFeatureStorage?.observeModule(moduleID, changes: nil)
         moduleFeatureObservations[moduleID] = nil
         moduleCapabilities = moduleCapabilities.filter { $0.value.moduleID != moduleID }
         if moduleID == .languageIntelligence {
@@ -453,6 +458,9 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         recentProjects = services.recentProjectsStore.load()
         languageToolingObservation = languageToolingFeature.objectWillChange.sink { [weak self] in
             self?.scheduleObjectWillChangeRelay()
+        }
+        documentFeature.onActiveDocumentChanged = { [weak languageToolingFeature] document in
+            languageToolingFeature?.selectCommandDocument(document)
         }
         languageToolingFeature.configureSessions { [weak self] in
             self?.languageToolingSessionsIfActive
@@ -802,6 +810,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
 
     deinit {
         shortcutDetector?.stop()
+        workspaceActivationTask?.cancel()
         sidebarRefreshTask?.cancel()
     }
 
@@ -817,14 +826,27 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         requestProjectOpenAtPlacement = requestOpenAtPlacement
     }
 
+    func refreshObservationIfNeeded() {
+        guard needsActivationRefresh, isProjectSessionActive else { return }
+        needsActivationRefresh = false
+        documentFeature.refreshObservationAfterActivation()
+        guard workspaceURL != nil else { return }
+        workspaceActivationTask?.cancel()
+        workspaceActivationTask = Task { [weak self, generation = workspaceFeature.workspaceGeneration] in
+            guard let self, !Task.isCancelled, self.workspaceFeature.workspaceGeneration == generation else { return }
+            await self.workspaceFeature.resumeObservationAfterActivation()
+        }
+    }
+
     func setProjectSessionActive(_ isActive: Bool) {
         guard isProjectSessionActive != isActive else { return }
         isProjectSessionActive = isActive
         if isActive {
             shortcutDetector?.start()
+            refreshObservationIfNeeded()
         } else {
             shortcutDetector?.stop()
-            isSearchEverywhereVisible = false
+            if isSearchEverywhereVisible { isSearchEverywhereVisible = false }
             quickPopups.dismissAll()
         }
     }
@@ -838,6 +860,9 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         services.workspaceTextEditUndoController.cancelCurrentOperation()
         teardownInlineAIForSessionShutdown()
         shortcutDetector?.stop()
+        let activation = workspaceActivationTask
+        workspaceActivationTask = nil
+        activation?.cancel()
         let pendingSidebarRefresh = sidebarRefreshTask
         sidebarRefreshTask = nil
         let pendingEnvRefresh = projectEnvironmentRefreshTask
@@ -851,6 +876,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         pendingMenuCommands.forEach { $0.cancel() }
         await languageEditTask?.value
         _ = await services.workspaceTextEditUndoController.waitForCurrentOperation()
+        await activation?.value
         await pendingSidebarRefresh?.value
         await pendingEnvRefresh?.value
         for task in pendingMenuCommands { await task.value }
@@ -1037,9 +1063,7 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
         )
     }
 
-    var currentGitReference: GitReference? {
-        gitReferences.first(where: \.isCurrent)
-    }
+    var currentGitReference: GitReference? { gitFeatureIfActive?.currentGitReference }
 
     func chooseProject() {
         chooseProject(title: "Open a project", prompt: "Open")
@@ -1320,30 +1344,6 @@ final class AppModel: ObservableObject, Identifiable, UnsavedDocumentHandling {
 
     private func reloadLanguageProviderCatalog(for workspaceURL: URL?) {
         languageToolingFeature.reloadCatalog(for: workspaceURL)
-    }
-
-    func openFile(
-        _ url: URL,
-        isReadOnly: Bool = false,
-        displayPath: String? = nil,
-        allowExternal: Bool = false
-    ) {
-        if selectedSidebar == .database {
-            selectedSidebar = .project
-        }
-        selectedChange = nil
-        activeFileComparison = nil
-        closeGitCommitDiff()
-        closeBranchComparison()
-        editorNavigationTarget = nil
-        terminalPlacementFeature.activateDocument()
-        // SVG remains a text document so edits, saves, and previews share one buffer.
-        if let mediaKind = MediaDocumentKind.from(url: url) {
-            openMediaFile(url, kind: mediaKind)
-            return
-        }
-        mediaFeature.deactivate()
-        documentFeature.openFile(url, isReadOnly: isReadOnly, displayPath: displayPath, allowExternal: allowExternal)
     }
 
     func openStandaloneFile(_ url: URL) {

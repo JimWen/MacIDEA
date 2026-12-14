@@ -35,6 +35,26 @@ struct EditorViewportRefreshTests {
     }
 
     @Test
+    func staleCheckpointWorkerCannotPaintAfterEqualLengthEdit() throws {
+        let source = String(repeating: "/* hello */\n", count: 512)
+        try withCoordinator(source: source, fileExtension: "go") { coordinator, document in
+            let (view, _) = makeTextView(source)
+            coordinator.textView = view
+            defer { coordinator.cancelBackgroundWorkForDeactivation() }
+            coordinator.highlight()
+            let storage = try #require(view.textStorage)
+            let oldID = EditorSyntaxSnapshotID(documentID: document.id, bufferRevision: document.bufferRevision, textLength: storage.length)
+            let marker = NSRange(location: 0, length: 1)
+            // No actor yield occurs between snapshot, edit and attempted delivery.
+            storage.replaceCharacters(in: marker, with: " ")
+            #expect(document.applyLiveEditorEdit(replacedRange: marker, replacement: " "))
+            storage.addAttribute(.foregroundColor, value: NSColor.magenta, range: marker)
+            #expect(!coordinator.commitSyntaxIndex(SparseSyntaxIndex(), id: oldID))
+            #expect(storage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == .magenta)
+        }
+    }
+
+    @Test
     func repeatedEmptyFoldUpdatesPreserveDecorationsWithoutFullLayout() throws {
         let (view, layout) = makeTextView("func main() {}")
         let range = NSRange(location: 0, length: 4)

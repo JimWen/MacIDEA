@@ -248,7 +248,7 @@ fn execute(request: &str) -> CoreResponse {
             json!({"deleted": true}),
             crate::project::delete,
         ),
-        CoreCommand::MarkdownRender => ctx.ok(
+        CoreCommand::MarkdownRender => ctx.run(
             "Invalid Markdown render request",
             "Markdown render response should encode",
             crate::project::render,

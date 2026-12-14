@@ -256,9 +256,20 @@ package final class LanguageToolingSessionManager: ObservableObject,
             position: LanguageServerPosition(line: 0, utf16Column: 0),
             rootURL: nil
         )
-        var result = catalog.provider(for: fileURL).flatMap {
-            languageServerFeatures[$0.id]
-        } ?? []
+        let negotiated = catalog.provider(for: fileURL).flatMap { languageServerFeatures[$0.id] } ?? []
+        return negotiated.union(localFeatures(in: context))
+    }
+
+    /// Menu capability discovery needs the file identity. Open-buffer text belongs
+    /// to invocation (navigation, completion, etc.), where providers consume it.
+    package func localCommandFeatures(for fileURL: URL, languageID: String?) -> LanguageServerFeatureSet {
+        localFeatures(in: LanguageFeatureRequestContext(
+            fileURL: fileURL, text: "", position: .init(line: 0, utf16Column: 0), languageID: languageID
+        ))
+    }
+
+    private func localFeatures(in context: LanguageFeatureRequestContext) -> LanguageServerFeatureSet {
+        var result: LanguageServerFeatureSet = []
         for provider in languageFeatureProviders {
             if provider.supports(.completion, in: context) { result.insert(.completion) }
             if provider.supports(.hover, in: context) { result.insert(.hover) }
@@ -838,6 +849,10 @@ package final class LanguageToolingSessionManager: ObservableObject,
             vmArguments: stringValues(body["vmArguments"] ?? .array([])),
             programArguments: stringValues(body["programArguments"] ?? .array([]))
         )
+    }
+
+    package func hasRunningServer(providerID: String) -> Bool {
+        languageServers[providerID]?.isRunning == true
     }
 
     package func notifyWorkspaceFilesChanged(

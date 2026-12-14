@@ -7,14 +7,16 @@ final class QuickPopupsState: ObservableObject {
     @Published var isRecentFilesVisible = false
     @Published var isQuickSwitchSchemeVisible = false
     @Published var isFileStructurePopupVisible = false
-    @Published var recentOpenedFileURLs: [URL] = []
+    private(set) var recentOpenedFileURLs: [URL] = []
 
     static let maxRecentFiles = 40
 
     func recordRecentFile(_ url: URL) {
         let normalized = url.standardizedFileURL
-        guard normalized.isFileURL else { return }
-        recentOpenedFileURLs.removeAll { $0.standardizedFileURL.path == normalized.path }
+        let path = normalized.path
+        guard normalized.isFileURL, recentOpenedFileURLs.first?.path != path else { return }
+        if isRecentFilesVisible { objectWillChange.send() }
+        recentOpenedFileURLs.removeAll { $0.path == path }
         recentOpenedFileURLs.insert(normalized, at: 0)
         if recentOpenedFileURLs.count > Self.maxRecentFiles {
             recentOpenedFileURLs.removeLast(recentOpenedFileURLs.count - Self.maxRecentFiles)
@@ -23,13 +25,15 @@ final class QuickPopupsState: ObservableObject {
 
     func removeRecentFile(_ url: URL) {
         let path = url.standardizedFileURL.path
-        recentOpenedFileURLs.removeAll { $0.standardizedFileURL.path == path }
+        guard let index = recentOpenedFileURLs.firstIndex(where: { $0.path == path }) else { return }
+        if isRecentFilesVisible { objectWillChange.send() }
+        recentOpenedFileURLs.remove(at: index)
     }
 
     func dismissAll() {
-        isRecentFilesVisible = false
-        isQuickSwitchSchemeVisible = false
-        isFileStructurePopupVisible = false
+        if isRecentFilesVisible { isRecentFilesVisible = false }
+        if isQuickSwitchSchemeVisible { isQuickSwitchSchemeVisible = false }
+        if isFileStructurePopupVisible { isFileStructurePopupVisible = false }
     }
 
     func reset() {

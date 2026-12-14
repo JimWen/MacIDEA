@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Foundation
 import MacIDEATerminalModule
+import SwiftTerm
 import Testing
 @testable import MacIDEA
 
@@ -185,6 +186,69 @@ struct MacTerminalConfigurationTests {
         }
     }
 
+    @Test(arguments: [Int32(42), 128 + SIGTERM])
+    func realPTYReportsTheShellExitOrSignal(_ expected: Int32) async throws {
+        try await withTerminalFixture { root, _, session, captureChild in
+            var configuration = TerminalShellConfiguration()
+            configuration.shell = .bash
+            configuration.loginShell = false
+            configuration.arguments = ["--noprofile", "--norc", "-c",
+                                       expected == 42 ? "exit 42" : "kill -TERM $$"]
+            let exited = TestGate()
+            session.onEnded = { _ in exited.open() }
+            defer { session.onEnded = nil; exited.open() }
+            session.start(configuration: configuration, context: .init(projectURL: root))
+            try captureChild()
+            try #require(await exited.waitUntilOpen())
+            #expect(session.lastExitCode == expected)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func reapsBeforeExitDeliveryOnRestart(explicitStop: Bool) async throws {
+        // Keep the exit source pending through both stop and replacement.
+        let delivery = DispatchQueue(label: "terminal.exit-delivery", target: .main)
+        let delegate = TerminalExitRecorder()
+        let process = LocalProcess(delegate: delegate, dispatchQueue: delivery)
+        delivery.suspend()
+        var suspended = true
+        defer {
+            if suspended { delivery.resume() }
+            process.terminate()
+            delegate.ready.open()
+            delegate.exited.open()
+        }
+        if explicitStop {
+            process.startProcess(executable: "/bin/cat")
+        } else {
+            process.startProcess(executable: "/bin/sh", args: ["-c", "exit 31"])
+        }
+        let old = try #require(MacTerminalProcessIdentity.ownedChildIncludingZombie(process.shellPid))
+        if explicitStop {
+            process.terminate()
+            process.terminate()
+            #expect(process.shellPid == 0)
+        } else {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while process.running, ContinuousClock.now < deadline { await Task.yield() }
+            try #require(!process.running, "The first PTY did not reach EOF")
+        }
+        process.startProcess(executable: "/bin/sh", args: ["-c", "printf ready; read line; exit 42"])
+        let replacement = try #require(MacTerminalProcessIdentity.ownedChildIncludingZombie(process.shellPid))
+        #expect(replacement != old)
+        await old.expectReaped()
+        delivery.resume()
+        suspended = false
+        try #require(await delegate.ready.waitUntilOpen())
+        try #require(process.running && process.childfd >= 0)
+        #expect(process.shellPid == replacement.pid)
+        process.send(data: [0x0a])
+        #expect(await delegate.exited.waitUntilOpen())
+        #expect(delegate.statuses == [42 << 8])
+        #expect(process.shellPid == 0)
+        await replacement.expectReaped()
+    }
+
     @Test
     func nativePreparationResolvesRelativePathEntriesAndRejectsDirectories() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -227,16 +291,7 @@ struct MacTerminalConfigurationTests {
         // deliver exit/reap callbacks. Never adopt an identity during cleanup.
         let captureChild: @MainActor () throws -> Void = {
             let pid = try #require(terminal.processID)
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout.size(ofValue: info))
-            // Argument 1 includes zombies. A bad interpreter can already be
-            // dead, but SwiftTerm's main-queue waitpid cannot reap it before
-            // this synchronous capture. Read ownership without consuming exit.
-            let bytes = configurationTestPIDInfo(pid, PROC_PIDTBSDINFO, 1, &info, size)
-            try #require(bytes == size)
-            try #require(info.pbi_ppid == UInt32(getpid()))
-            let identity = MacTerminalProcessIdentity(pid: pid, startSeconds: info.pbi_start_tvsec,
-                                                     startMicroseconds: info.pbi_start_tvusec)
+            let identity = try #require(MacTerminalProcessIdentity.ownedChildIncludingZombie(pid))
             if !children.contains(where: { $0 == identity }) { children.append(identity) }
         }
         do { try await operation(root, terminal, session, captureChild) }
@@ -246,15 +301,49 @@ struct MacTerminalConfigurationTests {
 
     private func cleanUp(_ identities: [MacTerminalProcessIdentity], session: TerminalSession) async {
         session.stop()
-        // Independent fallback uses the captured child identity and an exit
-        // event, including pre-restart children if production stop regresses.
         for identity in identities { identity.signal(SIGKILL, in: identity.pid) }
-        for identity in identities {
-            let reaped = TestGate()
-            let reaper = MacStoppedChildProcessReaper()
-            reaper.reapWhenExited(identity.pid) { reaped.open() }
-            #expect(await reaped.waitUntilOpen())
-        }
+        for identity in identities { await identity.expectReaped() }
         #expect(await MacTerminalProcessSession.waitForPendingStops())
+    }
+}
+
+@MainActor
+private final class TerminalExitRecorder: @preconcurrency LocalProcessDelegate {
+    let ready = TestGate()
+    let exited = TestGate()
+    var statuses: [Int32?] = []
+    func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
+        statuses.append(exitCode)
+        exited.open()
+    }
+    func dataReceived(slice: ArraySlice<UInt8>) { ready.open() }
+    func getWindowSize() -> winsize { winsize() }
+}
+
+extension MacTerminalProcessIdentity {
+    // Argument 1 includes zombies. Inspect ownership without consuming the exit.
+    static func ownedChildIncludingZombie(_ pid: pid_t) -> Self? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard pid > 0, configurationTestPIDInfo(pid, PROC_PIDTBSDINFO, 1, &info, size) == size,
+              info.pbi_ppid == UInt32(getpid()) else { return nil }
+        return Self(pid: pid, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec)
+    }
+
+    func expectReaped() async {
+        // Stopped launches suppress callbacks. A second waiter would race SwiftTerm
+        // and hide the very zombie this check is meant to detect.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while Self.ownedChildIncludingZombie(pid) == self {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("Terminal child \(pid) was not reaped")
+                signal(SIGKILL, in: pid)
+                if Self.ownedChildIncludingZombie(pid) == self {
+                    _ = Darwin.waitpid(pid, nil, WNOHANG)
+                }
+                return
+            }
+            await Task.yield()
+        }
     }
 }

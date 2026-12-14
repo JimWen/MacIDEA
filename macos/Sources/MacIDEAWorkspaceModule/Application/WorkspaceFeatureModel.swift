@@ -11,6 +11,16 @@ package enum WorkspaceRebuildResult: Sendable {
 /// Owns the workspace snapshot and delegates scanning and text reads to Core.
 @MainActor
 package final class WorkspaceFeatureModel: ObservableObject {
+    package private(set) var projectFilePathSet = Set<String>()
+    package private(set) var hasJavaSourceFiles = false
+    private var canonicalRootPath: String?
+    private var treeURLsByPath: [String: URL] = [:]
+
+    package func matchingTreeURL(for url: URL) -> URL? {
+        guard let canonicalRootPath else { return nil }
+        return ProjectTreeLocator.matchingURL(for: url, canonicalRootPath: canonicalRootPath, treeURLsByPath: treeURLsByPath)
+    }
+
     package private(set) var workspaceGeneration = 0
     package private(set) var appliedSnapshot: WorkspaceSnapshot?
     package private(set) var rootNodeVersion: UInt64 = 0
@@ -39,6 +49,7 @@ package final class WorkspaceFeatureModel: ObservableObject {
     private var visibilityRules = FileVisibilityRules.default
     private var directoryMarkRevision = 0
     private var watchConfiguration: DirectoryWatchConfiguration?
+    private var watcherGeneration: UInt64 = 0
     private var directoryWatcher: (any DirectoryChangeSource)?
     private var refreshTask: Task<Void, Never>?
     private var gitRefreshTask: Task<Void, Never>?
@@ -150,6 +161,7 @@ package final class WorkspaceFeatureModel: ObservableObject {
     }
 
     package func prepareForModuleRelease() {
+        watcherGeneration &+= 1
         directoryWatcher?.stop()
         directoryWatcher = nil
         watchConfiguration = nil
@@ -179,6 +191,7 @@ package final class WorkspaceFeatureModel: ObservableObject {
         if let workspaceURL {
             scheduleSearchIndexInvalidation(at: workspaceURL, rules: visibilityRules)
         }
+        watcherGeneration &+= 1
         directoryWatcher?.stop()
         directoryWatcher = nil
         watchConfiguration = nil
@@ -195,11 +208,15 @@ package final class WorkspaceFeatureModel: ObservableObject {
         externalRefreshGeneration += 1
         gitRefreshGeneration += 1
         gitOperationFreezeDepth = 0
+        canonicalRootPath = nil
         workspaceURL = nil
         hasRestoredWorkspaceSession = false
         rootNode = nil
         directoryMarks = [:]
         projectFiles = []
+        projectFilePathSet.removeAll()
+        treeURLsByPath.removeAll()
+        hasJavaSourceFiles = false
         appliedSnapshot = nil
         isLoadingWorkspace = false
         isRefreshingWorkspace = false
@@ -223,6 +240,7 @@ package final class WorkspaceFeatureModel: ObservableObject {
         workspaceGeneration &+= 1
         directoryMarkRevision &+= 1
         workspaceURL = url.standardizedFileURL
+        canonicalRootPath = url.resolvingSymlinksInPath().standardizedFileURL.path
         do {
             directoryMarks = try directoryMarkStore.loadDirectoryMarks(for: url)
         } catch {
@@ -295,7 +313,8 @@ package final class WorkspaceFeatureModel: ObservableObject {
 
         let operations = self.operations
         let snapshot = await Task.detached(priority: .userInitiated) {
-            operations.snapshot(at: workspaceURL, visibilityRules: rules)
+            let physicalRoot = workspaceURL.resolvingSymlinksInPath().standardizedFileURL.path
+            return operations.snapshot(at: workspaceURL, visibilityRules: rules, canonicalRootPath: physicalRoot)
         }.value
 
         guard isCurrent() else {
@@ -320,6 +339,10 @@ package final class WorkspaceFeatureModel: ObservableObject {
         loadErrorMessage = nil
         rootNode = snapshot.root
         projectFiles = snapshot.files
+        canonicalRootPath = snapshot.canonicalRootPath
+        projectFilePathSet = snapshot.projectFilePathSet
+        treeURLsByPath = snapshot.treeURLsByPath
+        hasJavaSourceFiles = snapshot.hasJavaSourceFiles
         appliedSnapshot = snapshot
         scheduleSearchIndexWarm(at: workspaceURL, rules: rules)
 
@@ -339,7 +362,10 @@ package final class WorkspaceFeatureModel: ObservableObject {
             hasRestoredWorkspaceSession = true
         }
         guard isCurrent() else { return .stale }
-        await updateWatchConfiguration()
+        if await updateWatchConfiguration() {
+            // The alias moved during the scan. Queue another pass against the new watch root.
+            pendingFullRescan = true
+        }
         guard isCurrent() else { return .stale }
         await onSnapshotLoaded?(snapshot, isInitialLoad)
         guard isCurrent() else { return .stale }
@@ -414,9 +440,16 @@ package final class WorkspaceFeatureModel: ObservableObject {
     }
 
     package func resumeObservationAfterActivation() async {
-        guard workspaceURL != nil else { return }
-        await updateWatchConfiguration(forceRebuild: true)
-        await requestGitRefreshNow()
+        guard let workspaceURL, !Task.isCancelled else { return }
+        let generation = workspaceGeneration
+        let rootMoved = await updateWatchConfiguration(forceRebuild: true)
+        guard workspaceGeneration == generation, !Task.isCancelled else { return }
+        if rootMoved {
+            pendingFullRescan = true
+            await applyPendingRecovery(at: workspaceURL)
+        } else {
+            await requestGitRefreshNow()
+        }
     }
 
     package func contains(_ url: URL) -> Bool {
@@ -937,33 +970,37 @@ package final class WorkspaceFeatureModel: ObservableObject {
         _ configuration: DirectoryWatchConfiguration,
         visibilityRules: FileVisibilityRules
     ) {
+        watcherGeneration &+= 1
         directoryWatcher?.stop()
         watchConfiguration = configuration
+        let eventGeneration = watcherGeneration
         directoryWatcher = directoryWatcherFactory.make(
             configuration: configuration,
             visibilityRules: visibilityRules
         ) { [weak self] batch in
             Task { @MainActor [weak self] in
-                self?.scheduleDirectoryChange(batch)
+                guard let self, self.watcherGeneration == eventGeneration else { return }
+                self.scheduleDirectoryChange(batch)
             }
         }
         directoryWatcher?.start()
     }
 
-    private func updateWatchConfiguration(forceRebuild: Bool = false) async {
-        guard let workspaceURL else { return }
+    /// Returns whether the new physical watch root differs from the applied inventory.
+    private func updateWatchConfiguration(forceRebuild: Bool = false) async -> Bool {
+        guard let workspaceURL else { return false }
         let generation = workspaceGeneration
         let context = await gitWatchContextProvider.watchContext(for: workspaceURL)
         guard self.workspaceURL == workspaceURL,
-              self.workspaceGeneration == generation else { return }
+              self.workspaceGeneration == generation, !Task.isCancelled else { return false }
         let configuration = DirectoryWatchConfiguration(
             workspaceRoot: workspaceURL,
             gitContext: context
         )
-        guard forceRebuild || configuration != watchConfiguration || directoryWatcher == nil else {
-            return
+        if forceRebuild || configuration != watchConfiguration || directoryWatcher == nil {
+            startWatching(configuration, visibilityRules: visibilityRules)
         }
-        startWatching(configuration, visibilityRules: visibilityRules)
+        return canonicalRootPath != configuration.workspaceRoot.path
     }
 
     private func scheduleDirectoryChange(_ batch: DirectoryChangeBatch) {
@@ -1018,10 +1055,10 @@ package final class WorkspaceFeatureModel: ObservableObject {
         let fullRescan = pendingFullRescan
         pendingWatchRootsChanged = false
         pendingFullRescan = false
-        if rootsChanged {
-            await updateWatchConfiguration(forceRebuild: true)
-        }
-        if fullRescan {
+        let generation = workspaceGeneration
+        let rootMoved = rootsChanged ? await updateWatchConfiguration(forceRebuild: true) : false
+        guard workspaceGeneration == generation else { return }
+        if fullRescan || rootMoved {
             await refreshCurrent()
         } else if !pendingExternalPaths.isEmpty {
             let changedPaths = Array(pendingExternalPaths)
@@ -1108,21 +1145,30 @@ package final class WorkspaceFeatureModel: ObservableObject {
             scheduleExternalRefresh(paths: paths)
             return
         }
+        guard let root = canonicalRootPath else { return }
+        let prefix = root == "/" ? "/" : root + "/"
         var seenURLs: Set<URL> = []
-        let changedURLs = paths
-            .map { URL(fileURLWithPath: $0).standardizedFileURL }
-            .filter { isWorkspaceURL($0) && seenURLs.insert($0).inserted }
-            .sorted { $0.path < $1.path }
+        let changes = paths.compactMap { path -> (url: URL, physicalPath: String)? in
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard seenURLs.insert(url).inserted else { return nil }
+            let physicalPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard physicalPath == root || physicalPath.hasPrefix(prefix) else { return nil }
+            return (url, physicalPath)
+        }.sorted { $0.url.path < $1.url.path }
+        let changedURLs = changes.map(\.url)
         let conflictDetected = processExternalChanges?(changedURLs) ?? false
         if conflictDetected { notify?("External edits conflict with unsaved changes") }
 
-        let knownPaths = Set(projectFiles.map { $0.standardizedFileURL.path })
+        var addedJava = false
+        var removedJava = Set<String>()
         var fileChanges: [WorkspaceFileChange] = []
         fileChanges.reserveCapacity(changedURLs.count)
         var requiresWorkspaceSnapshot = false
-        for url in changedURLs {
-            let wasKnown = knownPaths.contains(url.path)
+        for (url, physicalPath) in changes {
+            let wasKnown = projectFilePathSet.contains(physicalPath)
+            let java = url.pathExtension.lowercased() == "java"
             if fileOperations.fileExists(at: url) {
+                if java && !wasKnown && !fileOperations.isDirectory(at: url) { addedJava = true }
                 fileChanges.append(WorkspaceFileChange(
                     fileURL: url,
                     kind: wasKnown ? .changed : .created
@@ -1133,9 +1179,17 @@ package final class WorkspaceFeatureModel: ObservableObject {
                     }
                 }
             } else if wasKnown {
+                if java { removedJava.insert(physicalPath) }
                 fileChanges.append(WorkspaceFileChange(fileURL: url, kind: .deleted))
                 requiresWorkspaceSnapshot = true
+            } else if treeURLsByPath[physicalPath] != nil {
+                // A directory removal can be reported without individual descendant events.
+                requiresWorkspaceSnapshot = true
             }
+        }
+        if addedJava { hasJavaSourceFiles = true }
+        else if !removedJava.isEmpty {
+            hasJavaSourceFiles = projectFilePathSet.contains { !removedJava.contains($0) && $0.lowercased().hasSuffix(".java") }
         }
         if !fileChanges.isEmpty {
             notifyWorkspaceFileChanges?(fileChanges)
@@ -1179,8 +1233,9 @@ package final class WorkspaceFeatureModel: ObservableObject {
     }
 
     private func isWorkspaceURL(_ url: URL) -> Bool {
-        guard let workspaceURL else { return false }
-        return urlContains(workspaceURL, child: url)
+        guard let root = canonicalRootPath, url.isFileURL else { return false }
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
     }
 
     private func urlContains(_ parent: URL, child: URL) -> Bool {
@@ -1190,7 +1245,16 @@ package final class WorkspaceFeatureModel: ObservableObject {
     }
 
     private func removeProjectItemFromSnapshot(_ targetURL: URL) {
-        projectFiles.removeAll { urlContains(targetURL, child: $0) }
+        let target = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = target + "/"
+        let row = treeURLsByPath[target]?.path ?? targetURL.path
+        let rowPrefix = row + "/"
+        projectFilePathSet = projectFilePathSet.filter { $0 != target && !$0.hasPrefix(prefix) }
+        treeURLsByPath = treeURLsByPath.filter { path, value in
+            path != target && !path.hasPrefix(prefix) && value.path != row && !value.path.hasPrefix(rowPrefix)
+        }
+        projectFiles.removeAll { $0.path == row || $0.path.hasPrefix(rowPrefix) }
+        hasJavaSourceFiles = projectFiles.contains { $0.pathExtension.lowercased() == "java" }
         rootNode = rootNode.flatMap { removingProjectItem(targetURL, from: $0) }
     }
 
@@ -1202,7 +1266,8 @@ package final class WorkspaceFeatureModel: ObservableObject {
             isDirectory: node.isDirectory,
             children: children.compactMap { removingProjectItem(targetURL, from: $0) },
             collapsedAncestorPaths: node.collapsedAncestorPaths,
-            isInsideSourceRoot: node.isInsideSourceRoot
+            isInsideSourceRoot: node.isInsideSourceRoot,
+            canonicalPath: node.canonicalPath
         )
     }
 

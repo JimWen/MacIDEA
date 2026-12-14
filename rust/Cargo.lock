@@ -1882,6 +1882,7 @@ dependencies = [
  "bincode",
  "comrak",
  "flate2",
+ "html5ever",
  "ignore",
  "imara-diff",
  "jsonc-parser",

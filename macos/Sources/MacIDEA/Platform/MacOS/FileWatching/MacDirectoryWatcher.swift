@@ -5,16 +5,20 @@ final class MacDirectoryWatcher: DirectoryChangeSource, @unchecked Sendable {
     private final class CallbackContext {
         weak var watcher: MacDirectoryWatcher?
 
-        init(watcher: MacDirectoryWatcher) {
+        let generation: OwnedFSEventStreamBox.Generation
+
+        init(watcher: MacDirectoryWatcher, generation: OwnedFSEventStreamBox.Generation) {
+            self.generation = generation
             self.watcher = watcher
         }
     }
 
     private let configuration: DirectoryWatchConfiguration
     private let visibilityRules: FileVisibilityRules
-    private let queue = DispatchQueue(label: "app.macidea.file-events", qos: .utility)
+    private let box = OwnedFSEventStreamBox(label: "app.macidea.file-events")
+    private let lock = NSLock()
+    private var currentGeneration: OwnedFSEventStreamBox.Generation?
     private let onChange: @Sendable (DirectoryChangeBatch) -> Void
-    private var stream: FSEventStreamRef?
 
     init(
         configuration: DirectoryWatchConfiguration,
@@ -27,8 +31,23 @@ final class MacDirectoryWatcher: DirectoryChangeSource, @unchecked Sendable {
     }
 
     func start() {
-        stop()
-        let callbackContext = CallbackContext(watcher: self)
+        // Registration runs on the stream queue. Cover changes made after start()
+        // returns but before FSEventStreamStart has installed the new subscription.
+        let cursor = FSEventsGetCurrentEventId()
+        lock.withLock {
+            currentGeneration?.cancel()
+            let generation = OwnedFSEventStreamBox.Generation()
+            currentGeneration = generation
+            box.queue.async { [weak self, box] in
+                box.stopAndRelease()
+                guard !generation.isCancelled else { return }
+                self?.startStream(generation: generation, since: cursor)
+            }
+        }
+    }
+
+    private func startStream(generation: OwnedFSEventStreamBox.Generation, since cursor: FSEventStreamEventId) {
+        let callbackContext = CallbackContext(watcher: self, generation: generation)
         var context = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(callbackContext).toOpaque(),
@@ -57,7 +76,7 @@ final class MacDirectoryWatcher: DirectoryChangeSource, @unchecked Sendable {
                 eventFlags: flags
             )
             guard !batch.isEmpty else { return }
-            watcher.onChange(batch)
+            callbackContext.generation.deliver { [onChange = watcher.onChange] in onChange(batch) }
         }
 
         let flags = UInt32(
@@ -65,26 +84,30 @@ final class MacDirectoryWatcher: DirectoryChangeSource, @unchecked Sendable {
                 kFSEventStreamCreateFlagFileEvents |
                 kFSEventStreamCreateFlagWatchRoot
         )
-        stream = FSEventStreamCreate(
+        let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
             callback,
             &context,
             configuration.physicalRoots.map(\.path) as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            cursor == 0 ? FSEventStreamEventId(kFSEventStreamEventIdSinceNow) : cursor,
             0.25,
             flags
         )
         guard let stream else { return }
-        FSEventStreamSetDispatchQueue(stream, queue)
-        FSEventStreamStart(stream)
+        box.start(stream)
     }
 
     func stop() {
-        guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
-        self.stream = nil
+        lock.withLock {
+            currentGeneration?.cancel()
+            currentGeneration = nil
+            box.queue.async { [box] in box.stopAndRelease() }
+        }
+    }
+
+    func stopAndDrain() async {
+        stop()
+        await box.drain()
     }
 
     func classify(
@@ -127,7 +150,8 @@ final class MacDirectoryWatcher: DirectoryChangeSource, @unchecked Sendable {
         guard !batch.requiresFullRescan else { return batch }
 
         var workspacePaths = Set<String>()
-        for path in paths {
+        for (path, flags) in zip(paths, eventFlags) {
+            guard flags & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) == 0 else { continue }
             let url = URL(fileURLWithPath: path).standardizedFileURL
             if configuration.isGitContextPointer(url) {
                 batch.gitStateMayHaveChanged = true

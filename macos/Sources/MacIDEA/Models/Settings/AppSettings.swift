@@ -4,6 +4,32 @@ import MacIDEACoreContracts
 import MacIDEAGitModule
 import MacIDEATerminalModule
 
+enum MarkdownPreviewWidthMode: String, Codable, CaseIterable, Sendable {
+    case wide, narrow
+
+    var title: String { self == .wide ? "Wide" : "Narrow" }
+}
+
+/// Only the controls and web views that use this preference observe its changes.
+@MainActor
+final class MarkdownPreviewWidthPreference: ObservableObject {
+    @Published private(set) var mode: MarkdownPreviewWidthMode
+    private let persist: (MarkdownPreviewWidthMode) -> Void
+
+    init(mode: MarkdownPreviewWidthMode, persist: @escaping (MarkdownPreviewWidthMode) -> Void) {
+        self.mode = mode
+        self.persist = persist
+    }
+
+    func select(_ next: MarkdownPreviewWidthMode) {
+        guard next != mode else { return }
+        mode = next
+        persist(next)
+    }
+
+    func toggle() { select(mode == .wide ? .narrow : .wide) }
+}
+
 @MainActor
 final class AppSettings: ObservableObject {
     private enum Key {
@@ -24,6 +50,7 @@ final class AppSettings: ObservableObject {
         static let editorFontFamily = "settings.editorFontFamily"
         static let editorLineHeightMultiple = "settings.editorLineHeightMultiple"
         static let editorFontLigatures = "settings.editorFontLigatures"
+        static let markdownPreviewWidthMode = "settings.markdownPreviewWidthMode"
         static let editorSoftWrap = "settings.editorSoftWrap"
         static let editorShowLineNumbers = "settings.editorShowLineNumbers"
         static let editorShowGutterIcons = "settings.editorShowGutterIcons"
@@ -247,6 +274,12 @@ final class AppSettings: ObservableObject {
     }
     /// 主编辑器软换行开关。默认关闭，与 IDEA 代码编辑器一致；
     /// 折行布局对超大文件有行数阈值兜底，见 `MacIDEATextViewportLayout`。
+    let markdownPreviewWidth: MarkdownPreviewWidthPreference
+    var markdownPreviewWidthMode: MarkdownPreviewWidthMode {
+        get { markdownPreviewWidth.mode }
+        set { markdownPreviewWidth.select(newValue) }
+    }
+
     @Published var editorSoftWrapEnabled: Bool {
         didSet { defaults.set(editorSoftWrapEnabled, forKey: Key.editorSoftWrap) }
     }
@@ -535,6 +568,9 @@ final class AppSettings: ObservableObject {
         let savedLineHeight = defaults.object(forKey: Key.editorLineHeightMultiple) as? Double ?? 1.2
         editorLineHeightMultiple = min(max((savedLineHeight * 10).rounded() / 10, 1.0), 2.0)
         editorFontLigatures = defaults.object(forKey: Key.editorFontLigatures) as? Bool ?? false
+        markdownPreviewWidth = MarkdownPreviewWidthPreference(
+            mode: store.string(forKey: Key.markdownPreviewWidthMode).flatMap(MarkdownPreviewWidthMode.init(rawValue:)) ?? .wide
+        ) { store.set($0.rawValue, forKey: Key.markdownPreviewWidthMode) }
         editorSoftWrapEnabled = defaults.object(forKey: Key.editorSoftWrap) as? Bool ?? false
         editorShowLineNumbers = defaults.object(forKey: Key.editorShowLineNumbers) as? Bool ?? true
         editorShowGutterIcons = defaults.object(forKey: Key.editorShowGutterIcons) as? Bool ?? true
@@ -844,6 +880,7 @@ final class AppSettings: ObservableObject {
         editorFontFamily = nil
         editorLineHeightMultiple = 1.2
         editorFontLigatures = false
+        markdownPreviewWidthMode = .wide
         editorSoftWrapEnabled = false
         editorShowLineNumbers = true
         editorShowGutterIcons = true

@@ -133,7 +133,7 @@ enum SyntaxHighlighter {
     ) {
         let fullRange = NSRange(location: 0, length: storage.length)
         guard fullRange.length > 0 else { return }
-        let target = targetRange(for: range, in: storage.string as NSString, limit: fullRange)
+        let target = targetRange(for: range, in: storage.mutableString, limit: fullRange)
         applyExact(
             to: storage,
             font: font,
@@ -150,7 +150,8 @@ enum SyntaxHighlighter {
         fileName: String? = nil,
         fileExtension: String,
         isDark: Bool,
-        range target: NSRange
+        range target: NSRange,
+        indexedColors: ((SyntaxHighlightingPalette) -> Void)? = nil
     ) {
         guard target.length > 0 else { return }
         let basePalette = CodeEditorPalette(
@@ -178,6 +179,13 @@ enum SyntaxHighlighter {
 
         if LanguageSyntaxProfileRegistry.shared.isFileDisabled(fileName: fileName, fileExtension: fileExtension)
             || (format.map { LanguageSyntaxProfileRegistry.shared.isLanguageDisabled($0.id) } ?? false) {
+            storage.endEditing()
+            return
+        }
+
+        if let indexedColors {
+            indexedColors(palette)
+            applySchemeFontTraits(palette: palette, baseFont: font, to: storage, range: target)
             storage.endEditing()
             return
         }

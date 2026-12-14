@@ -10,7 +10,6 @@ struct StandaloneEditorView: View {
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.controlActiveState) private var controlActiveState
     @State private var documentPreviewModes: [UUID: DocumentPreviewMode] = [:]
-    @State private var markdownScrollPositions: [UUID: MarkdownScrollPosition] = [:]
     @State private var dismissedLargeFileBannerIDs: Set<UUID> = []
     @State private var editorViewportStore = EditorViewportStore()
 
@@ -42,12 +41,10 @@ struct StandaloneEditorView: View {
         .onChange(of: model.activeDocumentID) { activeID in
             if let activeID {
                 documentPreviewModes = documentPreviewModes.filter { $0.key == activeID }
-                markdownScrollPositions = markdownScrollPositions.filter { $0.key == activeID }
                 dismissedLargeFileBannerIDs = dismissedLargeFileBannerIDs.filter { $0 == activeID }
                 editorViewportStore.retain(documentIDs: [activeID])
             } else {
                 documentPreviewModes.removeAll()
-                markdownScrollPositions.removeAll()
                 dismissedLargeFileBannerIDs.removeAll()
                 editorViewportStore.retain(documentIDs: [])
             }
@@ -109,13 +106,6 @@ struct StandaloneEditorView: View {
         documentPreviewModes[document.id] = mode
     }
 
-    private func markdownScrollPosition(for document: EditorDocument) -> Binding<MarkdownScrollPosition> {
-        Binding(
-            get: { markdownScrollPositions[document.id] ?? MarkdownScrollPosition() },
-            set: { markdownScrollPositions[document.id] = $0 }
-        )
-    }
-
     // MARK: - Top Tab Bar (Parity with EditorAreaView.editorTabs)
 
     private var standaloneTabBar: some View {
@@ -136,6 +126,7 @@ struct StandaloneEditorView: View {
             }
 
             if let document = model.activeDocument, activePreviewKind != nil {
+                if activePreviewKind == .markdown, previewMode(for: document) != .editor { MarkdownPreviewWidthToggle(preference: settings.markdownPreviewWidth) }
                 DocumentPreviewModePicker(
                     selectedMode: previewMode(for: document),
                     onSelect: { setPreviewMode($0, for: document) }
@@ -429,76 +420,28 @@ struct StandaloneEditorView: View {
                 lineCount: lineCount
             )
             .id(document.id)
-        } else if let kind = EditorDocumentPreviewCapability.previewKind(
-            for: document.url,
-            isWebPreviewEnabled: model.isWebPreviewEnabled
-        ) {
-            let mode = previewMode(for: document)
-            switch kind {
-            case .svg:
-                switch mode {
-                case .editor:
-                    editor(document)
-                case .split:
-                    SVGEditorSplitView(
-                        editor: editor(document),
-                        document: document,
-                        onClosePreview: { setPreviewMode(.editor, for: document) }
-                    )
-                case .preview:
-                    SVGPreviewView(
-                        document: document,
-                        onClosePreview: { setPreviewMode(.editor, for: document) }
-                    )
-                }
-            case .markdown:
-                switch mode {
-                case .editor:
-                    editor(document)
-                case .split:
-                    let scrollPosition = markdownScrollPosition(for: document)
-                    SourcePreviewSplitView(
-                        editor: editor(document, markdownScrollPosition: scrollPosition),
-                        preview: MarkdownPreviewView(
-                            document: document,
-                            scrollPosition: scrollPosition
-                        )
-                    )
-                case .preview:
-                    MarkdownPreviewView(document: document)
-                }
-            case .html:
-                switch mode {
-                case .editor:
-                    editor(document)
-                case .split:
-                    SourcePreviewSplitView(
-                        editor: editor(document),
-                        preview: HTMLPreviewView(
-                            document: document,
-                            onClosePreview: { setPreviewMode(.editor, for: document) }
-                        )
-                    )
-                case .preview:
-                    HTMLPreviewView(
-                        document: document,
-                        onClosePreview: { setPreviewMode(.editor, for: document) }
-                    )
-                }
-            }
         } else {
-            editor(document)
+            DocumentPreviewPanes(
+                document: document,
+                kind: activePreviewKind,
+                mode: previewMode(for: document),
+                closePreview: { setPreviewMode(.editor, for: document) }
+            ) { channel, showsEditor in
+                editor(document, channel: channel, showsEditor: showsEditor)
+            }
         }
     }
 
     private func editor(
         _ document: EditorDocument,
-        markdownScrollPosition: Binding<MarkdownScrollPosition>? = nil
+        channel: MarkdownPreviewScrollChannel?,
+        showsEditor: Bool
     ) -> some View {
         CodeEditorView(
             document: document,
-            shouldFocus: true,
-            markdownScrollPosition: markdownScrollPosition,
+            shouldFocus: showsEditor,
+            isActiveInPane: showsEditor,
+            markdownScrollPosition: channel,
             viewportStore: editorViewportStore
         )
         .id(document.id)

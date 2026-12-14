@@ -485,32 +485,9 @@ struct ProjectTreeRevealRequest: Equatable {
     let isDirectory: Bool
 }
 
-enum ProjectTreeLocator {
-    static func matchingURL(for url: URL, among projectFiles: [URL]) -> URL? {
-        let standardizedPath = url.standardizedFileURL.path
-        return projectFiles.first(where: {
-            $0.standardizedFileURL.path == standardizedPath
-        })
-    }
+typealias ProjectTreeLocator = MacIDEACoreContracts.ProjectTreeLocator
 
-    static func matchingURL(for url: URL, in node: FileNode) -> URL? {
-        let standardizedPath = url.standardizedFileURL.path
-        if node.url.standardizedFileURL.path == standardizedPath {
-            return node.url
-        }
-        if node.collapsedAncestorPaths.contains(where: {
-            URL(fileURLWithPath: $0).standardizedFileURL.path == standardizedPath
-        }) {
-            return node.url
-        }
-        for child in node.children ?? [] {
-            if let match = matchingURL(for: url, in: child) {
-                return match
-            }
-        }
-        return nil
-    }
-
+extension ProjectTreeLocator {
     static func expandedDirectoryPaths(
         for itemURL: URL,
         rootURL: URL,

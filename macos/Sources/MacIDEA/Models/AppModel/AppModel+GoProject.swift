@@ -8,11 +8,8 @@ extension AppModel {
     /// Recognition reads the applied inventory; missing tools remain a visible
     /// error inside Go Tools instead of making the entry disappear.
     var isGoAvailable: Bool {
-        // The contribution lookup is a small in-memory list, so it is asked
-        // first and keeps the manifest scan off the path entirely for projects
-        // that never loaded Go support.
-        rightSidebarContributions.contains { $0.id == "language.go.projecttools" }
-            && !goManifestURLs.isEmpty
+        services.moduleRuntime.offersContribution("language.go.projecttools", at: .rightSidebar)
+            && workspaceFeature.appliedSnapshot?.hasGoManifest == true
     }
 
     /// Resolves a metadata location to a project file URL. Only the workspace

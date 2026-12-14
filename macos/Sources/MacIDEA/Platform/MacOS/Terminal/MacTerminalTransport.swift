@@ -392,7 +392,6 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
     var onVirtualEnvironmentState: ((TerminalVirtualEnvironmentState) -> Void)?
 
     private var selectedShellPath: String?
-    private let stoppedChildProcessReaper = MacStoppedChildProcessReaper()
     private var processSession: MacTerminalProcessSession?
     private var connection: MacTerminalProcessConnection?
     private var preparationID: UUID?
@@ -924,17 +923,16 @@ final class MacTerminalTransport: NSObject, TerminalTransport, @preconcurrency T
         cancelActivationTimeout?(); cancelActivationTimeout = nil
         view.cancelMouseInteraction()
         guard let connection else { return }
-        let processID = connection.process.shellPid
         let ownedSession = processSession
         self.connection = nil
         processSession = nil
         connection.invalidate()
         if let ownedSession {
             ownedSession.terminate { connection.process.terminate() }
-        } else if connection.process.running {
+        } else {
+            // SwiftTerm owns the only waitpid, including after PTY EOF.
             connection.process.terminate()
         }
-        if processID > 0 { stoppedChildProcessReaper.reapWhenExited(processID) }
     }
 
     func sizeChanged(source: SwiftTerm.TerminalView, newCols: Int, newRows: Int) {

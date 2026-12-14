@@ -8,6 +8,44 @@ import Testing
 @MainActor
 struct ProjectCommandStateTests {
     @Test
+    func liveModelAndScheduledMenuAgreeAfterDocumentAndFindChanges() async {
+        let store = TerminalConfigurationTestStore()
+        let settings = AppSettings(store: store)
+        let scheduler = ManualCommandScheduler()
+        let services = MacServiceContainer(store: store, settings: settings, moduleLaunchMode: .safeMode,
+                                           commandProjectionScheduler: scheduler).services
+        let app = AppModel(settings: settings, services: services)
+        let feature = app.commandStateFeature
+        func verifyProjection() {
+            scheduler.drain()
+            let menu = app.projectCommandState()
+            #expect(feature.state == menu)
+            for command in ProjectMenuCommand.allCases {
+                #expect(app.isProjectCommandEnabled(command) == menu.enabled.contains(command))
+                if let id = command.shortcutID {
+                    #expect(app.canPerformShortcutCommand(id: id) == menu.enabled.contains(command))
+                }
+            }
+        }
+        verifyProjection()
+        let document = EditorDocument(url: URL(string: "fixture://document/example.txt")!, text: "a", modificationDate: nil)
+        app.documentFeature.attachDocumentForTesting(document)
+        verifyProjection()
+        #expect(feature.state.enabled.contains(.save))
+        #expect(!feature.state.enabled.contains(.saveAll))
+        document.text = "b"
+        app.editorChrome.setFindBarVisible(true)
+        app.editorChrome.updateFindState(currentIndex: 1, count: 2)
+        verifyProjection()
+        #expect(feature.state.enabled.isSuperset(of: [.saveAll, .findNext]))
+        document.updateFileSystemWritable(false)
+        app.editorChrome.updateFindState(currentIndex: 0, count: 0)
+        verifyProjection()
+        #expect(feature.state.enabled.isDisjoint(with: [.saveAll, .save, .findNext]))
+        await app.shutdownProjectSession()
+    }
+
+    @Test
     func samplesAfterWillChangeAndCoalescesUnrelatedEvents() {
         let scheduler = ManualCommandScheduler()
         let source = ObservableObjectPublisher()

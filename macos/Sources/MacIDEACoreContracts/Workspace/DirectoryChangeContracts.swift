@@ -115,4 +115,9 @@ package struct WorkspaceFileChange: Equatable, Sendable {
 package protocol DirectoryChangeSource: AnyObject, Sendable {
     func start()
     func stop()
+    func stopAndDrain() async
+}
+
+package extension DirectoryChangeSource {
+    func stopAndDrain() async { stop() }
 }

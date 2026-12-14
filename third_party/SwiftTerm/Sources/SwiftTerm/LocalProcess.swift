@@ -63,11 +63,18 @@ public protocol LocalProcessDelegate: AnyObject {
 public class LocalProcess {
     let readSize = 128*1024
     
-    /* The file descriptor used to communicate with the child process */
-    public private(set) var childfd: Int32 = -1
+    // The reader can deliver EOF concurrently with a stop or relaunch.
+    private let ptyLock = NSLock()
+    private var descriptor: Int32 = -1
+    private var isRunning = false
+    public var childfd: Int32 { ptyLock.withLock { descriptor } }
     
     /* The PID of our subprocess */
+#if os(macOS)
+    public var shellPid: pid_t { reapToken?.pid ?? 0 }
+#else
     public private(set) var shellPid: pid_t = 0
+#endif
     var debugIO = false
     
     /* number of sent requests */
@@ -84,7 +91,7 @@ public class LocalProcess {
     // chunky.
     var readQueue: DispatchQueue
     
-    var io: DispatchIO?
+    private var io: DispatchIO?
 
     private let usesMainQueue: Bool
     private let pendingChunkFlushThreshold = 32
@@ -154,9 +161,15 @@ public class LocalProcess {
 
     // Re-arm the PTY read loop after a backpressure pause.
     private func resumePtyRead() {
-        guard running, let io else { return }
-        io.read(offset: 0, length: readSize, queue: readQueue) { [weak self] done, data, errno in
-            self?.childProcessRead(done: done, data: data, errno: errno)
+        if let channel = ptyLock.withLock({ isRunning ? io : nil }) {
+            readPTY(channel)
+        }
+    }
+
+    private func readPTY(_ channel: DispatchIO) {
+        channel.read(offset: 0, length: readSize, queue: readQueue) { [weak self, weak channel] done, data, _ in
+            guard let self, let channel else { return }
+            self.childProcessRead(from: channel, done: done, data: data)
         }
     }
 
@@ -266,26 +279,33 @@ public class LocalProcess {
     }
     #endif
 
-    func childStopped(cancelProcessMonitor: Bool = true) {
-        running = false
+    private func childStopped() {
+        ptyLock.withLock { isRunning = false }
 #if os(macOS)
-        if cancelProcessMonitor {
-            childMonitor?.cancel()
-            childMonitor = nil
-        }
+        childMonitor?.cancel()
+        childMonitor = nil
+        reapToken = nil
 #endif
     }
 
     /* Total number of bytes read */
     var totalRead = 0
-    func childProcessRead (done: Bool, data: DispatchData?, errno: Int32) {
+    private func childProcessRead(from channel: DispatchIO, done: Bool, data: DispatchData?) {
+        // Close only the matching PTY. Its process monitor still owns the
+        // eventual exit status, even when the reader reaches EOF first.
+        let current = ptyLock.withLock {
+            guard io === channel else { return false }
+            if data?.count == 0 {
+                descriptor = -1
+                isRunning = false
+                return false
+            }
+            return true
+        }
+        guard current else { return }
         guard let data else {
             // Re-schedule the read on transient errors to keep the chain alive
-            if !done, running {
-                io?.read(offset: 0, length: readSize, queue: readQueue) { [weak self] done, data, errno in
-                    self?.childProcessRead(done: done, data: data, errno: errno)
-                }
-            }
+            if !done, running { readPTY(channel) }
             return
         }
         if debugIO {
@@ -293,16 +313,6 @@ public class LocalProcess {
             print ("[READ] count=\(data.count) received from host total=\(totalRead)")
         }
         
-        if data.count == 0 {
-            childfd = -1
-            if running {
-                // Keep process monitor alive so the exit event can still deliver
-                // processTerminated to clients when PTY EOF arrives first.
-                childStopped(cancelProcessMonitor: false)
-                // delegate.processTerminated (self, exitCode: nil)
-            }
-            return
-        }
         var b: [UInt8] = Array.init(repeating: 0, count: data.count)
         b.withUnsafeMutableBufferPointer({ ptr in
             let _ = data.copyBytes(to: ptr)
@@ -335,43 +345,103 @@ public class LocalProcess {
                 self.delegate?.dataReceived(slice: b[...])
             }
         }
-        if done && keepReading {
-            io?.read(offset: 0, length: readSize, queue: readQueue) { [weak self] done, data, errno in
-                self?.childProcessRead(done: done, data: data, errno: errno)
-            }
-        }
+        if done && keepReading { readPTY(channel) }
     }
 
 #if os(macOS)
-    var childMonitor: DispatchSourceProcess?
+    private var childMonitor: DispatchSourceProcess?
+    private var reapToken: ProcessReapToken?
+
+    // Exit delivery can be delayed past EOF, restart, or explicit stop. Only
+    // the winner may signal or wait, even if the OS later reuses the PID.
+    private final class ProcessReapToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var unclaimedPID: pid_t
+
+        init(_ pid: pid_t) { unclaimedPID = pid }
+
+        var pid: pid_t { lock.withLock { unclaimedPID } }
+
+        private func claim() -> pid_t? {
+            lock.withLock {
+                guard unclaimedPID > 0 else { return nil }
+                defer { unclaimedPID = 0 }
+                return unclaimedPID
+            }
+        }
+
+        func exited(completion: @escaping (Int32?) -> Void) {
+            guard let pid = claim() else { return }
+            DispatchQueue.global(qos: .utility).async {
+                completion(Self.waitForExit(pid))
+            }
+        }
+
+        func detach(terminate: Bool) {
+            guard let pid = claim() else { return }
+            if terminate { kill(pid, SIGTERM) }
+            // The original delivery queue may never run again. Keep a worker
+            // source alive until exit without tying up a thread if TERM is ignored.
+            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit,
+                                                          queue: .global(qos: .utility))
+            source.setEventHandler {
+                source.cancel()
+                _ = Self.waitForExit(pid)
+            }
+            source.resume()
+        }
+
+        // Darwin can report exit before the status is waitable.
+        private static func waitForExit(_ pid: pid_t) -> Int32? {
+            var status: Int32 = 0
+            var result: pid_t
+            repeat {
+                result = waitpid(pid, &status, 0)
+            } while result < 0 && errno == EINTR
+            return result == pid ? status : nil
+        }
+    }
 #endif
 
     deinit {
 #if os(macOS)
         childMonitor?.cancel()
-        childMonitor = nil
+        reapToken?.detach(terminate: false)
 #endif
         // With [weak self] in the read/write handlers, deinit can fire even
         // when the consumer never called terminate() explicitly. Close the
         // DispatchIO so its cleanup handler releases the file descriptor —
         // otherwise the FD (and the DispatchIO itself) would leak. We
         // intentionally don't send SIGTERM here; terminate() remains the
-        // explicit API for killing the shell. deinit only guarantees that
-        // our own I/O resources don't outlive us.
-        io?.close()
+        // explicit API for killing the shell.
+        io?.close(flags: .stop)
         io = nil
     }
 
-    func processTerminated ()
-    {
-        var n: Int32 = 0
-        waitpid (shellPid, &n, WNOHANG)
-        delegate?.processTerminated(self, exitCode: n)
-        childStopped()
+#if os(macOS)
+    private func monitorChild(_ pid: pid_t) {
+        let delivery = dispatchQueue
+        let token = ProcessReapToken(pid)
+        let monitor = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: delivery)
+        reapToken = token
+        childMonitor = monitor
+        monitor.setEventHandler { [weak self] in
+            monitor.cancel()
+            token.exited { [weak self] exitStatus in
+                delivery.async { [weak self] in
+                    guard let self, let current = self.childMonitor,
+                          current as AnyObject === monitor as AnyObject else { return }
+                    self.childStopped()
+                    self.delegate?.processTerminated(self, exitCode: exitStatus)
+                }
+            }
+        }
+        monitor.resume()
     }
+#endif
 
     /// Indicates if the child process is currently running
-    public private(set) var running: Bool = false
+    public var running: Bool { ptyLock.withLock { isRunning } }
     
     /**
      * Launches a child process inside a pseudo-terminal
@@ -385,6 +455,10 @@ public class LocalProcess {
         if running {
             return
         }
+#if os(macOS)
+        // PTY EOF can make this instance reusable before the shell exits.
+        if childMonitor != nil { terminate() }
+#endif
         
         #if false //canImport(Subprocess)
         startProcessWithSubprocess(executable: executable, args: args, environment: environment, execName: execName, currentDirectory: currentDirectory)
@@ -511,35 +585,26 @@ public class LocalProcess {
         }
 
         if let (shellPid, childfd) = PseudoTerminalHelpers.fork(andExec: executable, args: shellArgs, env: env, currentDirectory: currentDirectory, desiredWindowSize: &size) {
-#if os(macOS)
-            childMonitor = DispatchSource.makeProcessSource(identifier: shellPid, eventMask: .exit, queue: dispatchQueue)
-            if let cm = childMonitor {
-                if #available(macOS 10.12, *) {
-                    cm.activate()
-                } else {
-                    // Fallback on earlier versions
-                }
-                cm.setEventHandler(handler: { [weak self] in self?.processTerminated () })
-            }
-#endif
-            running = true
-            self.childfd = childfd
-            self.shellPid = shellPid
             // Capture FD value for cleanup handler to close it safely after DispatchIO is done
             let fdToClose = childfd
-            io = DispatchIO(type: .stream, fileDescriptor: childfd, queue: dispatchQueue, cleanupHandler: { _ in
+            let channel = DispatchIO(type: .stream, fileDescriptor: childfd, queue: dispatchQueue, cleanupHandler: { _ in
                 // Close file descriptor after DispatchIO has finished with it
                 // This prevents EV_VANISHED crash by ensuring proper cleanup order
                 close(fdToClose)
             })
-            guard let io else {
-                return
+            channel.setLimit(lowWater: 1)
+            channel.setLimit(highWater: readSize)
+            ptyLock.withLock {
+                io = channel
+                descriptor = childfd
+                isRunning = true
             }
-            io.setLimit(lowWater: 1)
-            io.setLimit(highWater: readSize)
-            io.read(offset: 0, length: readSize, queue: readQueue) { [weak self] done, data, errno in
-                self?.childProcessRead(done: done, data: data, errno: errno)
-            }
+#if os(macOS)
+            monitorChild(shellPid)
+#else
+            self.shellPid = shellPid
+#endif
+            readPTY(channel)
         }
     }
 
@@ -560,13 +625,21 @@ public class LocalProcess {
         // The cleanup handler ensures FDs are closed AFTER DispatchIO is done with them,
         // preventing "BUG IN CLIENT OF LIBDISPATCH: Unexpected EV_VANISHED" crash
         // This applies to both Subprocess and forkpty paths
-        io?.close()
-        io = nil
-        childfd = -1
+        let channel = ptyLock.withLock {
+            defer { io = nil }
+            descriptor = -1
+            isRunning = false
+            return io
+        }
+        channel?.close(flags: .stop)
 
+#if os(macOS)
+        reapToken?.detach(terminate: true)
+#else
         if shellPid != 0 {
             kill(shellPid, SIGTERM)
         }
+#endif
 
         childStopped()
     }

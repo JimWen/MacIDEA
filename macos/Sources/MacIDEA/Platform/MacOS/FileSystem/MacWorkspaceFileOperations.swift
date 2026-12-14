@@ -3,11 +3,16 @@ import Foundation
 struct MacWorkspaceFileOperations: WorkspaceFileOperations {
     private let encodingRuntime: EditorEncodingRuntime
 
-    init(encodingRuntime: EditorEncodingRuntime = .shared) {
+    typealias MakeObservation = @Sendable ([URL], @escaping @Sendable ([URL]) -> Void) -> any DocumentFileObservation
+    private let makeObservation: MakeObservation
+
+    init(encodingRuntime: EditorEncodingRuntime = .shared,
+         makeObservation: @escaping MakeObservation = { MacDocumentObservation(urls: $0, onChange: $1) }) {
         self.encodingRuntime = encodingRuntime
+        self.makeObservation = makeObservation
     }
     func observeDocuments(at urls: [URL], onChange: @escaping @Sendable ([URL]) -> Void) -> any DocumentFileObservation {
-        MacDocumentObservation(urls: urls, onChange: onChange)
+        makeObservation(urls, onChange)
     }
 
     func readDocumentTextAsync(from url: URL) async throws -> String? {

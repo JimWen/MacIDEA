@@ -26,6 +26,22 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
         let result: ActivationResultBox
     }
 
+    private var availableContributionIDs: [ModuleContributionPlacement: Set<String>] = [:]
+
+    private func indexAvailableContributions() {
+        var index: [ModuleContributionPlacement: Set<String>] = [:]
+        for entry in entries.values where entry.isEnabled {
+            for contribution in entry.factory.contributions {
+                index[contribution.placement, default: []].insert(contribution.id)
+            }
+        }
+        availableContributionIDs = index
+    }
+
+    public func offersContribution(_ id: String, at placement: ModuleContributionPlacement) -> Bool {
+        availableContributionIDs[placement]?.contains(id) == true
+    }
+
     private var entries: [ModuleID: Entry] = [:]
     private var activatingTasks: [ModuleID: InFlightActivation] = [:]
     private var capabilities: [ModuleCapabilityID: (provider: ModuleID, value: AnyObject)] = [:]
@@ -77,6 +93,11 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             state: isEnabled ? .inactive : .disabled,
             instance: nil
         )
+        if isEnabled {
+            for contribution in factory.contributions {
+                availableContributionIDs[contribution.placement, default: []].insert(contribution.id)
+            }
+        }
         publishStateChanged(id)
     }
 
@@ -339,6 +360,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             entry.isEnabled = true
             entry.state = .inactive
             entries[id] = entry
+            indexAvailableContributions()
             if entry.factory.manifest.activationPolicy == .eager {
                 _ = try await activate(id)
             }
@@ -356,6 +378,7 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
             stopped.isEnabled = false
             stopped.state = .disabled
             entries[id] = stopped
+            indexAvailableContributions()
         }
         configurationStore?.setEnabledState(enabled, for: id)
         publishStateChanged(id)
@@ -516,6 +539,15 @@ public final class ModuleRuntime: ModuleCapabilityResolver, ModuleEventPublishin
                   let lastActivity = entry.resources.lastActivityAt,
                   now.timeIntervalSince(lastActivity) >= interval else { continue }
             try? await sleep(id)
+        }
+    }
+
+    /// Menu validation reads only lifecycle flags and never materializes resource snapshots.
+    public func isCommandAvailable(for id: ModuleID) -> Bool {
+        guard let entry = entries[id], !entry.isQuarantined, !entry.isSuppressedBySafeMode else { return false }
+        switch entry.state {
+        case .disabled, .failed: return false
+        default: return true
         }
     }
 

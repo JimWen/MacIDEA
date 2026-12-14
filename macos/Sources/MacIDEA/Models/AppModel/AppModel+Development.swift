@@ -2375,8 +2375,7 @@ extension AppModel {
     }
 
     func supportsLanguageServerFeature(_ feature: LanguageServerFeatureSet) -> Bool {
-        guard let document = activeDocument else { return false }
-        return (languageToolingSessionsIfActive?.features(for: document.url).contains(feature) == true)
+        languageToolingFeature.activeCommandFeatures.contains(feature)
     }
 
     private func languageServerFeatureIsReady(

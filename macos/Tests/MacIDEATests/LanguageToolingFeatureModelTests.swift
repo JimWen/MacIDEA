@@ -1,10 +1,47 @@
 import Foundation
 import MacIDEACoreContracts
+import MacIDEALanguageIntelligenceModule
 import Testing
 @testable import MacIDEA
 
 @MainActor
 struct LanguageToolingFeatureModelTests {
+    @Test
+    func commandValidationOnlyProbesLocalProvidersWhenFileOrCatalogChanges() {
+        let source = FixedLanguageCatalogSource()
+        let provider = CompletionFeatureProvider(items: [])
+        let manager = LanguageToolingSessionManager(languageFeatureProviders: [provider])
+        let model = LanguageToolingFeatureModel(
+            catalogSource: source, catalogSnapshot: source.load(workspaceURL: nil),
+            preferences: FeatureLanguagePreferences(), sessionsProvider: { manager }
+        )
+        let document = EditorDocument(url: URL(fileURLWithPath: "/fixture/first.go"), text: "", modificationDate: nil)
+        model.selectCommandDocument(document)
+        let initialProbes = provider.supportQueries
+        #expect(initialProbes > 0)
+        for _ in 0..<64 {
+            #expect(model.activeCommandFeatures.contains(.completion))
+            #expect(!model.activeProviderOffersLanguageServer)
+        }
+        #expect(provider.supportQueries == initialProbes)
+        // An unregister for an absent, fixture-only pack advances the shared syntax
+        // revision without changing the user’s active profiles or file associations.
+        LanguageSyntaxProfileRegistry.shared.unregister(languageID: "test.command-projection.absent")
+        let syntaxProbes = provider.supportQueries
+        #expect(syntaxProbes > initialProbes)
+        #expect(model.activeCommandFeatures.contains(.completion))
+        #expect(provider.supportQueries == syntaxProbes)
+        model.updateSessionCatalog(.compatibilityFallback)
+        #expect(model.activeProviderOffersLanguageServer)
+        let catalogProbes = provider.supportQueries
+        #expect(catalogProbes > syntaxProbes)
+        document.relocate(to: URL(fileURLWithPath: "/fixture/second.unknown"))
+        #expect(!model.activeProviderOffersLanguageServer)
+        #expect(provider.supportQueries > catalogProbes)
+        model.selectCommandDocument(nil)
+        #expect(model.activeCommandFeatures.isEmpty)
+    }
+
     @Test
     func discoveryWaitRetriesWithoutReportingAMissingExecutable() {
         let source = FixedLanguageCatalogSource()

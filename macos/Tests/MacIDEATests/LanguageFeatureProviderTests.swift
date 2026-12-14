@@ -70,17 +70,19 @@ struct LanguageFeatureProviderTests {
 }
 
 @MainActor
-private final class CompletionFeatureProvider: LanguageFeatureProvider {
+final class CompletionFeatureProvider: LanguageFeatureProvider {
     let id = "test.remote"
     let priority: LanguageFeatureProviderPriority = .languageServer
     private let items: [LanguageServerCompletionItem]
+    private(set) var supportQueries = 0
 
     init(items: [LanguageServerCompletionItem]) {
         self.items = items
     }
 
     func supports(_ feature: LanguageFeature, in _: LanguageFeatureRequestContext) -> Bool {
-        feature == .completion
+        supportQueries += 1
+        return feature == .completion
     }
 
     func completions(

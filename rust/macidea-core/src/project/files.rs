@@ -174,7 +174,16 @@ pub fn snapshot(request: WorkspaceSnapshotRequest) -> Result<WorkspaceSnapshotRe
     let rules = VisibilityRules::new(request.hidden_directory_names, request.hidden_file_patterns);
     let mut files = Vec::new();
     let node = scan_node(&root, &root, &rules, &mut files)?;
-    Ok(WorkspaceSnapshotResponse { root: node, files })
+    let has_java_source_files = files.iter().any(|path| {
+        Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("java"))
+    });
+    Ok(WorkspaceSnapshotResponse {
+        root: node,
+        files,
+        has_java_source_files,
+    })
 }
 
 /// Searches visible file paths and current file contents using the shared index.

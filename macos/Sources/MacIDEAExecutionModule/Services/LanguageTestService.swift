@@ -72,6 +72,8 @@ package final class LanguageTestService: ObservableObject {
 
     package func discover(workspaceURL: URL, files: [URL]) {
         var discovered: [String: [LanguageTestItem]] = [:]
+        // All extension providers receive the same sorted inventory for this snapshot.
+        lazy var relativeFiles = relativeProjectPaths(files, workspaceURL: workspaceURL)
         let context = LanguageTestContext(
             workspaceURL: workspaceURL,
             projectFiles: files
@@ -85,10 +87,7 @@ package final class LanguageTestService: ObservableObject {
             if let provider = extensionProvider {
                 do {
                     items = try provider.discoverTests(for: LanguageTestExtensionDiscoveryRequest(
-                        relativeProjectFilePaths: relativeProjectPaths(
-                            context.projectFiles,
-                            workspaceURL: context.workspaceURL
-                        )
+                        relativeProjectFilePaths: relativeFiles
                     )).compactMap {
                         testItem(from: $0, providerID: descriptor.id, workspaceURL: context.workspaceURL)
                     }
@@ -102,7 +101,7 @@ package final class LanguageTestService: ObservableObject {
             }
             if !items.isEmpty { discovered[descriptor.id] = items }
         }
-        itemsByProviderID = discovered
+        if itemsByProviderID != discovered { itemsByProviderID = discovered }
     }
 
     package func replaceDiscoveredItems(
@@ -331,14 +330,22 @@ package final class LanguageTestService: ObservableObject {
     }
 
     private func relativeProjectPaths(_ files: [URL], workspaceURL: URL) -> [String] {
-        files.compactMap { relativePath($0, workspaceURL: workspaceURL) }.sorted()
+        let root = workspaceURL.standardizedFileURL.path
+        let prefix = root == "/" ? "/" : root + "/"
+        let prefixLength = prefix.count
+        return files.compactMap { url -> String? in
+            let path = url.standardizedFileURL.path
+            guard path.hasPrefix(prefix) else { return nil }
+            return String(path.dropFirst(prefixLength))
+        }.sorted()
     }
 
     private func relativePath(_ fileURL: URL, workspaceURL: URL) -> String? {
         let filePath = fileURL.standardizedFileURL.path
         let rootPath = workspaceURL.standardizedFileURL.path
-        guard filePath.hasPrefix(rootPath + "/") else { return nil }
-        return String(filePath.dropFirst(rootPath.count + 1))
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard filePath.hasPrefix(prefix) else { return nil }
+        return String(filePath.dropFirst(prefix.count))
     }
 
     private func testItem(

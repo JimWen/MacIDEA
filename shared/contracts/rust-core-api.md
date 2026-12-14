@@ -37,8 +37,14 @@ Every request has this shape:
 present. `timeoutMilliseconds` is optional; a positive value starts a
 cooperative deadline. `macidea_core_cancel` is thread-safe and returns `1` when
 the operation is active. Cancellation and deadlines are checked at command
-boundaries, workspace traversal points, and Git process waits. They return
+boundaries, workspace traversal points, Markdown formatting and sanitization checkpoints, and Git process waits. They return
 `cancelled` or `timed_out` in the standard error envelope.
+
+Cancellation arriving just before registration is retained for up to 30 seconds.
+Recently completed IDs suppress late cancellation for the same interval. Each
+cache holds up to 4,096 IDs. Native Markdown submissions use a fresh private ID
+for each task. A cancellation queued before submission still returns `0` from
+the C ABI because no active scope was signalled.
 
 Successful responses contain `ok: true` and `data`. Failed responses contain a
 stable error code and a user-facing message:
@@ -64,7 +70,7 @@ stable error code and a user-facing message:
 | `editor.foldRegions` | Compute deterministic multi-language editor fold regions (Go, Rust, Python, and generic brace languages) |
 | `editor.compute_diff` | Compute side-by-side Histogram diff rows, hunks, and multi-span UTF-16 intraline word change ranges |
 | `editor.compute_intraline_batch` | Compute multi-span UTF-16 intraline word change ranges for a batch of paired lines in one call |
-| `workspace.snapshot` | Enumerate visible workspace nodes and relative file paths |
+| `workspace.snapshot` | Enumerate visible workspace nodes and relative file paths. The additive boolean `hasJavaSourceFiles` covers the whole visible tree, including unopened directories |
 | `workspace.repositories` | Discover deterministic Git repository roots for an opened workspace |
 | `workspace.search` | Search visible file names and UTF-8 text files |
 | `workspace.searchEverywhere` | Search visible file names, Java types/methods, and UTF-8 text files |
@@ -72,6 +78,7 @@ stable error code and a user-facing message:
 | `file.read` | Read a UTF-8 file using a workspace-relative path |
 | `file.write` | Write a UTF-8 file using a workspace-relative path |
 | `document.lifecycle` | Reduce a shared document save, external-change, or conflict event without reading text or disk |
+| `markdown.render` | Render `source` to sanitized `html`. Fences above 4,096 bytes per line or the cumulative 256 KiB highlighting budget preserve escaped source text. The parser checks cancellation before and after parsing, the formatter during output, and the sanitizer between fragments of up to 256 KiB. An oversized non-code HTML block becomes escaped text in a `pre` element. |
 | `history.record` | Store a versioned text snapshot and metadata |
 | `history.entries` | List valid history entries for one file or a workspace |
 | `history.content` | Read a stored history snapshot by relative storage path |

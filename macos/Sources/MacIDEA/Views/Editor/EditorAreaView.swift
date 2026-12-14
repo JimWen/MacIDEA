@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 import MacIDEAGitModule
@@ -42,13 +43,47 @@ enum DocumentPreviewMode: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
+/// Tab order controls eviction. Only membership changes affect mounted editor views.
+@MainActor
+final class WarmEditorTabs: ObservableObject {
+    private static let maxWarmEditorPoolCount = 16
+    static let maxWarmEditorByteCount = 20 * 1024 * 1024
+    private static let maxWarmEditorTotalBytes = 128 * 1024 * 1024
+
+    @Published private(set) var members = Set<UUID>()
+    private var recency: [UUID] = []
+
+    func retain(_ openIDs: Set<UUID>) {
+        recency.removeAll { !openIDs.contains($0) }
+        publishMembership()
+    }
+
+    func record(_ document: EditorDocument?, lookup: (UUID) -> EditorDocument?) {
+        guard let document, !document.documentTier.isVirtualized,
+              document.text.utf8.count <= Self.maxWarmEditorByteCount else { return }
+        recency.removeAll { $0 == document.id }
+        recency.append(document.id)
+        if recency.count > Self.maxWarmEditorPoolCount { recency.removeFirst() }
+        var bytes = recency.reduce(0) { $0 + (lookup($1)?.text.utf8.count ?? 0) }
+        while bytes > Self.maxWarmEditorTotalBytes && recency.count > 1 {
+            bytes -= lookup(recency.removeFirst())?.text.utf8.count ?? 0
+        }
+        publishMembership()
+    }
+
+    private func publishMembership() {
+        let next = Set(recency)
+        if members != next { members = next }
+    }
+}
+
 struct EditorAreaView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
-    @State private var hoveredTabItem: EditorTabItem?
+    @State private var hoverTracking = EditorTabHoverTracking()
     @State private var tabDragState = EditorTabDragState.idle
     @State private var tabFrameStore = EditorTabFrameStore()
     @State private var tabDragStartFrames: [EditorTabItem: CGRect] = [:]
@@ -57,16 +92,11 @@ struct EditorAreaView: View {
     @State private var isTerminalTabBarDropTargeted = false
     @State private var splitDocumentID: UUID?
     @State private var documentPreviewModes: [UUID: DocumentPreviewMode] = [:]
-    @State private var markdownScrollPositions: [UUID: MarkdownScrollPosition] = [:]
     @State private var editorViewportStore = EditorViewportStore()
-    @State private var warmEditorDocumentIDs: [UUID] = []
+    @StateObject private var warmTabs = WarmEditorTabs()
     @State private var resolvedJavaDocumentIconKinds: [String: MacIDEAIconKind] = [:]
     @State private var isEmptyEditorDropTargeted = false
     @State private var dismissedLargeFileBannerIDs: Set<UUID> = []
-
-    private static let maxWarmEditorPoolCount = 16
-    private static let maxWarmEditorByteCount = 20 * 1024 * 1024
-    private static let maxWarmEditorTotalBytes = 128 * 1024 * 1024
 
     var body: some View {
         let _ = MacIDEASignpost.bodyEvaluated("EditorAreaView")
@@ -114,28 +144,27 @@ struct EditorAreaView: View {
             }
             let idSet = Set(ids)
             documentPreviewModes = documentPreviewModes.filter { idSet.contains($0.key) }
-            markdownScrollPositions = markdownScrollPositions.filter { idSet.contains($0.key) }
             dismissedLargeFileBannerIDs.formIntersection(idSet)
             let openPaths = Set(model.openDocuments.map { $0.url.standardizedFileURL.path })
             resolvedJavaDocumentIconKinds = resolvedJavaDocumentIconKinds.filter { openPaths.contains($0.key) }
-            warmEditorDocumentIDs.removeAll { !idSet.contains($0) }
+            warmTabs.retain(idSet)
             editorViewportStore.retain(documentIDs: idSet)
-            recordWarmEditorDocument(model.activeDocument)
+            warmTabs.record(model.activeDocument, lookup: model.documentFeature.document(withID:))
         }
         .onChange(of: model.activeDocumentID) { _ in
-            recordWarmEditorDocument(model.activeDocument)
+            warmTabs.record(model.activeDocument, lookup: model.documentFeature.document(withID:))
             if let doc = model.activeDocument {
                 model.recordRecentOpenedFile(doc.url)
             }
         }
         .onAppear {
-            recordWarmEditorDocument(model.activeDocument)
+            warmTabs.record(model.activeDocument, lookup: model.documentFeature.document(withID:))
             if let doc = model.activeDocument {
                 model.recordRecentOpenedFile(doc.url)
             }
         }
         .onChange(of: model.editorTabItems) { items in
-            if let hoveredTabItem, !items.contains(hoveredTabItem) { self.hoveredTabItem = nil }
+            if let hovered = hoverTracking.item, !items.contains(hovered) { hoverTracking.item = nil }
             isTerminalTabBarDropTargeted = false
             if let draggedItem = tabDragState.draggedItem,
                !items.contains(draggedItem) {
@@ -143,7 +172,7 @@ struct EditorAreaView: View {
             }
         }
         .onDisappear {
-            hoveredTabItem = nil
+            hoverTracking.item = nil
             isTerminalTabBarDropTargeted = false
             finishTabDrag()
         }
@@ -234,6 +263,7 @@ struct EditorAreaView: View {
                    isWebPreviewEnabled: model.isWebPreviewEnabled
                ) != nil,
                splitDocumentID == nil {
+                if isMarkdownFile(document), selectedDocumentPreviewMode != .editor { MarkdownPreviewWidthToggle(preference: settings.markdownPreviewWidth) }
                 documentPreviewModePicker
             }
         }
@@ -243,7 +273,7 @@ struct EditorAreaView: View {
         }
         .contentShape(Rectangle())
         .background {
-            EditorTabMiddleClickMonitor(hoveredItem: hoveredTabItem) { item in
+            EditorTabMiddleClickMonitor(hoverTracking: hoverTracking) { item in
                 closeEditorTab(item)
             }
         }
@@ -343,27 +373,27 @@ struct EditorAreaView: View {
             uniquingKeysWith: { first, _ in first }
         )
         ForEach(model.editorTabItems) { item in
-            switch item {
-            case .document(let documentID):
-                if let index = documentIndices[documentID] {
-                    editorTab(model.openDocuments[index], at: index)
-                        .id(item)
-                }
-            case .terminal(let sessionID):
-                if let session = sessionsByID[sessionID] {
-                    editorTerminalTab(session)
-                        .id(item)
-                }
-            case .media(let mediaID):
-                if let media = model.openMediaDocuments.first(where: { $0.id == mediaID }) {
-                    editorMediaTab(media)
-                        .id(item)
+            EditorTabHoverView(item: item, tracking: hoverTracking) { isHovered in
+                switch item {
+                case .document(let documentID):
+                    if let index = documentIndices[documentID] {
+                        editorTab(model.openDocuments[index], at: index, isHovered: isHovered)
+                    }
+                case .terminal(let sessionID):
+                    if let session = sessionsByID[sessionID] {
+                        editorTerminalTab(session, isHovered: isHovered)
+                    }
+                case .media(let mediaID):
+                    if let media = model.openMediaDocuments.first(where: { $0.id == mediaID }) {
+                        editorMediaTab(media, isHovered: isHovered)
+                    }
                 }
             }
+            .id(item)
         }
     }
 
-    private func editorTab(_ document: EditorDocument, at index: Int) -> some View {
+    private func editorTab(_ document: EditorDocument, at index: Int, isHovered: Bool) -> some View {
         let tabItem = EditorTabItem.document(document.id)
         let dropSide: EditorTabDropSide? = {
             if tabReorderTarget?.item == tabItem {
@@ -378,18 +408,15 @@ struct EditorAreaView: View {
 
         return ZStack(alignment: .leading) {
             if settings.editorTabLayoutMode == .multipleRows {
-                editorTabContent(document, dropSide: dropSide)
+                editorTabContent(document, isHovered: isHovered, dropSide: dropSide)
                     .frame(minWidth: EditorTabFlowLayout.minimumItemWidth, alignment: .leading)
             } else {
-                editorTabContent(document, dropSide: dropSide)
+                editorTabContent(document, isHovered: isHovered, dropSide: dropSide)
             }
         }
         .contentShape(Rectangle())
         .macideaContextMenu {
             editorTabContextMenu(for: document, at: index)
-        }
-        .onHover { isHovering in
-            updateHoveredTab(.document(document.id), isHovering: isHovering)
         }
         .background {
             GeometryReader { geometry in
@@ -480,7 +507,7 @@ struct EditorAreaView: View {
         .animation(tabAnimation, value: isDragged)
     }
 
-    private func editorMediaTab(_ media: MediaDocument) -> some View {
+    private func editorMediaTab(_ media: MediaDocument, isHovered: Bool) -> some View {
         let isActive = model.activeEditorTerminalSession == nil
             && model.activeMediaDocumentID == media.id
         let tabItem = EditorTabItem.media(media.id)
@@ -522,12 +549,9 @@ struct EditorAreaView: View {
             .foregroundStyle(MacIDEATheme.secondaryText)
             .help("Close")
             .accessibilityLabel("Close \(media.displayName)")
-            .opacity(isActive || hoveredTabItem == tabItem ? 1 : 0)
-            .allowsHitTesting(isActive || hoveredTabItem == tabItem)
+            .opacity(isActive || isHovered ? 1 : 0)
+            .allowsHitTesting(isActive || isHovered)
             .padding(.trailing, 8)
-        }
-        .onHover { isHovering in
-            updateHoveredTab(tabItem, isHovering: isHovering)
         }
         .background(
             isActive
@@ -557,7 +581,7 @@ struct EditorAreaView: View {
         .animation(tabAnimation, value: isDragged)
     }
 
-    private func editorTerminalTab(_ session: TerminalSession) -> some View {
+    private func editorTerminalTab(_ session: TerminalSession, isHovered: Bool) -> some View {
         let isActive = model.activeEditorTerminalSession?.id == session.id
         let tabItem = EditorTabItem.terminal(session.id)
         let isDragged = tabDragState.draggedItem == tabItem
@@ -616,8 +640,8 @@ struct EditorAreaView: View {
             .foregroundStyle(MacIDEATheme.secondaryText)
             .help("Close")
             .accessibilityLabel("Close \(model.terminalTitle(for: session))")
-            .opacity(isActive || hoveredTabItem == tabItem ? 1 : 0)
-            .allowsHitTesting(isActive || hoveredTabItem == tabItem)
+            .opacity(isActive || isHovered ? 1 : 0)
+            .allowsHitTesting(isActive || isHovered)
             .padding(.trailing, 8)
         }
         .background(
@@ -686,9 +710,6 @@ struct EditorAreaView: View {
         .background {
             editorTabFrameReader(for: tabItem)
         }
-        .onHover { isHovering in
-            updateHoveredTab(tabItem, isHovering: isHovering)
-        }
         .macideaContextMenu {
             [
                 .action("Interrupt", systemImage: "stop.fill", action: session.interrupt),
@@ -709,6 +730,7 @@ struct EditorAreaView: View {
 
     private func editorTabContent(
         _ document: EditorDocument,
+        isHovered: Bool,
         dropSide: EditorTabDropSide? = nil
     ) -> some View {
         let isActive = model.activeEditorTerminalSession == nil
@@ -733,8 +755,8 @@ struct EditorAreaView: View {
             .foregroundStyle(MacIDEATheme.secondaryText)
             .help("Close")
             .accessibilityLabel("Close \(document.displayName)")
-            .opacity(isActive || hoveredTabItem == .document(document.id) ? 1 : 0)
-            .allowsHitTesting(isActive || hoveredTabItem == .document(document.id))
+            .opacity(isActive || isHovered ? 1 : 0)
+            .allowsHitTesting(isActive || isHovered)
             .padding(.trailing, 8)
         }
         .background(
@@ -866,14 +888,6 @@ struct EditorAreaView: View {
         accessibilityReduceMotion
             ? nil
             : .interactiveSpring(response: 0.22, dampingFraction: 0.86, blendDuration: 0.10)
-    }
-
-    private func updateHoveredTab(_ item: EditorTabItem, isHovering: Bool) {
-        if isHovering {
-            hoveredTabItem = item
-        } else if hoveredTabItem == item {
-            hoveredTabItem = nil
-        }
     }
 
     private func closeEditorTab(_ item: EditorTabItem) {
@@ -1127,10 +1141,6 @@ struct EditorAreaView: View {
     private func selectDocumentPreviewMode(_ mode: DocumentPreviewMode) {
         guard let document = model.activeDocument else { return }
         documentPreviewModes[document.id] = mode
-    }
-
-    private func isSVGFile(_ document: EditorDocument) -> Bool {
-        EditorDocumentPreviewCapability.isSVGFile(document.url)
     }
 
     private func isHTMLFile(_ document: EditorDocument) -> Bool {
@@ -1391,23 +1401,7 @@ struct EditorAreaView: View {
             MediaViewerView(media: media)
                 .id(media.id)
         } else if let document = model.activeDocument {
-            if isSVGFile(document) {
-                switch documentPreviewModes[document.id] ?? .split {
-                case .editor:
-                    editorWithFindBar(document)
-                case .split:
-                    SVGEditorSplitView(
-                        editor: editorWithFindBar(document),
-                        document: document,
-                        onClosePreview: { documentPreviewModes[document.id] = .editor }
-                    )
-                case .preview:
-                    SVGPreviewView(
-                        document: document,
-                        onClosePreview: { documentPreviewModes[document.id] = .editor }
-                    )
-                }
-            } else if case let .virtualized(handle, byteCount, lineCount) = document.documentTier {
+            if case let .virtualized(handle, byteCount, lineCount) = document.documentTier {
                 VirtualizedCodeView(
                     document: document,
                     handle: handle,
@@ -1415,42 +1409,15 @@ struct EditorAreaView: View {
                     lineCount: lineCount
                 )
                 .id(document.id)
-            } else if isMarkdownFile(document) {
-                switch documentPreviewModes[document.id] ?? .editor {
-                case .editor:
-                    warmPooledCodeEditor(activeDocument: document)
-                case .split:
-                    let scrollPosition = markdownScrollPosition(for: document)
-                    SourcePreviewSplitView(
-                        editor: editorWithFindBar(document, markdownScrollPosition: scrollPosition),
-                        preview: MarkdownPreviewView(
-                            document: document,
-                            scrollPosition: scrollPosition
-                        )
-                    )
-                case .preview:
-                    MarkdownPreviewView(document: document)
-                }
-            } else if isHTMLFile(document) && model.isWebPreviewEnabled {
-                switch documentPreviewModes[document.id] ?? .editor {
-                case .editor:
-                    editorWithFindBar(document)
-                case .split:
-                    SourcePreviewSplitView(
-                        editor: editorWithFindBar(document),
-                        preview: HTMLPreviewView(
-                            document: document,
-                            onClosePreview: { documentPreviewModes[document.id] = .editor }
-                        )
-                    )
-                case .preview:
-                    HTMLPreviewView(
-                        document: document,
-                        onClosePreview: { documentPreviewModes[document.id] = .editor }
-                    )
-                }
             } else {
-                warmPooledCodeEditor(activeDocument: document)
+                DocumentPreviewPanes(
+                    document: document,
+                    kind: EditorDocumentPreviewCapability.previewKind(for: document.url, isWebPreviewEnabled: model.isWebPreviewEnabled),
+                    mode: selectedDocumentPreviewMode,
+                    closePreview: { documentPreviewModes[document.id] = .editor }
+                ) { channel, showsEditor in
+                    warmPooledCodeEditor(activeDocument: document, channel: channel, showsEditor: showsEditor)
+                }
             }
         } else {
             emptyState
@@ -1458,44 +1425,11 @@ struct EditorAreaView: View {
     }
 
     private func usesWarmPlainCodePool(_ document: EditorDocument) -> Bool {
-        if document.documentTier.isVirtualized {
-            return false
-        }
-        if isSVGFile(document) || isHTMLFile(document) {
-            return false
-        }
-        if isMarkdownFile(document) {
-            return (documentPreviewModes[document.id] ?? .editor) == .editor
-        }
-        return true
-    }
-
-    private func recordWarmEditorDocument(_ document: EditorDocument?) {
-        guard let document,
-              usesWarmPlainCodePool(document),
-              document.text.utf8.count <= Self.maxWarmEditorByteCount else {
-            return
-        }
-        warmEditorDocumentIDs.removeAll { $0 == document.id }
-        warmEditorDocumentIDs.append(document.id)
-        if warmEditorDocumentIDs.count > Self.maxWarmEditorPoolCount {
-            warmEditorDocumentIDs.removeFirst(warmEditorDocumentIDs.count - Self.maxWarmEditorPoolCount)
-        }
-        // Memory-budgeted eviction: keep total cached UTF-8 bytes <= 16 MiB
-        // (TextKit 1 + AppKit layers amplify raw UTF-8 by ~10x) while always
-        // retaining the active document.
-        let docsByID = Dictionary(uniqueKeysWithValues: model.openDocuments.map { ($0.id, $0) })
-        var totalBytes = warmEditorDocumentIDs.reduce(0) { partial, id in
-            partial + (docsByID[id]?.text.utf8.count ?? 0)
-        }
-        while totalBytes > Self.maxWarmEditorTotalBytes && warmEditorDocumentIDs.count > 1 {
-            let evictedID = warmEditorDocumentIDs.removeFirst()
-            totalBytes -= docsByID[evictedID]?.text.utf8.count ?? 0
-        }
+        !document.documentTier.isVirtualized
     }
 
     private func warmPooledDocuments(activeDocument: EditorDocument) -> [EditorDocument] {
-        var pooledIDs = Set(warmEditorDocumentIDs)
+        var pooledIDs = warmTabs.members
         pooledIDs.insert(activeDocument.id)
         if let splitDocumentID {
             pooledIDs.remove(splitDocumentID)
@@ -1503,7 +1437,7 @@ struct EditorAreaView: View {
         var documents = model.openDocuments.filter { doc in
             pooledIDs.contains(doc.id)
                 && usesWarmPlainCodePool(doc)
-                && (doc.id == activeDocument.id || doc.text.utf8.count <= Self.maxWarmEditorByteCount)
+                && (doc.id == activeDocument.id || doc.text.utf8.count <= WarmEditorTabs.maxWarmEditorByteCount)
         }
         if !documents.contains(where: { $0.id == activeDocument.id }) {
             documents.append(activeDocument)
@@ -1511,7 +1445,7 @@ struct EditorAreaView: View {
         return documents
     }
 
-    private func warmPooledCodeEditor(activeDocument: EditorDocument) -> some View {
+    private func warmPooledCodeEditor(activeDocument: EditorDocument, channel: MarkdownPreviewScrollChannel?, showsEditor: Bool) -> some View {
         let pooledDocuments = warmPooledDocuments(activeDocument: activeDocument)
         return VStack(spacing: 0) {
             if case let .fastNative(byteCount, lineCount, maxLineLength) = activeDocument.documentTier,
@@ -1525,11 +1459,12 @@ struct EditorAreaView: View {
             }
             ZStack {
                 ForEach(pooledDocuments, id: \.id) { pooledDocument in
-                    let isActive = pooledDocument.id == activeDocument.id
+                    let isActive = showsEditor && pooledDocument.id == activeDocument.id
                     CodeEditorView(
                         document: pooledDocument,
                         shouldFocus: isActive,
                         isActiveInPane: isActive,
+                        markdownScrollPosition: isActive ? channel : nil,
                         viewportStore: editorViewportStore
                     )
                     .id(pooledDocument.id)
@@ -1575,55 +1510,6 @@ struct EditorAreaView: View {
             lineCount: lineCount,
             maxLineLength: maxLineLength,
             onDismiss: { dismissedLargeFileBannerIDs.insert(documentID) }
-        )
-    }
-
-    private func editorWithFindBar(
-        _ document: EditorDocument,
-        markdownScrollPosition: Binding<MarkdownScrollPosition>? = nil
-    ) -> some View {
-        codeEditor(document, markdownScrollPosition: markdownScrollPosition)
-            .overlay(alignment: .top) {
-                EditorFindAndAIOverlay(inlineAIEditFeature: model.inlineAIEditFeature)
-            }
-            .overlay(alignment: .topTrailing) {
-                HStack(spacing: 6) {
-                    if isHTMLFile(document) {
-                        HTMLBrowserFloatingBar(
-                            document: document,
-                            previewMode: documentPreviewModes[document.id] ?? .editor,
-                            inlineAIEditFeature: model.inlineAIEditFeature,
-                            onToggleBuiltInPreview: {
-                                let current = documentPreviewModes[document.id] ?? .editor
-                                documentPreviewModes[document.id] = current == .editor ? .split : .editor
-                            }
-                        )
-                    }
-                    EditorSoftWrapToggle()
-                }
-                .padding(.top, 10)
-                .padding(.trailing, 18)
-            }
-    }
-
-    private func codeEditor(
-        _ document: EditorDocument,
-        markdownScrollPosition: Binding<MarkdownScrollPosition>? = nil
-    ) -> some View {
-        CodeEditorView(
-            document: document,
-            shouldFocus: true,
-            markdownScrollPosition: markdownScrollPosition,
-            viewportStore: editorViewportStore
-        )
-        .id(document.id)
-        .clipped()
-    }
-
-    private func markdownScrollPosition(for document: EditorDocument) -> Binding<MarkdownScrollPosition> {
-        Binding(
-            get: { markdownScrollPositions[document.id] ?? MarkdownScrollPosition() },
-            set: { markdownScrollPositions[document.id] = $0 }
         )
     }
 
@@ -2047,19 +1933,39 @@ enum EditorTabMiddleClick {
     }
 }
 
+private final class EditorTabHoverTracking {
+    var item: EditorTabItem?
+}
+
+private struct EditorTabHoverView<Content: View>: View {
+    let item: EditorTabItem
+    let tracking: EditorTabHoverTracking
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var isHovered = false
+
+    var body: some View {
+        content(isHovered)
+            .onHover { inside in
+                isHovered = inside
+                if inside { tracking.item = item }
+                else if tracking.item == item { tracking.item = nil }
+            }
+    }
+}
+
 private struct EditorTabMiddleClickMonitor: NSViewRepresentable {
-    var hoveredItem: EditorTabItem?
+    let hoverTracking: EditorTabHoverTracking
     var onMiddleClick: (EditorTabItem) -> Void
 
     func makeNSView(context: Context) -> EditorTabMiddleClickMonitorView {
         let view = EditorTabMiddleClickMonitorView()
-        view.hoveredItem = hoveredItem
+        view.hoverTracking = hoverTracking
         view.onMiddleClick = onMiddleClick
         return view
     }
 
     func updateNSView(_ nsView: EditorTabMiddleClickMonitorView, context: Context) {
-        nsView.hoveredItem = hoveredItem
+        nsView.hoverTracking = hoverTracking
         nsView.onMiddleClick = onMiddleClick
     }
 
@@ -2072,7 +1978,7 @@ private struct EditorTabMiddleClickMonitor: NSViewRepresentable {
 }
 
 private final class EditorTabMiddleClickMonitorView: NSView {
-    var hoveredItem: EditorTabItem?
+    weak var hoverTracking: EditorTabHoverTracking?
     var onMiddleClick: ((EditorTabItem) -> Void)?
     private var monitor: Any?
 
@@ -2114,7 +2020,7 @@ private final class EditorTabMiddleClickMonitorView: NSView {
             eventType: event.type,
             buttonNumber: event.buttonNumber
         ),
-        let hoveredItem,
+        let hoveredItem = hoverTracking?.item,
         let window,
         event.window === window else {
             return event

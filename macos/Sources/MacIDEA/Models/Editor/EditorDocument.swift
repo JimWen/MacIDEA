@@ -2,6 +2,49 @@ import Combine
 import Foundation
 import MacIDEACoreContracts
 
+/// CR and LF are ASCII in UTF-8 and occupy one UTF-16 unit in NSTextView.
+struct EditorLineEndingCounts: Equatable, Sendable {
+    private(set) var lfOnlyCount = 0
+    private(set) var crlfCount = 0
+    private(set) var crOnlyCount = 0
+
+    init(_ text: String) {
+        var previousWasCR = false
+        for byte in text.utf8 {
+            if byte == 13 { crOnlyCount += 1 }
+            if byte == 10 {
+                if previousWasCR {
+                    crOnlyCount -= 1
+                    crlfCount += 1
+                } else { lfOnlyCount += 1 }
+            }
+            previousWasCR = byte == 13
+        }
+    }
+
+    func replacing(_ range: NSRange, in source: NSString, with replacement: String) -> Self {
+        if range.location == 0 && range.length == source.length { return Self(replacement) }
+        // Only adjacent CR/LF units can change the classification across a seam.
+        func boundary(at offset: Int) -> String {
+            guard offset >= 0, offset < source.length else { return "" }
+            switch source.character(at: offset) {
+            case 13: return "\r"
+            case 10: return "\n"
+            default: return ""
+            }
+        }
+        let left = boundary(at: range.location - 1)
+        let right = boundary(at: NSMaxRange(range))
+        let old = Self(left + source.substring(with: range) + right)
+        let new = Self(left + replacement + right)
+        var result = self
+        result.crlfCount += new.crlfCount - old.crlfCount
+        result.lfOnlyCount += new.lfOnlyCount - old.lfOnlyCount
+        result.crOnlyCount += new.crOnlyCount - old.crOnlyCount
+        return result
+    }
+}
+
 @MainActor
 final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable {
     struct MutationLease: Hashable, Sendable { fileprivate let id: UUID }
@@ -24,11 +67,15 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
 
     let id = UUID()
     private(set) var url: URL
+    let locationDidChange = PassthroughSubject<URL, Never>()
     /// Invalidates asynchronous reads even after a rename away and back.
     private(set) var locationRevision: UInt64 = 0
     private let isProductReadOnly: Bool
     private var isFileSystemWritable: Bool
-    @Published private(set) var isReadOnly: Bool
+    @Published private(set) var isReadOnly: Bool {
+        didSet { if oldValue != isReadOnly { saveEligibilityChanged.send() } }
+    }
+    let saveEligibilityChanged = PassthroughSubject<Void, Never>()
     let displayPath: String?
     /// Preview subscribers receive live edits without invalidating the editor hierarchy.
     let textDidChange = PassthroughSubject<Void, Never>()
@@ -54,14 +101,19 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
     /// Detected file encoding (defaults to UTF-8; updated on disk reads/reloads).
     @Published private(set) var fileEncoding: EditorFileEncoding = .utf8
     /// Detected dominant line separator for status bar display and save normalization.
+    private(set) var lineEndingCounts: EditorLineEndingCounts
     var detectedLineSeparator: EditorLineSeparator {
-        EditorLineSeparator.detect(
-            in: storedText,
-            fallback: EditorEncodingRuntime.shared.defaultLineSeparator
-        )
+        if lineEndingCounts.lfOnlyCount == 0 && lineEndingCounts.crlfCount == 0 {
+            return EditorEncodingRuntime.shared.defaultLineSeparator == .crlf ? .crlf : .lf
+        }
+        return lineEndingCounts.crlfCount > lineEndingCounts.lfOnlyCount ? .crlf : .lf
     }
     private var ownedVirtualHandle: UInt64?
-    private(set) var lifecycleState: DocumentLifecycleState
+    private(set) var lifecycleState: DocumentLifecycleState {
+        didSet {
+            if oldValue.hasUnpersistedText != lifecycleState.hasUnpersistedText { saveEligibilityChanged.send() }
+        }
+    }
     private(set) var lastKnownModificationDate: Date?
     private var activeMutationLease: MutationLease?
     private(set) var acknowledgedDiskContent: String?
@@ -93,7 +145,8 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         isFileWritable: Bool = true,
         displayPath: String? = nil,
         tier: EditorDocumentTier? = nil,
-        fileEncoding: EditorFileEncoding = .utf8
+        fileEncoding: EditorFileEncoding = .utf8,
+        lineEndingCounts: EditorLineEndingCounts? = nil
     ) {
         self.url = url
         self.isProductReadOnly = isReadOnly
@@ -104,6 +157,7 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         self.ownedVirtualHandle = resolvedTier.virtualHandle
         self.isReadOnly = isReadOnly || !isFileWritable || resolvedTier.isVirtualized
         self.displayPath = displayPath
+        self.lineEndingCounts = lineEndingCounts ?? EditorLineEndingCounts(text)
         self.storedText = text
         self.savedText = text
         self.lifecycleState = .clean(revision: 0)
@@ -183,11 +237,11 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         applyLiveEditorSnapshot(newText)
     }
 
-    private func applyLiveEditorSnapshot(_ newText: String) {
+    private func applyLiveEditorSnapshot(_ newText: String, counts: EditorLineEndingCounts? = nil) {
         let remainsUnpersisted = lifecycleState.status == .saving
             || lifecycleState.status == .conflict
             || !newText.utf8.elementsEqual(savedText.utf8)
-        replaceText(newText, publish: isDirty != remainsUnpersisted)
+        replaceText(newText, publish: isDirty != remainsUnpersisted, counts: counts)
     }
 
     /// Applies the editor's latest change without asking the NSTextView for a
@@ -204,10 +258,13 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
               replacedRange.length <= source.length - replacedRange.location else {
             return false
         }
-        guard Range(replacedRange, in: storedText) != nil else { return false }
+        func splitsSurrogate(_ offset: Int) -> Bool {
+            offset > 0 && offset < source.length && (0xDC00...0xDFFF).contains(source.character(at: offset))
+        }
+        guard !splitsSurrogate(replacedRange.location), !splitsSurrogate(NSMaxRange(replacedRange)) else { return false }
         if pendingLanguageServerBaseText == nil { pendingLanguageServerBaseText = storedText }
         let nextText = source.replacingCharacters(in: replacedRange, with: replacement)
-        applyLiveEditorSnapshot(nextText)
+        applyLiveEditorSnapshot(nextText, counts: lineEndingCounts.replacing(replacedRange, in: source, with: replacement))
         return true
     }
 
@@ -271,7 +328,7 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         return LanguageServerDocumentPosition(line: line, utf16Column: safeOffset - lineStart)
     }
 
-    private func replaceText(_ newText: String, publish: Bool) {
+    private func replaceText(_ newText: String, publish: Bool, counts: EditorLineEndingCounts? = nil) {
         // Canonically equivalent Unicode strings can still be different file
         // bytes. Document revision and dirty state must track the actual buffer.
         guard !storedText.utf8.elementsEqual(newText.utf8) else { return }
@@ -299,6 +356,7 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         if publish {
             objectWillChange.send()
         }
+        lineEndingCounts = counts ?? EditorLineEndingCounts(newText)
         storedText = newText
         bufferRevision &+= 1
         lifecycleState = nextLifecycle
@@ -378,6 +436,7 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         let previousHandle = ownedVirtualHandle
         pendingLanguageServerBaseText = nil
         nativeHistoryGeneration &+= 1
+        lineEndingCounts = EditorLineEndingCounts("")
         storedText = ""
         savedText = ""
         ownedVirtualHandle = openInfo.handle
@@ -414,6 +473,7 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
         }
         pendingLanguageServerBaseText = nil
         nativeHistoryGeneration &+= 1
+        lineEndingCounts = EditorLineEndingCounts(contents)
         storedText = contents
         bufferRevision &+= 1
         savedText = contents
@@ -469,8 +529,12 @@ final class EditorDocument: ObservableObject, Identifiable, @unchecked Sendable 
     func relocate(to newURL: URL) {
         pendingLanguageServerBaseText = nil
         objectWillChange.send()
-        if url != newURL.standardizedFileURL { locationRevision &+= 1 }
-        url = newURL.standardizedFileURL
+        let destination = newURL.standardizedFileURL
+        if url != destination {
+            locationRevision &+= 1
+            url = destination
+            locationDidChange.send(destination)
+        }
         lastKnownModificationDate = Self.modificationDate(for: newURL)
     }
 

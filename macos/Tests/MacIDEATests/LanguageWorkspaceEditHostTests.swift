@@ -10,6 +10,46 @@ import Testing
 @Suite("Language workspace edit host", .serialized)
 @MainActor
 struct LanguageWorkspaceEditHostTests {
+    @Test
+    func commandFeaturesTrackActiveURLAndNegotiatedChangesWithoutReadingOpenBuffers() async throws {
+        try await withFixture { fixture in
+            let model = fixture.model
+            var bufferReads = 0
+            fixture.manager.openBuffersProvider = { bufferReads += 1; return [:] }
+            let menu = model.commandStateFeature
+            fixture.commandScheduler.drain()
+            #expect(!menu.state.enabled.contains(.parameterInfo))
+            let originalURL = fixture.document.url
+            #expect(model.supportsLanguageServerFeature(.rename))
+            #expect(model.languageToolingFeature.activeProviderOffersLanguageServer)
+            fixture.session.onFeaturesChange?([.implementation, .signatureHelp])
+            fixture.commandScheduler.drain()
+            #expect(menu.state.enabled.contains(.parameterInfo))
+            #expect(!model.supportsLanguageServerFeature(.rename))
+            #expect(model.supportsLanguageServerFeature(.implementation))
+            for _ in 0..<64 {
+                #expect(model.isProjectCommandEnabled(.implementation))
+                #expect(!model.isProjectCommandEnabled(.quickDocumentation))
+            }
+            fixture.document.relocate(to: originalURL.deletingPathExtension().appendingPathExtension("fixture"))
+            #expect(!model.languageToolingFeature.activeProviderOffersLanguageServer)
+            #expect(!model.supportsLanguageServerFeature(.implementation))
+            fixture.document.relocate(to: originalURL)
+            #expect(model.supportsLanguageServerFeature(.implementation))
+            model.documentFeature.activeDocumentID = nil
+            #expect(!model.supportsLanguageServerFeature(.implementation))
+            model.documentFeature.activeDocumentID = fixture.document.id
+            #expect(model.supportsLanguageServerFeature(.implementation))
+            fixture.session.onFeaturesChange?([])
+            fixture.commandScheduler.drain()
+            #expect(!menu.state.enabled.contains(.parameterInfo))
+            #expect(!model.supportsLanguageServerFeature(.implementation))
+            model.clearModuleBindings(for: .languageIntelligence)
+            #expect(!model.supportsLanguageServerFeature(.completion))
+            #expect(bufferReads == 0)
+        }
+    }
+
     @Test(arguments: [false, true])
     func editingSnapshotAcknowledgesOnlySuccessfullySynchronizedNativeChanges(syncFails: Bool) async throws {
         try await withFixture { fixture in
@@ -366,6 +406,7 @@ struct LanguageWorkspaceEditHostTests {
 
 @MainActor
 private final class LanguageEditHostFixture {
+    let commandScheduler = ManualCommandScheduler()
     let root: URL
     let otherRoot: URL
     let session = HostEditSession()
@@ -397,7 +438,8 @@ private final class LanguageEditHostFixture {
         let settings = AppSettings(store: store)
         settings.autoSave = false
         backing = MacServiceContainer(store: store, settings: settings, moduleLaunchMode: .safeMode,
-                                      workspaceOperations: LanguageEditFixtureWorkspaceOperations())
+                                      workspaceOperations: LanguageEditFixtureWorkspaceOperations(),
+                                      commandProjectionScheduler: commandScheduler)
         backing.moduleLifecycleCoordinator.stop()
         model = AppModel(settings: settings, services: Self.services(copying: backing.services, moduleRuntime: runtime, files: files))
         model.services.workspaceTextEditUndoController.sharedUndoManager.groupsByEvent = false

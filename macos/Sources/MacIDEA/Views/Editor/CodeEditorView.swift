@@ -1131,7 +1131,7 @@ struct CodeEditorView: NSViewRepresentable {
     var shouldFocus = true
     var isActiveInPane = true
     var previewLine: Int? = nil
-    var markdownScrollPosition: Binding<MarkdownScrollPosition>? = nil
+    var markdownScrollPosition: MarkdownPreviewScrollChannel? = nil
     let viewportStore: EditorViewportStore
 
     // Preview commands must not target the workbench's active document.
@@ -1247,7 +1247,9 @@ struct CodeEditorView: NSViewRepresentable {
             in: scrollView,
             softWrap: softWrapEffective
         )
+        context.coordinator.appliedViewportWidth = scrollView.contentSize.width
         context.coordinator.appliedSoftWrap = softWrapEffective
+        textView.seedSoftWrapMetrics(initialMetrics)
         context.coordinator.seedAppliedDocumentBuffer(
             id: document.id,
             bufferRevision: document.bufferRevision
@@ -1541,6 +1543,7 @@ struct CodeEditorView: NSViewRepresentable {
     func updateNSView(_ container: EditorContainerView, context: Context) {
         guard let textView = container.scrollView?.documentView as? NSTextView else { return }
         let wasActive = context.coordinator.isActiveInPane
+        context.coordinator.markdownScrollPosition = markdownScrollPosition
         if wasActive && !isActiveInPane {
             context.coordinator.breakUndoCoalescingForDeactivation()
             context.coordinator.persistViewport()
@@ -1562,13 +1565,7 @@ struct CodeEditorView: NSViewRepresentable {
             container.isHidden = false
             (textView as? CodeTextView)?.isActiveInPane = true
             context.coordinator.isActiveInPane = true
-            if let scrollView = container.scrollView {
-                MacIDEATextViewportLayout.apply(
-                    to: textView,
-                    in: scrollView,
-                    softWrap: context.coordinator.appliedSoftWrap
-                )
-            }
+
         }
 
         let isDark = colorScheme == .dark
@@ -1594,7 +1591,6 @@ struct CodeEditorView: NSViewRepresentable {
         context.coordinator.model = model
         context.coordinator.chrome = chrome
         context.coordinator.shouldFocus = shouldFocus
-        context.coordinator.markdownScrollPosition = markdownScrollPosition
         container.displaysTransparentBackground = isTransparent
         if let scrollView = container.scrollView {
             scrollView.drawsBackground = !isTransparent
@@ -1738,6 +1734,7 @@ struct CodeEditorView: NSViewRepresentable {
             (textView as? CodeTextView)?.updateEditorDecorations()
         }
         if didReactivate && !textChanged {
+            context.coordinator.highlight()
             context.coordinator.scheduleCaretUpdate()
             context.coordinator.scheduleDocumentSymbolRefresh()
         }
@@ -1834,7 +1831,18 @@ struct CodeEditorView: NSViewRepresentable {
         var editorColorSchemeID: String = EditorColorSchemeRegistry.followUIThemeID
         var themeRevision: UInt64 = 0
         var shouldFocus = true
-        var markdownScrollPosition: Binding<MarkdownScrollPosition>?
+        var markdownScrollPosition: MarkdownPreviewScrollChannel? {
+            didSet {
+                guard oldValue !== markdownScrollPosition else { return }
+                markdownScrollSubscription?.cancel()
+                markdownScrollSubscription = nil
+                lastObservedMarkdownScrollRevision = nil
+                if markdownScrollPosition == nil, let observer = markdownScrollObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    markdownScrollObserver = nil
+                }
+            }
+        }
         private struct CodeVisionInputKey: Equatable {
             let textHash: Int
             let hintCount: Int
@@ -1959,6 +1967,13 @@ struct CodeEditorView: NSViewRepresentable {
         private var customFoldRegions: [JavaFoldRegion] = []
         private var appliedShowInlayHints = true
         private var highlightedRanges = HighlightedRangeCache()
+        private var sparseRules: SparseSyntaxRules?
+        private var syntaxIndex = SparseSyntaxIndex()
+        private var syntaxIndexID: EditorSyntaxSnapshotID?
+        private var indexingID: EditorSyntaxSnapshotID?
+        private var indexingTask: Task<Void, Never>?
+        private var earliestSyntaxEdit: Int?
+        private var rebuildWhenIndexingStops = false
 
         func hasHighlightedViewport(_ range: NSRange) -> Bool {
             range.length > 0 && highlightedRanges.uncoveredRanges(in: range).isEmpty
@@ -1973,6 +1988,7 @@ struct CodeEditorView: NSViewRepresentable {
         var appliedSelectionRestorationRevision: UInt64 = 0
         fileprivate var appliedDocumentID: UUID?
         fileprivate var appliedDocumentBufferRevision: UInt64 = 0
+        fileprivate var appliedViewportWidth: CGFloat?
         fileprivate var appliedSoftWrap = false
 
         fileprivate func seedAppliedDocumentBuffer(id: UUID, bufferRevision: UInt64) {
@@ -2005,6 +2021,7 @@ struct CodeEditorView: NSViewRepresentable {
         private var appliedDiagnostics: [EditorDiagnostic] = []
         private var markdownImagePasteMonitor: Any?
         private weak var markdownScrollView: NSScrollView?
+        private var markdownScrollSubscription: AnyCancellable?
         private var markdownScrollObserver: NSObjectProtocol?
         private var visibleHighlightTask: Task<Void, Never>?
         private var viewportScrollObserver: NSObjectProtocol?
@@ -2022,7 +2039,7 @@ struct CodeEditorView: NSViewRepresentable {
             colorTheme: AppColorTheme = .macidea,
             editorColorSchemeID: String = EditorColorSchemeRegistry.followUIThemeID,
             themeRevision: UInt64 = 0,
-            markdownScrollPosition: Binding<MarkdownScrollPosition>?,
+            markdownScrollPosition: MarkdownPreviewScrollChannel?,
             viewportStore: EditorViewportStore
         ) {
             self.document = document
@@ -2039,6 +2056,7 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         deinit {
+            indexingTask?.cancel()
             foldRefreshTask?.cancel()
             javaMarkerRefreshTask?.cancel()
             runnableRefreshTask?.cancel()
@@ -2066,6 +2084,7 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func cancelBackgroundWorkForDeactivation() {
+            cancelSyntaxIndexing()
             visibleHighlightTask?.cancel()
             visibleHighlightTask = nil
             documentHighlightRefreshTask?.cancel()
@@ -2082,6 +2101,7 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func teardown(container nsView: EditorContainerView) {
+            cancelSyntaxIndexing()
             let documentStillOpen: Bool = {
                 guard let document, let model else { return false }
                 return model.openDocuments.contains(where: { $0.id == document.id })
@@ -2561,7 +2581,13 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func attachMarkdownScrollSync(to scrollView: NSScrollView) {
-            guard markdownScrollPosition != nil, markdownScrollObserver == nil else { return }
+            guard let markdownScrollPosition else { return }
+            if markdownScrollSubscription == nil {
+                markdownScrollSubscription = markdownScrollPosition.changes.sink { [weak self, weak scrollView] _ in
+                    self?.applySynchronizedMarkdownScrollIfNeeded(to: scrollView)
+                }
+            }
+            guard markdownScrollObserver == nil else { return }
             markdownScrollView = scrollView
             scrollView.contentView.postsBoundsChangedNotifications = true
             markdownScrollObserver = NotificationCenter.default.addObserver(
@@ -2576,7 +2602,7 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func applySynchronizedMarkdownScrollIfNeeded(to scrollView: NSScrollView?) {
-            guard let position = markdownScrollPosition?.wrappedValue,
+            guard let position = markdownScrollPosition?.position,
                   position.revision != lastObservedMarkdownScrollRevision else { return }
             lastObservedMarkdownScrollRevision = position.revision
             guard position.source == .preview, let scrollView else { return }
@@ -2599,15 +2625,13 @@ struct CodeEditorView: NSViewRepresentable {
         private func reportMarkdownEditorScroll() {
             guard !isApplyingSynchronizedMarkdownScroll,
                   let scrollView = markdownScrollView,
-                  var position = markdownScrollPosition?.wrappedValue else { return }
+                  isActiveInPane, let markdownScrollPosition else { return }
             let ratio = MarkdownScrollMetrics.ratio(
                 offset: Double(scrollView.contentView.bounds.minY),
                 contentHeight: Double(scrollView.documentView?.frame.height ?? 0),
                 viewportHeight: Double(scrollView.contentView.bounds.height)
             )
-            guard position.update(ratio: ratio, source: .editor) else { return }
-            lastObservedMarkdownScrollRevision = position.revision
-            markdownScrollPosition?.wrappedValue = position
+            markdownScrollPosition.update(ratio: ratio, source: .editor)
         }
 
         func requestInitialFocusIfNeeded() {
@@ -3161,8 +3185,12 @@ struct CodeEditorView: NSViewRepresentable {
             if chrome === model?.editorChrome, model?.activeDocumentID == document?.id {
                 chrome?.updateSoftWrapAvailability(resolution.isAvailable)
             }
-            guard appliedSoftWrap != resolution.isEffective,
-                  let scrollView = textView.enclosingScrollView else { return false }
+            guard let scrollView = textView.enclosingScrollView else { return false }
+            let width = scrollView.contentSize.width
+            guard appliedSoftWrap != resolution.isEffective || appliedViewportWidth.map({ abs($0 - width) > 0.5 }) != false else {
+                return false
+            }
+            appliedViewportWidth = width
             MacIDEATextViewportLayout.apply(to: textView, in: scrollView, softWrap: resolution.isEffective)
             appliedSoftWrap = resolution.isEffective
             gutter?.refreshLineNumberLayout()
@@ -3171,8 +3199,130 @@ struct CodeEditorView: NSViewRepresentable {
             return true
         }
 
+        private func cancelSyntaxIndexing() {
+            indexingTask?.cancel()
+            indexingID = nil
+            rebuildWhenIndexingStops = false
+        }
+
+        private func prepareSyntaxIndex(for storage: NSTextStorage, editedRange: NSRange?) {
+            guard storage.length > SparseSyntaxIndex.stride, let document else {
+                if sparseRules != nil { resetHighlightCache() }
+                return
+            }
+            if sparseRules == nil { sparseRules = SparseSyntaxRules(fileName: fileName, fileExtension: fileExtension) }
+            guard let rules = sparseRules else { return }
+            let id = EditorSyntaxSnapshotID(documentID: document.id, bufferRevision: document.bufferRevision, textLength: storage.length)
+            if let editedRange {
+                cancelSyntaxIndexing()
+                earliestSyntaxEdit = min(earliestSyntaxEdit ?? editedRange.location, editedRange.location)
+                syntaxIndexID = nil
+                // A delimiter edit can change the interpretation of every subsequent visible line.
+                highlightedRanges.removeAll()
+            }
+            guard syntaxIndexID != id, indexingID != id else { return }
+            if indexingTask != nil {
+                cancelSyntaxIndexing()
+                rebuildWhenIndexingStops = true
+                return
+            }
+            if syntaxIndexID != nil { syntaxIndex = SparseSyntaxIndex() }
+            let seed = syntaxIndex
+            let edit = earliestSyntaxEdit
+            let snapshot = storage.string
+            indexingID = id
+            indexingTask = Task.detached(priority: .utility) { [weak self] in
+                var result = seed
+                if let edit { result.invalidate(from: edit) }
+                let completed: SparseSyntaxIndex?
+                do {
+                    try result.build(source: snapshot as NSString, rules: rules)
+                    completed = result
+                } catch {
+                    completed = nil
+                }
+                // Resolve the weak reference after the main-actor hop. Optional
+                // chaining on the awaited method would retain a closed editor
+                // while the result waits in the main actor's delivery queue.
+                await MainActor.run { [weak self] in
+                    self?.finishSyntaxIndex(completed, id: id)
+                }
+            }
+        }
+
+        private func finishSyntaxIndex(_ result: SparseSyntaxIndex?, id: EditorSyntaxSnapshotID) {
+            indexingTask = nil
+            if let result, commitSyntaxIndex(result, id: id) { return }
+            indexingID = nil
+            // Serializing replacements keeps a burst of edits from retaining a
+            // separate full snapshot or running a long-line scanner per keystroke.
+            if rebuildWhenIndexingStops, isActiveInPane {
+                rebuildWhenIndexingStops = false
+                highlight()
+            }
+        }
+
+        @discardableResult
+        func commitSyntaxIndex(_ index: SparseSyntaxIndex, id: EditorSyntaxSnapshotID) -> Bool {
+            guard !Task.isCancelled, indexingID == id,
+                  let document, let storage = textView?.textStorage, isActiveInPane,
+                  id == EditorSyntaxSnapshotID(documentID: document.id, bufferRevision: document.bufferRevision, textLength: storage.length)
+            else { return false }
+            syntaxIndex = index
+            syntaxIndexID = id
+            indexingID = nil
+            earliestSyntaxEdit = nil
+            rebuildWhenIndexingStops = false
+            highlightedRanges.removeAll()
+            highlight()
+            return true
+        }
+
+        private func applyLexicalColors(to storage: NSTextStorage, font: NSFont, range: NSRange) {
+            guard let rules = sparseRules else {
+                SyntaxHighlighter.applyExact(to: storage, font: font, fileName: fileName, fileExtension: fileExtension, isDark: isDarkAppearance, range: range)
+                return
+            }
+            let source = storage.mutableString
+            SyntaxHighlighter.applyExact(to: storage, font: font, fileName: fileName, fileExtension: fileExtension,
+                                         isDark: isDarkAppearance, range: range) { palette in
+                let paint: (SyntaxHighlightingColorRole, NSRange) -> Void = { role, run in
+                    storage.addAttribute(.foregroundColor, value: palette.color(for: role), range: run)
+                }
+                if self.syntaxIndexID != nil {
+                    self.syntaxIndex.tokens(in: range, source: source, rules: rules, emit: paint)
+                } else {
+                    // A cold jump uses at most 64 KiB of UTF-16. The worker will
+                    // replace provisional colors using exact multiline state.
+                    let window = source.substring(with: range) as NSString
+                    let reader = SyntaxUTF16Reader(window)
+                    var offset = 0
+                    var state: UInt32 = 0
+                    while offset < window.length {
+                        let line = window.lineRange(for: NSRange(location: offset, length: 0))
+                        rules.scan(line, in: reader, state: &state) { role, subrange in
+                            paint(role, NSRange(location: range.location + subrange.location, length: subrange.length))
+                        }
+                        offset = NSMaxRange(line)
+                    }
+                }
+            }
+        }
+
+        private func highlightRange(_ range: NSRange, source: NSString, limit: NSRange) -> NSRange {
+            guard sparseRules != nil else {
+                return SyntaxHighlighter.targetRange(for: range, in: source, limit: limit)
+            }
+            // Indexed tokens already encode their context. Scrolling a long
+            // line must not run the legacy line-expansion scan before lookup.
+            let clipped = NSIntersectionRange(range, limit)
+            guard syntaxIndexID == nil else { return clipped }
+            return NSRange(location: clipped.location, length: min(clipped.length, SparseSyntaxIndex.firstFrameLimit))
+        }
+
         func highlight(in editedRange: NSRange? = nil, replacedLength: Int? = nil) {
-            guard let textView, let textStorage = textView.textStorage else { return }
+            guard isActiveInPane, let textView, let textStorage = textView.textStorage else { return }
+            prepareSyntaxIndex(for: textStorage, editedRange: editedRange)
             let fullRange = NSRange(location: 0, length: textStorage.length)
             let font = textView.font ?? MacIDEATheme.editorFont(size: 13)
             if let editedRange {
@@ -3183,12 +3333,8 @@ struct CodeEditorView: NSViewRepresentable {
                     ),
                     replacementLength: editedRange.length
                 )
-                let source = textStorage.string as NSString
-                let target = SyntaxHighlighter.targetRange(
-                    for: editedRange,
-                    in: source,
-                    limit: fullRange
-                )
+                let source = textStorage.mutableString
+                let target = highlightRange(editedRange, source: source, limit: fullRange)
                 // If an edit ends inside a capped oversized line (target stopped before newline)
                 // or could affect downstream multiline comment state, invalidate any cached
                 // coverage past `targetEnd` in O(cached ranges) without scanning `source`.
@@ -3202,18 +3348,11 @@ struct CodeEditorView: NSViewRepresentable {
                         highlightedRanges.invalidate(NSRange(location: targetEnd, length: maxCachedEnd - targetEnd))
                     }
                 }
-                SyntaxHighlighter.applyExact(
-                    to: textStorage,
-                    font: font,
-                    fileName: fileName,
-                    fileExtension: fileExtension,
-                    isDark: isDarkAppearance,
-                    range: target
-                )
+                applyLexicalColors(to: textStorage, font: font, range: target)
                 highlightedRanges.insert(target)
                 return
             }
-            let source = textStorage.string as NSString
+            let source = textStorage.mutableString
             let codeTextView = textView as? CodeTextView
             let visibleSpans: [NSRange]
             if let codeTextView,
@@ -3226,22 +3365,11 @@ struct CodeEditorView: NSViewRepresentable {
                 visibleSpans = length > 0 ? [NSRange(location: start, length: length)] : []
             }
             for span in visibleSpans where span.length > 0 {
-                let expandedTarget = SyntaxHighlighter.targetRange(
-                    for: span,
-                    in: source,
-                    limit: fullRange
-                )
-                let targetSpans = codeTextView?.subtractCollapsedRanges(from: expandedTarget) ?? [expandedTarget]
+                let bounded = highlightRange(span, source: source, limit: fullRange)
+                let targetSpans = codeTextView?.subtractCollapsedRanges(from: bounded) ?? [bounded]
                 for target in targetSpans where target.length > 0 {
                     for range in highlightedRanges.uncoveredRanges(in: target) {
-                        SyntaxHighlighter.applyExact(
-                            to: textStorage,
-                            font: font,
-                            fileName: fileName,
-                            fileExtension: fileExtension,
-                            isDark: isDarkAppearance,
-                            range: range
-                        )
+                        applyLexicalColors(to: textStorage, font: font, range: range)
                         highlightedRanges.insert(range)
                         if !cachedSemanticTokens.isEmpty, let codeTextView, range.length > 0 {
                             let startLine = codeTextView.lineNumber(at: range.location, in: source)
@@ -3255,6 +3383,11 @@ struct CodeEditorView: NSViewRepresentable {
         }
 
         func resetHighlightCache() {
+            cancelSyntaxIndexing()
+            earliestSyntaxEdit = nil
+            sparseRules = nil
+            syntaxIndex = SparseSyntaxIndex()
+            syntaxIndexID = nil
             highlightedRanges.removeAll()
         }
 
@@ -3320,6 +3453,10 @@ struct CodeEditorView: NSViewRepresentable {
             }
 
             javaMarkerRefreshTask?.cancel()
+            guard RustEditorLanguageSupport.supportsFolds(fileName) else {
+                clearJavaStructure()
+                return
+            }
             implementationMarkers = []
             foldRefreshTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(80))
@@ -5585,6 +5722,11 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
         }
     }
 
+    func seedSoftWrapMetrics(_ metrics: MacIDEATextViewportLayout.TextWrapMetrics) {
+        cachedSoftWrapMetrics = metrics
+        cachedSoftWrapMetricsRevision = lineIndexEditRevision
+    }
+
     func softWrapMetrics() -> MacIDEATextViewportLayout.TextWrapMetrics {
         if cachedSoftWrapMetricsRevision != lineIndexEditRevision {
             cachedSoftWrapMetrics = MacIDEATextViewportLayout.metrics(of: string)
@@ -6531,7 +6673,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
               let textContainer,
               layoutManager.numberOfGlyphs > 0 else { return }
 
-        let source = string as NSString
+        guard let source = textStorage?.mutableString else { return }
         let font = self.font ?? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: font]).width
         let width = max(1, indentationWidth)
@@ -6735,7 +6877,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
               layoutManager.numberOfGlyphs > 0,
               let lineRect = lineFragmentRect(
                   forLine: currentExecutionLine,
-                  in: string as NSString,
+                  in: textStorage?.mutableString ?? "",
                   layoutManager: layoutManager
               ) else { return }
         let executionRect = NSRect(
@@ -6766,7 +6908,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             if let fragment = insertionPointRect() { paint(fragment) }
             return
         }
-        let source = string as NSString
+        guard let source = textStorage?.mutableString else { return }
         let location = min(selectedRange().location, source.length)
         let lineRange = source.lineRange(for: NSRange(location: location, length: 0))
         let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
@@ -7522,7 +7664,7 @@ final class CodeTextView: NSTextView, NSLayoutManagerDelegate {
             return
         }
         guard let visibleLines = visibleLineRange(forDirtyRect: dirtyRect) else { return }
-        let source = string as NSString
+        guard let source = textStorage?.mutableString else { return }
         guard source.length > 0 else { return }
         let markerColor = palette.unusedCode.withAlphaComponent(palette.effectiveIsDark ? 0.45 : 0.42)
         markerColor.setFill()
@@ -9229,7 +9371,7 @@ final class LineNumberGutterView: NSView {
             return
         }
 
-        let text = textView.string as NSString
+        guard let text = textView.textStorage?.mutableString else { return }
         let codeTextView = textView as? CodeTextView
         let caret = min(textView.selectedRange().location, text.length)
         let currentLine = codeTextView?.lineNumber(at: caret, in: text)

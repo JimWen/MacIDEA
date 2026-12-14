@@ -356,6 +356,19 @@ extension GitOperations {
 }
 
 package struct GitService: Sendable {
+    private static let workerQueue = DispatchQueue(label: "app.macidea.git.ffi", attributes: .concurrent)
+
+    private static func onWorker<T: Sendable>(
+        priority: DispatchQoS.QoSClass,
+        _ operation: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            workerQueue.async(qos: DispatchQoS(qosClass: priority, relativePriority: 0)) {
+                continuation.resume(returning: operation())
+            }
+        }
+    }
+
     private let operations: any GitOperations
     private let historyCache = GitHistoryCache()
     private let performanceLogger: any GitPerformanceLogger
@@ -624,19 +637,19 @@ package struct GitService: Sendable {
     func executionSettings(_ request: GitConfigurationEdit, save: Bool) async -> Result<GitExecutionSettingsSnapshot, GitFetchFailure> {
         let operations = self.operations
         let context = save ? GitExecutionContext.current : nil
-        return await Task.detached(priority: .userInitiated) {
+        return await Self.onWorker(priority: .userInitiated) {
             GitExecutionContext.$current.withValue(context) { operations.executionSettings(request, save: save) }
-        }.value
+        }
     }
     func remoteURL(at rootURL: URL, remote: String) async -> String? {
         let operations = self.operations
-        return await Task.detached(priority: .utility) {
+        return await Self.onWorker(priority: .utility) {
             operations.remoteURL(at: rootURL, remote: remote)
-        }.value
+        }
     }
     func answerAuthentication(requestID: String, answer: String?) async -> Bool {
         let operations = self.operations
-        return await Task.detached(priority: .userInitiated) { operations.answerAuthentication(requestID: requestID, answer: answer) }.value
+        return await Self.onWorker(priority: .userInitiated) { operations.answerAuthentication(requestID: requestID, answer: answer) }
     }
 
     func repositorySetup(at root: URL, scope: GitIdentityScope) async -> Result<GitRepositorySetup, GitSetupFailure> {
@@ -655,7 +668,7 @@ package struct GitService: Sendable {
     private func setupMutation(_ operation: @escaping @Sendable (any GitOperations) -> Result<GitRepositorySetup, GitSetupFailure>) async -> Result<GitRepositorySetup, GitSetupFailure> {
         let context = GitExecutionContext.current
         let operations = self.operations
-        return await Task.detached(priority: .userInitiated) { GitExecutionContext.$current.withValue(context) { operation(operations) } }.value
+        return await Self.onWorker(priority: .userInitiated) { GitExecutionContext.$current.withValue(context) { operation(operations) } }
     }
 
     func interactiveRebaseSession(at root: URL) async -> Result<GitRebaseSession?, GitRebaseFailure> {
@@ -678,9 +691,9 @@ package struct GitService: Sendable {
         let operations = self.operations
         let execution = GitExecutionContext.current
         let response = await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) {
+            await Self.onWorker(priority: .userInitiated) {
                 GitExecutionContext.$current.withValue(execution) { operation(operations) }
-            }.value
+            }
         } onCancel: {
             execution?.requestCancellation()
             if let execution { _ = operations.cancel(operationID: execution.operationID) }
@@ -1073,7 +1086,7 @@ package struct GitService: Sendable {
 
     package func fetchPlan(options: GitFetchOptions, at root: URL? = nil) async -> Result<GitFetchPlan, GitFetchFailure> {
         let operations = self.operations
-        return await Task.detached(priority: .userInitiated) { root.map { operations.fetchPlan(options: options, at: $0) } ?? operations.fetchPlan(options: options) }.value
+        return await Self.onWorker(priority: .userInitiated) { root.map { operations.fetchPlan(options: options, at: $0) } ?? operations.fetchPlan(options: options) }
     }
 
     package func fetch(at root: URL, options: GitFetchOptions, operationID: String) async -> CommandResult {
@@ -1200,9 +1213,9 @@ package struct GitService: Sendable {
         let startedAt = ContinuousClock.now
         let execution = GitExecutionContext.current
         let result = await withTaskCancellationHandler {
-            await Task.detached(priority: .userInitiated) {
+            await Self.onWorker(priority: .userInitiated) {
                 GitExecutionContext.$current.withValue(execution) { operation(operations) }
-            }.value
+            }
         } onCancel: {
             execution?.requestCancellation()
             if let execution { _ = operations.cancel(operationID: execution.operationID) }
@@ -1241,16 +1254,16 @@ package struct GitService: Sendable {
     }
 
     private func read<T: Sendable>(
-        priority: TaskPriority = .userInitiated,
+        priority: DispatchQoS.QoSClass = .userInitiated,
         operationName: String = #function,
         _ operation: @escaping @Sendable (any GitOperations) -> T?
     ) async -> T? {
         let operations = self.operations
         let startedAt = ContinuousClock.now
         let source = GitExecutionSource.current
-        let result = await Task.detached(priority: priority) {
+        let result = await Self.onWorker(priority: priority) {
             GitExecutionSource.$current.withValue(source) { operation(operations) }
-        }.value
+        }
         performanceLogger.record(
             GitPerformanceLogFormatter.read(
                 operation: operationName,
@@ -1279,17 +1292,16 @@ package struct GitService: Sendable {
     }
 
     private func cancellableRead<T: Sendable>(
-        priority: TaskPriority = .utility,
+        priority: DispatchQoS.QoSClass = .utility,
         operationID: String,
         _ operation: @escaping @Sendable (any GitOperations) -> T?
     ) async -> T? {
         let operations = self.operations
         let source = GitExecutionSource.current
-        let task = Task.detached(priority: priority) {
-            GitExecutionSource.$current.withValue(source) { operation(operations) }
-        }
         return await withTaskCancellationHandler {
-            await task.value
+            await Self.onWorker(priority: priority) {
+                GitExecutionSource.$current.withValue(source) { operation(operations) }
+            }
         } onCancel: {
             _ = operations.cancel(operationID: operationID)
         }

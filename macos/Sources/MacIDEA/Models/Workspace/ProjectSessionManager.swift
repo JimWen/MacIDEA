@@ -20,6 +20,13 @@ final class ProjectSessionManager: ObservableObject {
     @Published private(set) var activeSessionID: UUID
     @Published var pendingProjectOpen: PendingProjectOpen?
 
+    private var isWindowActive = true
+
+    func setWindowActive(_ active: Bool) {
+        isWindowActive = active
+        activeModel.setProjectSessionActive(active)
+    }
+
     private let settings: AppSettings
     private let modelFactory: () -> AppModel
     private let newWindowOpener: (URL) -> Void
@@ -163,7 +170,7 @@ final class ProjectSessionManager: ObservableObject {
               let nextModel = sessions.first(where: { $0.id == id }) else { return }
         activeModel.setProjectSessionActive(false)
         activeSessionID = id
-        nextModel.setProjectSessionActive(true)
+        nextModel.setProjectSessionActive(isWindowActive)
         nextModel.refreshRecentProjects()
     }
 
@@ -227,12 +234,6 @@ final class ProjectSessionManager: ObservableObject {
         await waitForPendingSessionShutdowns()
     }
 
-    func resumeGitObservationAfterActivation() async {
-        for model in openProjects {
-            await model.resumeGitObservationAfterActivation()
-        }
-    }
-
     private func openInThisWindow(_ url: URL) {
         if let tabOpener {
             tabOpener(url)
@@ -253,6 +254,7 @@ final class ProjectSessionManager: ObservableObject {
     }
 
     private func configure(_ model: AppModel) {
+        model.setProjectSessionActive(isWindowActive)
         model.configureProjectSession(
             requestOpen: { [weak self, weak model] url in
                 guard let self, let model else { return }
@@ -304,7 +306,7 @@ final class ProjectSessionManager: ObservableObject {
         if wasActive {
             let nextIndex = min(removedIndex, sessions.count - 1)
             activeSessionID = sessions[nextIndex].id
-            sessions[nextIndex].setProjectSessionActive(true)
+            sessions[nextIndex].setProjectSessionActive(isWindowActive)
         }
     }
 

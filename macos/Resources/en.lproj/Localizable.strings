@@ -2550,3 +2550,9 @@
 "Install from Disk…" = "Install from Disk…";
 "%lld hidden directories, %lld file patterns" = "%lld hidden directories, %lld file patterns";
 "Tab (%lld)" = "Tab (%lld)";
+"Markdown Preview" = "Markdown Preview";
+"Preview width" = "Preview width";
+"Wide" = "Wide";
+"Narrow" = "Narrow";
+"Use wide preview" = "Use wide preview";
+"Use narrow preview" = "Use narrow preview";

@@ -1073,7 +1073,7 @@ private final class SequencedWorkspaceOperations: WorkspaceOperations, @unchecke
         SequencedWorkspaceOperations(snapshots: [nil, snapshot, snapshot, snapshot])
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? {
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? {
         lock.lock()
         let ordinal = scanCount
         scanCount += 1

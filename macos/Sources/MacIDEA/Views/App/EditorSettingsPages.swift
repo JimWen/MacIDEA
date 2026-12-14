@@ -3,6 +3,22 @@ import SwiftUI
 
 // MARK: - Editor › General
 
+private struct MarkdownPreviewWidthRow: View {
+    @ObservedObject var preference: MarkdownPreviewWidthPreference
+
+    var body: some View {
+        MacIDEASettingsFormRow("Preview width") {
+            MacIDEASettingsSelect(
+                selection: Binding(get: { preference.mode }, set: preference.select),
+                options: MarkdownPreviewWidthMode.allCases,
+                width: 200,
+                accessibilityLabel: "Preview width",
+                title: \MarkdownPreviewWidthMode.title
+            )
+        }
+    }
+}
+
 struct EditorGeneralSettingsPageView: View {
     @ObservedObject var settings: AppSettings
     let onNavigate: (SettingsCategory) -> Void
@@ -44,6 +60,10 @@ struct EditorGeneralSettingsPageView: View {
                     .macideaPointer()
                     Spacer(minLength: 0)
                 }
+            }
+
+            MacIDEASettingsSection("Markdown Preview") {
+                MarkdownPreviewWidthRow(preference: settings.markdownPreviewWidth)
             }
 
             MacIDEASettingsSection("Web & HTML Preview") {

@@ -12,7 +12,7 @@ extension AppModel {
 
     var isAIAgentAvailable: Bool {
         workspaceURL != nil
-            && rightSidebarContributions.contains { $0.id == "ai.agent" }
+            && services.moduleRuntime.offersContribution("ai.agent", at: .rightSidebar)
     }
 
     var isAIAgentToolWindowSelected: Bool {

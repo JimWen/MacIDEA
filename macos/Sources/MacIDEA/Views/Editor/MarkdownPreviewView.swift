@@ -14,17 +14,65 @@ enum MarkdownPreviewDebounce {
     }
 }
 
+/// Retains completed render results across preview and tab lifetimes.
+@MainActor
+final class MarkdownPreviewHTMLCache {
+    struct Key: Hashable {
+        let documentID: UUID
+        let revision: UInt64
+        let themeKey: String
+    }
+
+    static let shared = MarkdownPreviewHTMLCache()
+    private let countLimit: Int
+    private let byteLimit: Int
+    private var entries: [(key: Key, html: String, bytes: Int)] = []
+    private var bytes = 0
+
+    init(countLimit: Int = 8, byteLimit: Int = 4 * 1_024 * 1_024) {
+        self.countLimit = countLimit
+        self.byteLimit = byteLimit
+    }
+
+    func html(for key: Key) -> String? {
+        guard let index = entries.firstIndex(where: { $0.key == key }) else { return nil }
+        let entry = entries.remove(at: index)
+        entries.append(entry)
+        return entry.html
+    }
+
+    func store(_ html: String, for key: Key) {
+        if let index = entries.firstIndex(where: { $0.key == key }) {
+            bytes -= entries.remove(at: index).bytes
+        }
+        let size = html.utf8.count
+        guard size <= byteLimit, countLimit > 0 else { return }
+        while entries.count >= countLimit || bytes + size > byteLimit {
+            bytes -= entries.removeFirst().bytes
+        }
+        entries.append((key, html, size))
+        bytes += size
+    }
+}
+
 struct MarkdownPreviewView: View {
-    @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var settings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var document: EditorDocument
-    var scrollPosition: Binding<MarkdownScrollPosition>? = nil
+    let workspaceURL: URL?
+    let renderer: any MarkdownRendering
+    var scrollChannel: MarkdownPreviewScrollChannel? = nil
+    var isVisible = true
     @State private var html = ""
+    @State private var renderedDocumentID: UUID?
     @State private var errorMessage: String?
-    @State private var isInitialRender = true
-    @State private var renderTask: Task<Void, Never>?
-    @State private var requestedRevision = 0
+    @State private var observedRevision: UInt64 = 0
+    @State private var retry = 0
+
+    private struct Request: Equatable {
+        let key: MarkdownPreviewHTMLCache.Key
+        let retry: Int
+    }
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -35,20 +83,26 @@ struct MarkdownPreviewView: View {
             isDarkAppearance: isDark
         )
         let themeKey = "\(resolvedTheme.rawValue)|\(resolvedScheme.id)|\(settings.themeRevision)|\(isDark ? "dark" : "light")"
+        let key = MarkdownPreviewHTMLCache.Key(documentID: document.id,
+            revision: document.bufferRevision, themeKey: themeKey)
+        // Reading this state invalidates the body only for edits to this document.
+        let _ = observedRevision
         ZStack {
             MarkdownPreviewWebView(
                 payload: .init(
-                    html: html,
+                    html: renderedDocumentID == document.id ? html : "",
+                    documentID: document.id,
                     documentURL: document.url,
-                    workspaceURL: model.workspaceURL,
+                    workspaceURL: workspaceURL,
                     appearance: resolvedScheme.isDark ? "dark" : "light",
                     themeKey: themeKey,
                     cssVariables: cssVariables
                 ),
-                scrollPosition: scrollPosition
+                widthPreference: settings.markdownPreviewWidth,
+                scrollChannel: isVisible ? scrollChannel : nil
             )
 
-            if isInitialRender {
+            if renderedDocumentID != document.id {
                 ProgressView()
                     .controlSize(.small)
                     .padding(12)
@@ -64,7 +118,7 @@ struct MarkdownPreviewView: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(3)
                     Button("Retry") {
-                        scheduleRender(immediate: true)
+                        retry &+= 1
                     }
                     .buttonStyle(.borderless)
                     .font(.system(size: 12))
@@ -80,46 +134,35 @@ struct MarkdownPreviewView: View {
             }
         }
         .background(MacIDEATheme.editor)
-        .onAppear {
-            scheduleRender(immediate: true)
+        .onReceive(document.textDidChange) {
+            observedRevision = document.bufferRevision
         }
-        .onChange(of: document.text) { _ in
-            scheduleRender(immediate: false)
-        }
-        .onChange(of: document.url) { _ in
-            scheduleRender(immediate: true)
-        }
-        .onDisappear {
-            renderTask?.cancel()
-        }
-    }
-
-    private func scheduleRender(immediate: Bool) {
-        renderTask?.cancel()
-        requestedRevision &+= 1
-        let revision = requestedRevision
-        let source = document.text
-        let delay = immediate ? 0 : MarkdownPreviewDebounce.nanoseconds(forByteCount: source.utf8.count)
-
-        renderTask = Task { @MainActor in
-            if delay > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: delay)
-                } catch {
-                    return
-                }
+        .task(id: isVisible ? Request(key: key, retry: retry) : nil) {
+            guard isVisible else { return }
+            if let cached = MarkdownPreviewHTMLCache.shared.html(for: key) {
+                html = cached
+                renderedDocumentID = document.id
+                errorMessage = nil
+                return
             }
-            guard !Task.isCancelled, revision == requestedRevision else { return }
             do {
-                let rendered = try await model.renderMarkdown(source)
-                guard !Task.isCancelled, revision == requestedRevision else { return }
+                let source = document.text
+                if renderedDocumentID == document.id && errorMessage == nil {
+                    try await Task.sleep(nanoseconds: MarkdownPreviewDebounce.nanoseconds(forByteCount: source.utf8.count))
+                }
+                try Task.checkCancellation()
+                let rendered = try await renderer.render(source)
+                try Task.checkCancellation()
+                guard document.bufferRevision == key.revision else { return }
+                MarkdownPreviewHTMLCache.shared.store(rendered.html, for: key)
                 html = rendered.html
                 errorMessage = nil
-                isInitialRender = false
+                renderedDocumentID = document.id
             } catch {
-                guard !Task.isCancelled, revision == requestedRevision else { return }
+                guard !Task.isCancelled, document.bufferRevision == key.revision else { return }
+                if renderedDocumentID != document.id { html = "" }
                 errorMessage = error.localizedDescription
-                isInitialRender = false
+                renderedDocumentID = document.id
             }
         }
     }

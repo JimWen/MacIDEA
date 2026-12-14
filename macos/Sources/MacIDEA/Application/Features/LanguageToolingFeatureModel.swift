@@ -7,7 +7,50 @@ import MacIDEALanguageIntelligenceModule
 /// coordinates the feature without exposing that workflow to views.
 @MainActor
 final class LanguageToolingFeatureModel: ObservableObject {
-    @Published private(set) var catalog: LanguageProviderCatalog
+    @Published private(set) var catalog: LanguageProviderCatalog {
+        didSet { updateCommandProvider() }
+    }
+    private var commandDocument: EditorDocument?
+    private var locationObservation: AnyCancellable?
+    private var syntaxObservation: AnyCancellable?
+    private var commandProvider: LanguageProviderDescriptor?
+    private var syntaxRevision: UInt64 = 0
+    private var localCommandFeatures: LanguageServerFeatureSet = []
+    var activeProviderOffersLanguageServer: Bool {
+        commandProvider?.capabilities.contains(.languageServer) == true
+    }
+
+    var activeCommandFeatures: LanguageServerFeatureSet {
+        // Plugin/settings writes refresh synchronously on the main actor. Cover registry writes
+        // from a worker before their main-actor notification has been delivered.
+        if syntaxRevision != LanguageSyntaxProfileRegistry.shared.revision { updateLocalCommandFeatures() }
+        guard let sessions = sessionsProvider() else { return [] }
+        let negotiated = commandProvider.flatMap { sessions.languageServerFeatures[$0.id] } ?? []
+        return negotiated.union(localCommandFeatures)
+    }
+
+    func selectCommandDocument(_ document: EditorDocument?) {
+        guard commandDocument !== document else { return }
+        commandDocument = document
+        locationObservation = document?.locationDidChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+            self?.updateCommandProvider()
+        }
+        updateCommandProvider()
+    }
+
+    private func updateCommandProvider() {
+        commandProvider = commandDocument.flatMap { catalog.provider(for: $0.url) }
+        updateLocalCommandFeatures()
+    }
+
+    private func updateLocalCommandFeatures() {
+        syntaxRevision = LanguageSyntaxProfileRegistry.shared.revision
+        guard let url = commandDocument?.url else { localCommandFeatures = []; return }
+        localCommandFeatures = sessionsProvider()?.localCommandFeatures(
+            for: url, languageID: commandProvider?.languageIdentifier(for: url)
+        ) ?? []
+    }
     @Published private(set) var catalogSnapshot: LanguageProviderCatalogSnapshot
     @Published private(set) var disabledProviderIDs: Set<String> = []
     private(set) var startupFailures: [String: String] = [:]
@@ -34,6 +77,21 @@ final class LanguageToolingFeatureModel: ObservableObject {
         self.catalogSnapshot = catalogSnapshot
         catalog = catalogSnapshot.catalog
         self.sessionsProvider = sessionsProvider
+        syntaxObservation = NotificationCenter.default.publisher(
+            for: LanguageSyntaxProfileRegistry.didChangeNotification, object: LanguageSyntaxProfileRegistry.shared
+        ).sink { @Sendable [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.syntaxProfilesDidChange() }
+            } else {
+                Task { @MainActor [weak self] in self?.syntaxProfilesDidChange() }
+            }
+        }
+    }
+
+    private func syntaxProfilesDidChange() {
+        guard commandDocument != nil else { return }
+        objectWillChange.send()
+        updateLocalCommandFeatures()
     }
 
     func configure(
@@ -50,6 +108,7 @@ final class LanguageToolingFeatureModel: ObservableObject {
         provider: @escaping @MainActor () -> LanguageToolingSessionManager?
     ) {
         sessionsProvider = provider
+        updateLocalCommandFeatures()
     }
 
     func resetWorkspaceState() {

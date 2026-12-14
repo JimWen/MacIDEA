@@ -77,63 +77,63 @@ struct MacDocumentEventRouter {
 final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable {
     private final class CallbackContext {
         weak var owner: MacDocumentObservation?
-        init(_ owner: MacDocumentObservation) { self.owner = owner }
+        let generation: OwnedFSEventStreamBox.Generation
+        init(_ owner: MacDocumentObservation, generation: OwnedFSEventStreamBox.Generation) {
+            self.owner = owner
+            self.generation = generation
+        }
     }
 
-    private static let observationQueue = DispatchQueue(
-        label: "app.macidea.document-observation",
-        qos: .utility
-    )
-
-    private let lock = NSRecursiveLock()
+    private let box = OwnedFSEventStreamBox(label: "app.macidea.document-observation")
+    private let lifetime = OwnedFSEventStreamBox.Generation()
+    private var generation = OwnedFSEventStreamBox.Generation()
+    private var undelivered = Set<URL>()
+    private var deliveryPending = false
     private var urls: [URL]
     private var eventRouter = MacDocumentEventRouter(precomputedDocuments: [])
     private var watchedRoots: [String] = []
     private let onChange: @Sendable ([URL]) -> Void
-    private var stream: FSEventStreamRef?
-    private var focusObserver: NSObjectProtocol?
-    private var cancelled = false
     private var knownFingerprints: [String: DocumentStatFingerprint?] = [:]
     private var streamRestartCountForTesting = 0
 
     init(urls: [URL], onChange: @escaping @Sendable ([URL]) -> Void) {
         self.urls = urls
         self.onChange = onChange
-        Self.observationQueue.async { [weak self] in
+        box.queue.async { [weak self] in
             self?.applyDocumentListOnQueue(urls, forceStreamRestart: true, emitOnlyStatChanged: true)
         }
-        focusObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
+    }
+
+    func refreshAfterActivation() {
+        box.queue.async { [weak self] in
             guard let self else { return }
-            Self.observationQueue.async { [weak self] in
-                self?.restartOnQueue(emitOnlyStatChanged: true)
-            }
+            self.applyDocumentListOnQueue(self.urls, forceStreamRestart: true, emitOnlyStatChanged: true)
         }
     }
 
     func update(urls nextURLs: [URL]) -> Bool {
-        lock.lock()
-        let isCancelled = cancelled
-        lock.unlock()
-        guard !isCancelled else { return false }
-        Self.observationQueue.async { [weak self] in
+        guard !lifetime.isCancelled else { return false }
+        box.queue.async { [weak self] in
             self?.applyDocumentListOnQueue(nextURLs, forceStreamRestart: false, emitOnlyStatChanged: false)
         }
         return true
     }
 
     #if DEBUG
+    /// Simulate a lost native stream while retaining the last observed fingerprints.
+    func interruptStreamForTesting(_ completion: @escaping @Sendable () -> Void) {
+        box.queue.async { [box] in
+            box.stopAndRelease()
+            completion()
+        }
+    }
+
     func waitForPendingUpdatesForTesting() {
-        Self.observationQueue.sync {}
+        box.queue.sync {}
     }
 
     var debugStreamRestartCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return streamRestartCountForTesting
+        box.queue.sync { streamRestartCountForTesting }
     }
     #endif
 
@@ -142,67 +142,51 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
         forceStreamRestart: Bool,
         emitOnlyStatChanged: Bool
     ) {
-        let rootsToStart: [String]?
-        let streamToStop: FSEventStreamRef?
-        let changedToEmit: [URL]
-        lock.lock()
-        if cancelled {
-            lock.unlock()
-            return
-        }
+        guard !lifetime.isCancelled else { return }
         urls = nextURLs
         let nextStandardPaths = Set(nextURLs.map { $0.standardizedFileURL.path })
         knownFingerprints = knownFingerprints.filter { nextStandardPaths.contains($0.key) }
 
-        let nextRoots = rebuildRouterAndRootsLocked(for: nextURLs, initializeFingerprints: true)
-        let rootsChanged = nextRoots != watchedRoots
-        if forceStreamRestart || rootsChanged || stream == nil {
+        undelivered = undelivered.filter { nextStandardPaths.contains($0.standardizedFileURL.path) }
+        let nextRoots = rebuildRouterAndRoots(for: nextURLs, initializeFingerprints: true)
+        if forceStreamRestart || nextRoots != watchedRoots || box.stream == nil {
+            generation.cancel()
+            generation = OwnedFSEventStreamBox.Generation()
+            deliveryPending = false
+            box.stopAndRelease()
             watchedRoots = nextRoots
-            streamToStop = stream
-            stream = nil
-            rootsToStart = nextRoots
-        } else {
-            streamToStop = nil
-            rootsToStart = nil
+            startStream(roots: nextRoots)
         }
-        changedToEmit = emitOnlyStatChanged ? collectStatChangedLocked() : []
-        lock.unlock()
+        deliver(emitOnlyStatChanged ? collectStatChanged() : [])
+    }
 
-        Self.stopAndRelease(streamToStop)
-        if let rootsToStart {
-            startStreamUnlocked(roots: rootsToStart)
-        }
-        if !changedToEmit.isEmpty {
-            onChange(changedToEmit)
+    private func deliver(_ urls: [URL]) {
+        undelivered.formUnion(urls)
+        guard !deliveryPending, !undelivered.isEmpty else { return }
+        let batch = undelivered.sorted { $0.path < $1.path }
+        let deliveryGeneration = generation
+        deliveryPending = true
+        // Keep the batch recoverable until the main queue has consumed it. Restarting
+        // a stream must not discard the only notification for an observed fingerprint.
+        undelivered.removeAll()
+        DispatchQueue.main.async { [weak self, lifetime, onChange] in
+            let current = !lifetime.isCancelled && !deliveryGeneration.isCancelled
+            if current { onChange(batch) }
+            self?.completeDelivery(batch, generation: deliveryGeneration, delivered: current)
         }
     }
 
-    private func restartOnQueue(emitOnlyStatChanged: Bool) {
-        let rootsToStart: [String]
-        let streamToStop: FSEventStreamRef?
-        let urlsToEmit: [URL]
-        lock.lock()
-        if cancelled {
-            lock.unlock()
-            return
-        }
-        rootsToStart = rebuildRouterAndRootsLocked(for: urls, initializeFingerprints: false)
-        watchedRoots = rootsToStart
-        streamToStop = stream
-        stream = nil
-        urlsToEmit = emitOnlyStatChanged ? collectStatChangedLocked() : urls
-        lock.unlock()
-
-        Self.stopAndRelease(streamToStop)
-        startStreamUnlocked(roots: rootsToStart)
-        if !urlsToEmit.isEmpty {
-            onChange(urlsToEmit)
+    private func completeDelivery(_ batch: [URL], generation: OwnedFSEventStreamBox.Generation, delivered: Bool) {
+        box.queue.async { [weak self] in
+            guard let self, !self.lifetime.isCancelled else { return }
+            if self.generation === generation { self.deliveryPending = false }
+            self.deliver(delivered ? [] : batch.filter { self.urls.contains($0) })
         }
     }
 
     /// Recomputes symlink targets off the MainActor on every update/restart so retargeted
     /// symlinks never stay pinned to an obsolete physical path or parent directory.
-    private func rebuildRouterAndRootsLocked(
+    private func rebuildRouterAndRoots(
         for targetURLs: [URL],
         initializeFingerprints: Bool
     ) -> [String] {
@@ -225,9 +209,9 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
         return rootSet.sorted()
     }
 
-    private func startStreamUnlocked(roots: [String]) {
+    private func startStream(roots: [String]) {
         guard !roots.isEmpty else { return }
-        let callbackContext = CallbackContext(self)
+        let callbackContext = CallbackContext(self, generation: generation)
         var context = FSEventStreamContext(version: 0,
             info: Unmanaged.passUnretained(callbackContext).toOpaque(),
             retain: { pointer in
@@ -241,6 +225,7 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
         let callback: FSEventStreamCallback = { _, context, eventCount, eventPaths, eventFlags, _ in
             guard let context, eventCount > 0 else { return }
             let callbackContext = Unmanaged<CallbackContext>.fromOpaque(context).takeUnretainedValue()
+            guard !callbackContext.generation.isCancelled else { return }
             let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
             let flags = Array(UnsafeBufferPointer(start: eventFlags, count: eventCount))
             callbackContext.owner?.changed(paths: paths, eventFlags: flags)
@@ -259,36 +244,14 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
             NSLog("Could not create document watch; saves remain guarded")
             return
         }
-        FSEventStreamSetDispatchQueue(createdStream, Self.observationQueue)
-        let started = FSEventStreamStart(createdStream)
-        if !started {
-            NSLog("Document watch unavailable; saves remain guarded")
-            FSEventStreamInvalidate(createdStream)
-            FSEventStreamRelease(createdStream)
-            return
-        }
-
-        let supersededStream: FSEventStreamRef?
-        let shouldDiscardCreated: Bool
-        lock.lock()
-        if cancelled {
-            supersededStream = nil
-            shouldDiscardCreated = true
-        } else {
-            supersededStream = stream
-            stream = createdStream
+        if box.start(createdStream) {
             streamRestartCountForTesting += 1
-            shouldDiscardCreated = false
-        }
-        lock.unlock()
-
-        Self.stopAndRelease(supersededStream)
-        if shouldDiscardCreated {
-            Self.stopAndRelease(createdStream)
+        } else {
+            NSLog("Document watch unavailable; saves remain guarded")
         }
     }
 
-    private func collectStatChangedLocked() -> [URL] {
+    private func collectStatChanged() -> [URL] {
         var changed: [URL] = []
         for url in urls {
             let key = url.standardizedFileURL.path
@@ -307,45 +270,22 @@ final class MacDocumentObservation: DocumentFileObservation, @unchecked Sendable
     }
 
     private func changed(paths: [String], eventFlags: [FSEventStreamEventFlags]) {
-        let affected: [URL]
-        lock.lock()
-        if cancelled {
-            lock.unlock()
-            return
-        }
-        affected = eventRouter.affectedDocuments(paths: paths, eventFlags: eventFlags)
+        guard !lifetime.isCancelled else { return }
+        let affected = eventRouter.affectedDocuments(paths: paths, eventFlags: eventFlags)
         for url in affected {
             knownFingerprints[url.standardizedFileURL.path] = DocumentStatFingerprint.capture(for: url)
         }
-        lock.unlock()
-        if !affected.isEmpty { onChange(affected) }
-    }
-
-    private static func stopAndRelease(_ stream: FSEventStreamRef?) {
-        guard let stream else { return }
-        FSEventStreamStop(stream)
-        FSEventStreamInvalidate(stream)
-        FSEventStreamRelease(stream)
+        deliver(affected)
     }
 
     func cancel() {
-        let streamToStop: FSEventStreamRef?
-        let observerToRemove: NSObjectProtocol?
-        lock.lock()
-        cancelled = true
-        streamToStop = stream
-        stream = nil
-        observerToRemove = focusObserver
-        focusObserver = nil
-        knownFingerprints.removeAll()
-        watchedRoots.removeAll()
-        lock.unlock()
-        // Never hold `lock` across FSEventStreamStop/Invalidate: an in-flight callback
-        // on `observationQueue` acquires `lock` and would otherwise AB-BA deadlock.
-        Self.stopAndRelease(streamToStop)
-        if let observerToRemove {
-            NotificationCenter.default.removeObserver(observerToRemove)
-        }
+        lifetime.cancel()
+        box.queue.async { [box] in box.stopAndRelease() }
+    }
+
+    func stopAndDrain() async {
+        cancel()
+        await box.drain()
     }
 
     deinit { cancel() }

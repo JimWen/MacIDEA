@@ -304,11 +304,7 @@ struct TerminalVirtualEnvironmentTests {
     private func cleanup(_ session: TerminalSession, identities: [MacTerminalProcessIdentity]) async {
         session.stop()
         for identity in identities { identity.signal(SIGKILL, in: identity.pid) }
-        for identity in identities {
-            let gate = TestGate()
-            MacStoppedChildProcessReaper().reapWhenExited(identity.pid) { gate.open() }
-            #expect(await gate.waitUntilOpen())
-        }
+        for identity in identities { await identity.expectReaped() }
         #expect(await MacTerminalProcessSession.waitForPendingStops())
     }
 }

@@ -9,18 +9,20 @@ struct RustWorkspaceOperations: WorkspaceOperations, Sendable {
 
     func snapshot(
         at rootURL: URL,
-        visibilityRules: FileVisibilityRules
+        visibilityRules: FileVisibilityRules,
+        canonicalRootPath: String
     ) -> WorkspaceSnapshot? {
         if let snapshot = core.snapshot(
             at: rootURL,
             hiddenDirectoryNames: visibilityRules.hiddenDirectoryNames,
             hiddenFilePatterns: visibilityRules.hiddenFilePatterns
-        )?.makeSnapshot(at: rootURL) {
+        )?.makeSnapshot(at: rootURL, canonicalRootPath: canonicalRootPath) {
             return snapshot
         }
         return FileSystemWorkspaceSnapshotBuilder().snapshot(
             at: rootURL,
-            visibilityRules: visibilityRules
+            visibilityRules: visibilityRules,
+            canonicalRootPath: canonicalRootPath
         )
     }
 

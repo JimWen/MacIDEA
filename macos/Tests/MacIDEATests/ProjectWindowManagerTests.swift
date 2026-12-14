@@ -8,6 +8,58 @@ import Testing
 @MainActor
 struct ProjectWindowManagerTests {
     @Test
+    func activationRecoversMissedExternalEditsOnlyAsEachWindowGainsFocus() async throws {
+        // Standalone editors have no workspace watcher. Suppress native events so
+        // the only way to reconcile a real disk edit is the activation callback.
+        let interrupted = DispatchGroup()
+        let files = MacWorkspaceFileOperations { urls, changed in
+            let watch = MacDocumentObservation(urls: urls, onChange: changed)
+            interrupted.enter()
+            watch.interruptStreamForTesting { interrupted.leave() }
+            return watch
+        }
+        try await withFixture(fileOperations: files) { fixture in
+            let manager = fixture.manager
+            let secondID = UUID()
+            let owners = [manager.activeSessions, manager.sessions(for: secondID)]
+            let urls = [fixture.alpha, fixture.beta].map { $0.appendingPathComponent("file.txt") }
+            var documents: [EditorDocument] = []
+            for (owner, url) in zip(owners, urls) {
+                let loaded = TestGate()
+                let observer = owner.activeModel.documentFeature.$standaloneFileLoadState.sink {
+                    if $0 == .loaded { loaded.open() }
+                }
+                defer { observer.cancel() }
+                owner.openStandaloneFile(url)
+                try #require(await loaded.waitUntilOpen())
+                documents.append(try #require(owner.activeModel.activeDocument))
+            }
+            let streamsStopped = TestGate()
+            interrupted.notify(queue: .main) { streamsStopped.open() }
+            try #require(await streamsStopped.waitUntilOpen())
+            let changes = [TestGate(), TestGate()]
+            let subscriptions = zip(documents, changes).map { document, gate in
+                document.textDidChange.sink { gate.open() }
+            }
+            defer { subscriptions.forEach { $0.cancel() } }
+            for url in urls { try Data("edited while inactive".utf8).write(to: url) }
+            let delegate = MacIDEAAppDelegate()
+            delegate.projectWindows = manager
+            delegate.focusedProjectWindowID = { manager.initialWindowID }
+            delegate.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
+            #expect(owners[1].activeModel.needsActivationRefresh)
+            try #require(await changes[0].waitUntilOpen())
+            #expect(documents[0].text == "edited while inactive")
+            #expect(documents[1].text == "original\n")
+            #expect(!changes[1].isOpen)
+            manager.activate(secondID)
+            #expect(!owners[1].activeModel.needsActivationRefresh)
+            try #require(await changes[1].waitUntilOpen())
+            #expect(documents[1].text == "edited while inactive")
+        }
+    }
+
+    @Test
     func defaultOpeningCreatesANativeTabWithoutReplacingTheSourceSession() async throws {
         try await withFixture { fixture in
             let manager = fixture.manager
@@ -670,8 +722,9 @@ struct ProjectWindowManagerTests {
         }
     }
 
-    private func withFixture(_ body: (WindowFixture) async throws -> Void) async throws {
-        let fixture = try WindowFixture()
+    private func withFixture(fileOperations: any WorkspaceFileOperations = MacWorkspaceFileOperations(),
+                             _ body: (WindowFixture) async throws -> Void) async throws {
+        let fixture = try WindowFixture(fileOperations: fileOperations)
         do {
             try await body(fixture)
         } catch {
@@ -721,7 +774,7 @@ private struct WindowFixture {
     var beta: URL { root.appendingPathComponent("beta") }
     var gamma: URL { root.appendingPathComponent("gamma") }
 
-    init() throws {
+    init(fileOperations: any WorkspaceFileOperations) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("macidea-windows-\(UUID())")
         do {
             for name in ["alpha", "beta", "gamma"] {
@@ -738,7 +791,7 @@ private struct WindowFixture {
         self.settings = settings
         manager = ProjectWindowManager(settings: settings) {
             AppModel(settings: settings, services: MacServiceContainer(
-                store: store, settings: settings, moduleLaunchMode: .safeMode
+                store: store, settings: settings, moduleLaunchMode: .safeMode, fileOperations: fileOperations
             ).services)
         }
     }

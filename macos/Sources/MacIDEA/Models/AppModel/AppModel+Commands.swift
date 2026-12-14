@@ -25,8 +25,13 @@ extension AppModel {
             project: { [weak self] in self?.projectCommandState() ?? ProjectCommandState() },
             sources: [objectWillChange, documentFeature.objectWillChange,
                       editorChrome.objectWillChange, keyboardShortcutFeature.objectWillChange,
-                      settings.objectWillChange]
+                      settings.objectWillChange, workspaceFeature.objectWillChange,
+                      workbenchDockFeature.objectWillChange, navigationHistoryFeature.objectWillChange,
+                      terminalPlacementFeature.objectWillChange, mediaFeature.objectWillChange,
+                      editorTabOrderFeature.objectWillChange, languageToolingFeature.objectWillChange]
         )
+        feature.observeModule(.git, changes: gitFeatureIfActive?.objectWillChange)
+        feature.observeModule(.debug, changes: genericDebugFeatureIfActive?.objectWillChange)
         commandStateFeatureStorage = feature
         return feature
     }
@@ -39,6 +44,101 @@ extension AppModel {
         )
     }
 
+    func isProjectCommandEnabled(_ command: ProjectMenuCommand) -> Bool {
+        var workspace: Bool { workspaceURL != nil }
+        var document: EditorDocument? { activeDocument }
+        var writable: Bool { document.map { !$0.isReadOnly } ?? false }
+        func available(_ id: ModuleID) -> Bool { services.moduleRuntime.isCommandAvailable(for: id) }
+        var git: Bool { workspace && available(.git) }
+        var repository: Bool { git && gitRepositoryRoot != nil }
+        var branch: Bool { repository && currentGitReference != nil && !isPerformingBranchOperation }
+        var search: Bool { workspace && available(.search) }
+        var execution: Bool { workspace && available(.execution) }
+        var language: Bool { available(.languageIntelligence) }
+        var history: Bool { available(.localHistory) }
+        var canEscalatePrecisionLSP: Bool {
+            isLightweightIntelligenceMode && workspace &&
+                languageToolingFeature.activeProviderOffersLanguageServer
+        }
+        var hasActiveFileGitChange: Bool {
+            document.flatMap { gitTreeStatusProjection.change(relativePath: $0.url.standardizedFileURL.path) } != nil
+        }
+        var debugPaused: Bool { genericDebugFeatureIfActive?.state == .paused }
+        switch command {
+        case .newProject, .openProject, .openFile, .cloneRepository, .settings,
+             .about, .languageSettings, .appearanceSettings, .checkUpdates: return true
+        case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure, .todo,
+             .database, .plugins, .hideAllToolWindows, .resetLayout,
+             .toggleSoftWrap, .zoomIn, .zoomOut, .resetZoom, .toggleLanguageIntelligenceMode:
+            return workspace
+        case .aiAgent: return workspace && isAIAgentAvailable
+        case .httpClient: return workspace && isHTTPClientAvailable
+        case .goTools: return workspace && isGoAvailable
+        case .cargoTools: return workspace && isCargoAvailable
+        case .splitRight: return openDocuments.count >= 2
+        case .closeSplit: return openDocuments.count >= 2
+        case .reloadFromDisk: return document != nil
+        case .save, .replaceInFile, .commentLine, .duplicateLine, .deleteLine, .moveLineUp, .moveLineDown:
+            return writable
+        case .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll,
+             .foldExpandRecursively, .foldCollapseRecursively, .foldSelection,
+             .extendSelection, .shrinkSelection, .jumpToMatchingDelimiter:
+            return document != nil && document?.documentTier.isVirtualized != true
+        case .saveAll: return documentFeature.hasWritableDirtyDocument
+        case .closeEditor:
+            return document != nil || activeMediaDocumentID != nil
+                || terminalPlacementFeature.activeEditorSessionID != nil || standaloneFileURL != nil
+        case .commit, .git, .showCommit, .showLog:
+            // A sleeping module has no live repository projection. Its
+            // tool-window command must remain able to wake the module.
+            return git
+        case .find, .searchEverywhere, .goToType, .goToFile, .findInFiles, .replaceInFiles: return search
+        case .recentFiles: return workspace
+        case .quickSwitchScheme: return true
+        case .fileStructurePopup: return document != nil
+        case .terminal: return workspace && available(.terminal)
+        case .run, .tests, .editConfigurations, .rescan, .runConfiguration, .stopRun: return execution
+        case .debug, .debugConfiguration, .stopDebug, .viewBreakpoints: return execution && available(.debug)
+        case .toggleBreakpoint: return document != nil && execution && available(.debug)
+        case .debugResume, .debugStepOver, .debugStepInto, .debugStepOut: return debugPaused
+        case .problems: return workspace && language
+        case .back: return canNavigateBack
+        case .forward: return canNavigateForward
+        case .selectInProjectView: return document.map { canRevealInProjectTree($0.url) } ?? false
+        case .nextError, .previousError: return document != nil
+        case .previousEditorTab, .nextEditorTab: return editorTabItems.count > 1
+        case .goToLine, .findInFile: return document != nil
+        case .inlineAIEdit: return writable && !(document?.documentTier.isVirtualized ?? false)
+        case .definition: return language && supportsLanguageServerFeature(.definition)
+        case .implementation:
+            return language && (supportsLanguageServerFeature(.implementation) || canEscalatePrecisionLSP)
+        case .usages: return language && supportsLanguageServerFeature(.references)
+        case .renameSymbol:
+            return language && writable && (supportsLanguageServerFeature(.rename) || canEscalatePrecisionLSP)
+        case .formatDocument:
+            let structuredWritable = writable && (document.map { isStructuredDataDocument($0.url) } ?? false)
+            return structuredWritable || (language && writable && (supportsLanguageServerFeature(.formatting) || canEscalatePrecisionLSP))
+        case .sourceActions:
+            return language && writable && (supportsLanguageServerFeature(.codeActions) || canEscalatePrecisionLSP)
+        case .refactorThis:
+            return language && writable && (supportsLanguageServerFeature(.rename) || supportsLanguageServerFeature(.codeActions) || canEscalatePrecisionLSP)
+        case .completeSymbol: return language && writable && supportsLanguageServerFeature(.completion)
+        case .parameterInfo: return language && supportsLanguageServerFeature(.signatureHelp)
+        case .quickDocumentation: return language && supportsLanguageServerFeature(.hover)
+        case .findNext, .findPrevious: return isFindBarVisible && findMatchCount > 0
+        case .restartLanguageServers: return workspace && language
+        case .fileHistory: return document != nil && history
+        case .projectHistory: return workspace && history
+        case .push, .update, .newBranch, .gitCompareWithBranch: return branch
+        case .fetch: return repository && !isPerformingBranchOperation
+        case .branches, .gitStashShelf, .gitWorktrees, .gitCreatePatch, .gitApplyPatch: return repository
+        case .toggleBlame, .gitFileHistory: return repository && document != nil
+        case .gitFileDiff, .gitFileRollback: return repository && hasActiveFileGitChange
+        case .mergeWindows, .detachWindow, .previousProject, .nextProject:
+            return workspace // The native window projection narrows this.
+        }
+    }
+
     func projectCommandState() -> ProjectCommandState {
         var result = ProjectCommandState()
         result.activeDocumentID = activeDocument?.id
@@ -46,108 +146,9 @@ extension AppModel {
         else if let document = activeDocument { result.activeEditorItem = .document(document.id) }
         else if let media = activeMediaDocument { result.activeEditorItem = .media(media.id) }
         result.currentReferenceID = currentGitReference?.id
-        let workspace = workspaceURL != nil
         let document = activeDocument
-        let writable = document.map { !$0.isReadOnly } ?? false
-        let modules = Dictionary(uniqueKeysWithValues: moduleSnapshots.map { ($0.manifest.id, $0) })
-        func available(_ id: ModuleID) -> Bool {
-            guard let snapshot = modules[id], !snapshot.isQuarantined,
-                  !snapshot.isSuppressedBySafeMode else { return false }
-            switch snapshot.state {
-            case .disabled, .failed: return false
-            default: return true
-            }
-        }
-        let git = workspace && available(.git)
-        let repository = git && gitRepositoryRoot != nil
-        let branch = repository && currentGitReference != nil && !isPerformingBranchOperation
-        let search = workspace && available(.search)
-        let execution = workspace && available(.execution)
-        let language = available(.languageIntelligence)
-        let history = available(.localHistory)
-        let canEscalatePrecisionLSP = isLightweightIntelligenceMode
-            && workspace
-            && document.map { languageProviderCatalog.provider(for: $0.url)?.capabilities.contains(.languageServer) == true } == true
-        let activeFileGitChange = document.flatMap {
-            gitTreeStatusProjection.change(relativePath: $0.url.standardizedFileURL.path)
-        }
-        let debugPaused = genericDebugFeatureIfActive?.state == .paused
         for command in ProjectMenuCommand.allCases {
-            let enabled: Bool
-            switch command {
-            case .newProject, .openProject, .openFile, .cloneRepository, .settings,
-                 .about, .languageSettings, .appearanceSettings, .checkUpdates: enabled = true
-            case .newFile, .newDirectory, .closeProject, .synchronize, .project, .structure, .todo,
-                 .database, .plugins, .hideAllToolWindows, .resetLayout,
-                 .toggleSoftWrap, .zoomIn, .zoomOut, .resetZoom, .toggleLanguageIntelligenceMode:
-                enabled = workspace
-            case .aiAgent: enabled = workspace && isAIAgentAvailable
-            case .httpClient: enabled = workspace && isHTTPClientAvailable
-            case .goTools: enabled = workspace && isGoAvailable
-            case .cargoTools: enabled = workspace && isCargoAvailable
-            case .splitRight: enabled = openDocuments.count >= 2
-            case .closeSplit: enabled = openDocuments.count >= 2
-            case .reloadFromDisk: enabled = document != nil
-            case .save, .replaceInFile, .commentLine, .duplicateLine, .deleteLine, .moveLineUp, .moveLineDown:
-                enabled = writable
-            case .foldExpand, .foldCollapse, .foldExpandAll, .foldCollapseAll,
-                 .foldExpandRecursively, .foldCollapseRecursively, .foldSelection,
-                 .extendSelection, .shrinkSelection, .jumpToMatchingDelimiter:
-                enabled = document != nil && document?.documentTier.isVirtualized != true
-            case .saveAll: enabled = openDocuments.contains { $0.isDirty && !$0.isReadOnly }
-            case .closeEditor:
-                enabled = document != nil || activeMediaDocument != nil
-                    || activeEditorTerminalSession != nil || standaloneFileURL != nil
-            case .commit, .git, .showCommit, .showLog:
-                // A sleeping module has no live repository projection. Its
-                // tool-window command must remain able to wake the module.
-                enabled = git
-            case .find, .searchEverywhere, .goToType, .goToFile, .findInFiles, .replaceInFiles: enabled = search
-            case .recentFiles: enabled = workspace
-            case .quickSwitchScheme: enabled = true
-            case .fileStructurePopup: enabled = document != nil
-            case .terminal: enabled = workspace && available(.terminal)
-            case .run, .tests, .editConfigurations, .rescan, .runConfiguration, .stopRun: enabled = execution
-            case .debug, .debugConfiguration, .stopDebug, .viewBreakpoints: enabled = execution && available(.debug)
-            case .toggleBreakpoint: enabled = document != nil && execution && available(.debug)
-            case .debugResume, .debugStepOver, .debugStepInto, .debugStepOut: enabled = debugPaused
-            case .problems: enabled = workspace && language
-            case .back: enabled = canNavigateBack
-            case .forward: enabled = canNavigateForward
-            case .selectInProjectView: enabled = document.map { canRevealInProjectTree($0.url) } ?? false
-            case .nextError, .previousError: enabled = document != nil
-            case .previousEditorTab, .nextEditorTab: enabled = editorTabItems.count > 1
-            case .goToLine, .findInFile: enabled = document != nil
-            case .inlineAIEdit: enabled = writable && !(document?.documentTier.isVirtualized ?? false)
-            case .definition: enabled = language && supportsLanguageServerFeature(.definition)
-            case .implementation:
-                enabled = language && (supportsLanguageServerFeature(.implementation) || canEscalatePrecisionLSP)
-            case .usages: enabled = language && supportsLanguageServerFeature(.references)
-            case .renameSymbol:
-                enabled = language && writable && (supportsLanguageServerFeature(.rename) || canEscalatePrecisionLSP)
-            case .formatDocument:
-                let structuredWritable = writable && (document.map { isStructuredDataDocument($0.url) } ?? false)
-                enabled = structuredWritable || (language && writable && (supportsLanguageServerFeature(.formatting) || canEscalatePrecisionLSP))
-            case .sourceActions:
-                enabled = language && writable && (supportsLanguageServerFeature(.codeActions) || canEscalatePrecisionLSP)
-            case .refactorThis:
-                enabled = language && writable && (supportsLanguageServerFeature(.rename) || supportsLanguageServerFeature(.codeActions) || canEscalatePrecisionLSP)
-            case .completeSymbol: enabled = language && writable && supportsLanguageServerFeature(.completion)
-            case .parameterInfo: enabled = language && supportsLanguageServerFeature(.signatureHelp)
-            case .quickDocumentation: enabled = language && supportsLanguageServerFeature(.hover)
-            case .findNext, .findPrevious: enabled = isFindBarVisible && findMatchCount > 0
-            case .restartLanguageServers: enabled = workspace && language
-            case .fileHistory: enabled = document != nil && history
-            case .projectHistory: enabled = workspace && history
-            case .push, .update, .newBranch, .gitCompareWithBranch: enabled = branch
-            case .fetch: enabled = repository && !isPerformingBranchOperation
-            case .branches, .gitStashShelf, .gitWorktrees, .gitCreatePatch, .gitApplyPatch: enabled = repository
-            case .toggleBlame, .gitFileHistory: enabled = repository && document != nil
-            case .gitFileDiff, .gitFileRollback: enabled = repository && activeFileGitChange != nil
-            case .mergeWindows, .detachWindow, .previousProject, .nextProject:
-                enabled = workspace // The native window projection narrows this.
-            }
-            if enabled { result.enabled.insert(command) }
+            if isProjectCommandEnabled(command) { result.enabled.insert(command) }
             if let id = command.shortcutID,
                let binding = keyboardShortcutFeature.primaryKeyPress(for: id) {
                 result.bindings[command] = binding
@@ -187,7 +188,7 @@ extension AppModel {
         guard !command.isApplicationCommand,
               commandContext(windowID: request.context.windowID) == request.context,
               request.matches(projectCommandState()), canBegin(),
-              projectCommandState().enabled.contains(command) else { return }
+              isProjectCommandEnabled(command) else { return }
         switch command {
         case .newFile:
             if let root = workspaceURL { requestCreateFile(in: root) }
@@ -328,7 +329,7 @@ extension AppModel {
     private func isMenuRequestCurrent(_ request: ProjectCommandRequest) -> Bool {
         !Task.isCancelled && commandContext(windowID: request.context.windowID) == request.context
             && request.matches(projectCommandState())
-            && projectCommandState().enabled.contains(request.command)
+            && isProjectCommandEnabled(request.command)
     }
 
     private func scheduleMenuCommand(

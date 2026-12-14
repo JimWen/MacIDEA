@@ -77,12 +77,7 @@ extension AppModel {
     }
 
     func projectTreeURL(for url: URL) -> URL? {
-        guard url.isFileURL else { return nil }
-        if let matchingFile = ProjectTreeLocator.matchingURL(for: url, among: projectFiles) {
-            return matchingFile
-        }
-        guard let rootNode else { return nil }
-        return ProjectTreeLocator.matchingURL(for: url, in: rootNode)
+        workspaceFeature.matchingTreeURL(for: url)
     }
 
     func revealInProjectTree(_ url: URL, isDirectory: Bool = false) {
@@ -104,8 +99,8 @@ extension AppModel {
         get { documentFeature.activeDocumentID }
         set {
             let previousDocumentID = documentFeature.activeDocumentID
-            documentFeature.activeDocumentID = newValue
             guard previousDocumentID != newValue else { return }
+            documentFeature.activeDocumentID = newValue
             activateCurrentDocumentLanguageServerIfAvailable()
         }
     }
@@ -400,8 +395,8 @@ extension AppModel {
     }
 
     func canPerformShortcutCommand(id: String) -> Bool {
-        if let command = ProjectMenuCommand.allCases.first(where: { $0.shortcutID == id }) {
-            return projectCommandState().enabled.contains(command)
+        if let command = ProjectMenuCommand.byShortcutID[id] {
+            return isProjectCommandEnabled(command)
         }
         return switch id {
         case "open-project", "settings", "toggle-language-intelligence-mode", "toggle-compact-mode":

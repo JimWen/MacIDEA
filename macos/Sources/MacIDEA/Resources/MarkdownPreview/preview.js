@@ -15,6 +15,40 @@
   let scrollReportFrame = 0;
   const mermaidSvgCache = new Map();
   let lastRawBlockHtmls = [];
+  let generation = '';
+  let mermaidRenderCount = 0;
+  let domPatchCount = 0;
+  const dependencies = new Map();
+
+  function loadDependency(name) {
+    if (!dependencies.has(name)) {
+      const promise = new Promise((resolve, reject) => {
+        const css = name.endsWith('.css');
+        const node = document.createElement(css ? 'link' : 'script');
+        node.onload = resolve;
+        node.onerror = () => {
+          dependencies.delete(name);
+          node.remove();
+          reject(new Error('Preview dependency unavailable: ' + name));
+        };
+        if (css) {
+          node.rel = 'stylesheet';
+          node.href = 'vendor/' + name;
+        } else {
+          node.src = 'vendor/' + name;
+        }
+        document.head.append(node);
+      });
+      dependencies.set(name, promise);
+    }
+    return dependencies.get(name);
+  }
+
+  function setLayoutMode(mode) {
+    document.documentElement.dataset.layout = mode === 'narrow' ? 'narrow' : 'wide';
+  }
+
+  function stats() { return { mermaidRenderCount, domPatchCount }; }
 
   let appliedCSSVariableKeys = [];
 
@@ -34,21 +68,35 @@
     }
   }
 
-  function scopedAssetURL(rawValue) {
+  function scopedAssetURL(rawValue, generation) {
     const raw = (rawValue || '').trim();
-    if (!raw || raw.startsWith('#')) return raw;
-    if (/^(https?:|data:|macidea-resource:)/i.test(raw)) return raw;
+    if (!raw || raw.startsWith('#') || /^(https?:|data:)/i.test(raw)) return raw;
     if (raw.startsWith('//')) return `https:${raw}`;
-    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return '';
-
-    const scope = raw.startsWith('/') ? 'workspace' : 'document';
-    const path = raw.startsWith('/') ? raw.slice(1) : raw;
-    return `macidea-resource://${scope}?path=${encodeURIComponent(path)}`;
+    let scope, path, fragment = '';
+    if (/^macidea-resource:/i.test(raw)) {
+      let url;
+      try { url = new URL(raw); } catch (_) { return ''; }
+      if (url.username || url.password || url.port || (url.pathname && url.pathname !== '/') ||
+          !['workspace', 'document'].includes(url.host) || url.searchParams.getAll('path').length !== 1) return '';
+      scope = url.host;
+      fragment = url.hash;
+      path = url.searchParams.get('path');
+    } else {
+      if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return '';
+      scope = raw.startsWith('/') ? 'workspace' : 'document';
+      const hash = raw.indexOf('#');
+      if (hash >= 0) fragment = raw.slice(hash);
+      const encodedPath = raw.split(/[?#]/, 1)[0];
+      try { path = decodeURIComponent(scope === 'workspace' ? encodedPath.slice(1) : encodedPath); }
+      catch (_) { return ''; }
+    }
+    if (!path || path.includes('\0') || path.startsWith('/') || !/^[0-9]+$/.test(generation)) return '';
+    return `macidea-resource://${scope}?path=${encodeURIComponent(path)}&gen=${generation}${fragment}`;
   }
 
-  function rewriteLocalAssets(root) {
+  function rewriteLocalAssets(root, generation) {
     root.querySelectorAll('img[src], video[src], audio[src], source[src]').forEach(element => {
-      const scoped = scopedAssetURL(element.getAttribute('src'));
+      const scoped = scopedAssetURL(element.getAttribute('src'), generation);
       if (scoped) element.setAttribute('src', scoped);
       else element.removeAttribute('src');
     });
@@ -136,55 +184,96 @@
     });
   }
 
-  async function renderMermaid(root, version) {
-    if (!window.mermaid) return;
-    const dark = document.documentElement.dataset.theme === 'dark';
-    const themeKey = dark ? 'dark' : 'neutral';
-    window.mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: 'strict',
-      theme: themeKey,
-      fontFamily: '-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif',
-      flowchart: { htmlLabels: false, useMaxWidth: true },
-      sequence: { useMaxWidth: true }
-    });
+  let diagramSequence = 0;
+  let renderingDiagrams = false;
+  const visibleDiagrams = new Set();
+  const renderingCodes = new WeakSet();
+  const observedDiagrams = new Set();
+  const diagramObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) visibleDiagrams.add(entry.target);
+      else visibleDiagrams.delete(entry.target);
+    }
+    void renderVisibleDiagrams();
+  }, { rootMargin: '128px' });
 
-    const diagrams = Array.from(root.querySelectorAll('pre > code.language-mermaid'));
-    await Promise.all(diagrams.map(async (code, index) => {
-      const source = code.textContent || '';
-      const pre = code.parentElement;
-      const cacheKey = `${themeKey}|${source}`;
-      const cachedSvg = mermaidSvgCache.get(cacheKey);
-      if (cachedSvg) {
-        const shell = document.createElement('div');
-        shell.className = 'diagram-shell mermaid-shell';
-        if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
-        shell.innerHTML = cachedSvg;
-        pre.replaceWith(shell);
-        return;
+  function forgetDiagram(code) {
+    diagramObserver.unobserve(code);
+    observedDiagrams.delete(code);
+    visibleDiagrams.delete(code);
+  }
+
+  function observeDiagrams() {
+    for (const code of observedDiagrams) {
+      if (!content.contains(code)) forgetDiagram(code);
+    }
+    for (const code of content.querySelectorAll('pre > code.language-mermaid')) {
+      if (!observedDiagrams.has(code) && !renderingCodes.has(code) && !code.parentElement.querySelector('.diagram-error')) {
+        observedDiagrams.add(code);
+        diagramObserver.observe(code);
       }
-      try {
-        const result = await window.mermaid.render(`macidea-mermaid-${version}-${index}`, source);
-        if (version !== renderVersion) return;
-        if (mermaidSvgCache.size >= 64) {
-          const oldestKey = mermaidSvgCache.keys().next().value;
-          mermaidSvgCache.delete(oldestKey);
-        }
-        mermaidSvgCache.set(cacheKey, result.svg);
-        const shell = document.createElement('div');
-        shell.className = 'diagram-shell mermaid-shell';
-        if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
-        shell.innerHTML = result.svg;
-        pre.replaceWith(shell);
-        result.bindFunctions?.(shell);
-      } catch (_) {
-        pre.classList.add('diagram-source-fallback');
-        const message = document.createElement('div');
-        message.className = 'diagram-error';
-        message.textContent = 'Mermaid could not render this diagram. Showing its source instead.';
-        pre.before(message);
+    }
+  }
+
+  function diagramError(pre, text) {
+    pre.classList.add('diagram-source-fallback');
+    const message = document.createElement('span');
+    message.className = 'diagram-error';
+    message.textContent = text;
+    pre.prepend(message);
+  }
+
+  async function renderVisibleDiagrams() {
+    if (renderingDiagrams) return;
+    renderingDiagrams = true;
+    try {
+      while (visibleDiagrams.size) {
+        const code = visibleDiagrams.values().next().value;
+        forgetDiagram(code);
+        if (!content.contains(code)) continue;
+        renderingCodes.add(code);
+        try { await renderDiagram(code); } finally { renderingCodes.delete(code); }
+        // Give WebKit a presentation opportunity between CPU-heavy diagrams.
+        if (visibleDiagrams.size) await new Promise(resolve => setTimeout(resolve, 0));
       }
-    }));
+    } finally {
+      renderingDiagrams = false;
+    }
+  }
+
+  async function renderDiagram(code) {
+    const source = code.textContent || '';
+    const pre = code.parentElement;
+    const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'neutral';
+    const cacheKey = `${theme}|${source}`;
+    try {
+      let svg = mermaidSvgCache.get(cacheKey);
+      let bind;
+      if (!svg) {
+        await loadDependency('mermaid.min.js');
+        if (!content.contains(pre)) return;
+        window.mermaid.initialize({
+          startOnLoad: false, securityLevel: 'strict', theme,
+          fontFamily: '-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif',
+          flowchart: { htmlLabels: false, useMaxWidth: true }, sequence: { useMaxWidth: true }
+        });
+        mermaidRenderCount++;
+        const result = await window.mermaid.render(`macidea-mermaid-${++diagramSequence}`, source);
+        if (!content.contains(pre)) return;
+        svg = result.svg;
+        bind = result.bindFunctions;
+        if (mermaidSvgCache.size >= 64) mermaidSvgCache.delete(mermaidSvgCache.keys().next().value);
+        mermaidSvgCache.set(cacheKey, svg);
+      }
+      const shell = document.createElement('div');
+      shell.className = 'diagram-shell mermaid-shell';
+      if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
+      shell.innerHTML = svg;
+      pre.replaceWith(shell);
+      bind?.(shell);
+    } catch (_) {
+      if (content.contains(pre)) diagramError(pre, 'Mermaid could not render this diagram. Showing its source instead.');
+    }
   }
 
   function escapedMarkmapSource(source) {
@@ -205,20 +294,16 @@
     });
   }
 
-  function destroyAllMarkmaps() {
-    markmapInstances.forEach(instance => instance.destroy?.());
-    markmapInstances.clear();
-  }
-
   function renderMarkmaps(root) {
     if (!window.markmap?.Transformer || !window.markmap?.Markmap) return;
 
     root.querySelectorAll('pre > code.language-markmap').forEach(code => {
       const pre = code.parentElement;
+      let shell;
       try {
         const transformer = new window.markmap.Transformer([]);
         const transformed = transformer.transform(escapedMarkmapSource(code.textContent || ''));
-        const shell = document.createElement('div');
+        shell = document.createElement('div');
         shell.className = 'diagram-shell markmap-shell';
         if (pre.dataset.sourcepos) shell.dataset.sourcepos = pre.dataset.sourcepos;
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -239,11 +324,8 @@
           if (!/^(https?:|mailto:|#)/i.test(href)) anchor.removeAttribute('href');
         });
       } catch (_) {
-        pre.classList.add('diagram-source-fallback');
-        const message = document.createElement('div');
-        message.className = 'diagram-error';
-        message.textContent = 'Markmap could not render this diagram. Showing its source instead.';
-        pre.before(message);
+        if (shell?.isConnected) shell.replaceWith(pre);
+        diagramError(pre, 'Markmap could not render this diagram. Showing its source instead.');
       }
     });
   }
@@ -314,14 +396,14 @@
 
   function restoreScrollRatio(ratio) {
     const extent = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-    window.scrollTo(0, Math.max(0, Math.min(1, ratio)) * extent);
+    window.scrollTo({ top: Math.max(0, Math.min(1, ratio)) * extent, behavior: 'instant' });
   }
 
   function reportScrollRatio() {
     scrollReportFrame = 0;
     if (performance.now() < suppressScrollReportsUntil) return;
     const handler = window.webkit?.messageHandlers?.markdownScrollSync;
-    handler?.postMessage(currentScrollRatio());
+    handler?.postMessage({ generation, ratio: currentScrollRatio() });
   }
 
   function scheduleScrollReport() {
@@ -341,64 +423,72 @@
    * leaves unchanged Mermaid diagrams, Markmaps, and KaTeX blocks intact
    * with zero visual flicker.
    */
-  async function patchContentBlocks(html, themeChanged, version) {
+  function blockSignature(node) {
+    if (node.nodeType !== Node.ELEMENT_NODE) return '#text:' + node.textContent;
+    // Comrak moves source positions after an edit above an otherwise identical block.
+    // Strip only attributes on actual elements, preserving literal text and code.
+    const positions = [node, ...node.querySelectorAll('[data-sourcepos]')]
+      .filter(element => element.hasAttribute('data-sourcepos'))
+      .map(element => [element, element.getAttribute('data-sourcepos')]);
+    for (const [element] of positions) element.removeAttribute('data-sourcepos');
+    const signature = node.outerHTML;
+    for (const [element, value] of positions) element.setAttribute('data-sourcepos', value);
+    return signature;
+  }
+
+  function patchContentBlocks(html, reset) {
     const template = document.createElement('template');
     template.innerHTML = html;
-    const incomingNodes = Array.from(template.content.childNodes);
-    const incomingSignatures = incomingNodes.map(node =>
-      node.nodeType === Node.ELEMENT_NODE ? node.outerHTML : `#text:${node.textContent}`
-    );
+    const incoming = Array.from(template.content.childNodes);
+    const signatures = incoming.map(blockSignature);
+    rewriteLocalAssets(template.content, generation);
+    const old = Array.from(content.childNodes);
+    const available = new Map();
+    if (!reset && old.length === lastRawBlockHtmls.length) {
+      for (let i = old.length - 1; i >= 0; i--) {
+        const key = lastRawBlockHtmls[i];
+        if (!available.has(key)) available.set(key, []);
+        available.get(key).push(old[i]);
+      }
+    }
+    const keep = new Set();
+    const next = incoming.map((node, index) => {
+      const prior = available.get(signatures[index])?.pop();
+      if (!prior) return node;
+      keep.add(prior);
+      if (prior.dataset && node.dataset?.sourcepos) prior.dataset.sourcepos = node.dataset.sourcepos;
+      return prior;
+    });
+    for (const node of old) {
+      if (!keep.has(node)) {
+        destroyMarkmapsIn(node);
+        node.remove();
+        domPatchCount++;
+      }
+    }
+    let cursor = content.firstChild;
+    for (const node of next) {
+      if (node !== cursor) {
+        content.insertBefore(node, cursor);
+        domPatchCount++;
+      }
+      cursor = node.nextSibling;
+    }
+    lastRawBlockHtmls = signatures;
+  }
 
-    if (themeChanged || content.childNodes.length !== lastRawBlockHtmls.length) {
-      destroyAllMarkmaps();
-      content.replaceChildren(...incomingNodes);
-      lastRawBlockHtmls = incomingSignatures;
-      rewriteLocalAssets(content);
-      renderMath(content);
-      enhanceCodeBlocks(content);
-      renderMarkmaps(content);
-      setupImages(content);
-      await renderMermaid(content, version);
-      return;
-    }
+  async function enhanceMath(version) {
+    if (!content.querySelector('[data-math-style]:not([data-katex-rendered])')) return;
+    await Promise.all([loadDependency('katex.min.css'), loadDependency('katex.min.js')]);
+    if (version === renderVersion) renderMath(content);
+  }
 
-    const dirtyRoots = [];
-    const maxLen = Math.max(incomingNodes.length, lastRawBlockHtmls.length);
-    for (let i = 0; i < maxLen; i++) {
-      if (i >= incomingNodes.length) {
-        while (content.childNodes.length > incomingNodes.length) {
-          destroyMarkmapsIn(content.lastChild);
-          content.lastChild?.remove();
-        }
-        break;
-      }
-      if (incomingSignatures[i] === lastRawBlockHtmls[i]) {
-        continue;
-      }
-      const wrapper = document.createElement('div');
-      wrapper.append(incomingNodes[i]);
-      rewriteLocalAssets(wrapper);
-      renderMath(wrapper);
-      enhanceCodeBlocks(wrapper);
-      renderMarkmaps(wrapper);
-      setupImages(wrapper);
-      const patchedNode = wrapper.firstChild;
-      if (patchedNode) {
-        if (i < content.childNodes.length) {
-          destroyMarkmapsIn(content.childNodes[i]);
-          content.replaceChild(patchedNode, content.childNodes[i]);
-        } else {
-          content.append(patchedNode);
-        }
-        if (patchedNode.nodeType === Node.ELEMENT_NODE) {
-          dirtyRoots.push(patchedNode);
-        }
-      }
-    }
-    lastRawBlockHtmls = incomingSignatures;
-    for (const root of dirtyRoots) {
-      await renderMermaid(root, version);
-    }
+  async function enhanceMarkmaps(version) {
+    if (!content.querySelector('pre > code.language-markmap')) return;
+    await loadDependency('d3.min.js');
+    await loadDependency('markmap-lib.min.js');
+    await loadDependency('markmap-view.min.js');
+    if (version === renderVersion) renderMarkmaps(content);
   }
 
   async function update(payload) {
@@ -411,11 +501,23 @@
     const nextThemeKey = payload?.themeKey || document.documentElement.dataset.theme;
     document.documentElement.dataset.themeKey = nextThemeKey;
     const themeChanged = prevTheme !== document.documentElement.dataset.theme || prevThemeKey !== nextThemeKey;
-    await patchContentBlocks(payload?.html || '', themeChanged, version);
-    if (version !== renderVersion) return false;
+    const nextGeneration = String(payload?.generation ?? '');
+    const scopeChanged = generation !== nextGeneration;
+    if (scopeChanged) closeImage();
+    generation = nextGeneration;
+    patchContentBlocks(payload?.html || '', themeChanged || scopeChanged);
+    enhanceCodeBlocks(content);
+    setupImages(content);
+    observeDiagrams();
+    // Rich rendering stays outside the host's serialized payload/layout/scroll slot.
+    void Promise.allSettled([enhanceMath(version), enhanceMarkmaps(version)]);
     buildTOC();
     if (initialScrollCommandVersion === scrollCommandVersion) {
-      requestAnimationFrame(() => restoreScrollRatio(scrollRatio));
+      requestAnimationFrame(() => {
+        if (version === renderVersion && initialScrollCommandVersion === scrollCommandVersion) {
+          restoreScrollRatio(scopeChanged ? 0 : scrollRatio);
+        }
+      });
     }
     return true;
   }
@@ -439,5 +541,5 @@
   });
   window.addEventListener('scroll', scheduleScrollReport, { passive: true });
 
-  window.MacIDEAPreview = Object.freeze({ update, setScrollRatio });
+  window.MacIDEAPreview = Object.freeze({ update, setScrollRatio, setLayoutMode, stats });
 })();

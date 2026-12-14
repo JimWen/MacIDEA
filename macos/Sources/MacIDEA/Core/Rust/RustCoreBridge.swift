@@ -72,11 +72,23 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
     struct WorkspaceSnapshotPayload: Decodable, Sendable {
         let root: WorkspaceNodePayload
         let files: [String]
+        let hasJavaSourceFiles: Bool
 
-        func makeSnapshot(at rootURL: URL) -> WorkspaceSnapshot {
+        private enum CodingKeys: String, CodingKey { case root, files, hasJavaSourceFiles }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            root = try container.decode(WorkspaceNodePayload.self, forKey: .root)
+            files = try container.decode([String].self, forKey: .files)
+            hasJavaSourceFiles = try container.decodeIfPresent(Bool.self, forKey: .hasJavaSourceFiles)
+                ?? files.contains { ($0 as NSString).pathExtension.lowercased() == "java" }
+        }
+
+        func makeSnapshot(at rootURL: URL, canonicalRootPath physicalRoot: String) -> WorkspaceSnapshot {
             WorkspaceSnapshot(
-                root: root.makeFileNode(at: rootURL),
-                files: files.map { rootURL.appendingPathComponent($0) }
+                root: root.makeFileNode(at: rootURL, canonicalRoot: physicalRoot, insideSourceRoot: false),
+                files: files.map { rootURL.appendingPathComponent($0) },
+                canonicalRootPath: physicalRoot, hasJavaSourceFiles: hasJavaSourceFiles
             )
         }
     }
@@ -2820,10 +2832,11 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
         )
     }
 
-    func markdownRender(_ source: String) -> Result<MarkdownRenderPayload, CoreCallError> {
+    func markdownRender(_ source: String, operationID: String? = nil) -> Result<MarkdownRenderPayload, CoreCallError> {
         executeResult(
             command: "markdown.render",
-            payload: MarkdownRenderRequest(source: source)
+            payload: MarkdownRenderRequest(source: source),
+            operationID: operationID
         )
     }
 
@@ -3747,19 +3760,20 @@ struct RustCoreBridge: Sendable, IncrementalLanguageServerRuntimeCore {
 }
 
 private extension RustCoreBridge.WorkspaceNodePayload {
-    func makeFileNode(at rootURL: URL) -> FileNode {
-        makeFileNode(at: rootURL, insideSourceRoot: false)
-    }
 
     /// 把只含单个子目录的中间包压缩成一行（IDEA 的 Compact Middle Packages）。
     /// 规则对齐 TreeViewUtil.isEmptyMiddlePackage：唯一的子节点是目录、且当前
     /// 目录下没有文件时才压缩。只在源码根之下压缩，src/main/java 之外的目录树
     /// 保持原样，否则普通项目里任意的单层目录也会被合并，反而更难看懂。
-    private func makeFileNode(at rootURL: URL, insideSourceRoot: Bool) -> FileNode {
+    func makeFileNode(at rootURL: URL, canonicalRoot: String, insideSourceRoot: Bool) -> FileNode {
+        func canonical(_ relativePath: String) -> String {
+            if relativePath.isEmpty { return canonicalRoot }
+            return (canonicalRoot == "/" ? "/" : canonicalRoot + "/") + relativePath
+        }
         let url = path.isEmpty ? rootURL : rootURL.appendingPathComponent(path)
 
         guard isDirectory else {
-            return FileNode(url: url, isDirectory: false, children: nil)
+            return FileNode(url: url, isDirectory: false, children: nil, canonicalPath: canonical(path))
         }
 
         let selfIsSourceRoot = MacIDEAIcons.isSourceRootDirectory(url)
@@ -3785,10 +3799,11 @@ private extension RustCoreBridge.WorkspaceNodePayload {
             url: nodeURL,
             isDirectory: true,
             children: node.children?.map {
-                $0.makeFileNode(at: rootURL, insideSourceRoot: childrenInsideSourceRoot)
+                $0.makeFileNode(at: rootURL, canonicalRoot: canonicalRoot, insideSourceRoot: childrenInsideSourceRoot)
             },
             collapsedAncestorPaths: collapsed,
-            isInsideSourceRoot: insideSourceRoot
+            isInsideSourceRoot: insideSourceRoot,
+            canonicalPath: canonical(node.path)
         )
     }
 }

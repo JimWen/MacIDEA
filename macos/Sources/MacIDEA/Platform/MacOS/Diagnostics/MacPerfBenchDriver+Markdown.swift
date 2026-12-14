@@ -14,8 +14,7 @@ extension MacPerfBenchDriver {
         if mode == .editor || mode == .split {
             try await waitForEditor(document.url, in: model, window: window)
             if mode == .split {
-                // The pooled editor may still be visible while SwiftUI schedules the
-                // mode change. Require its actual replacement in the split hierarchy.
+                // Require both rendered surfaces after the mode action.
                 try await wait("mounted split editor and preview") {
                     self.visibleView(WKWebView.self, in: window.contentView) != nil &&
                         self.editor(window, document: document) != nil
@@ -39,8 +38,7 @@ extension MacPerfBenchDriver {
     }
 
     func readyPreview(_ window: NSWindow) async throws -> WKWebView {
-        // SwiftUI may replace the split WebView during navigation. Follow the currently
-        // mounted view on each observation. buildTOC() runs after Mermaid rendering.
+        // Follow the visible view and wait for rich content in the initial viewport.
         let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         var state = "waiting for template"
         while ContinuousClock.now < deadline {
@@ -49,6 +47,10 @@ extension MacPerfBenchDriver {
                 state = try await evaluate("""
                     if (!document.querySelector('#toc-list a')) return 'waiting for rendered headings';
                     if (![...document.querySelectorAll('#content img')].every(img => img.complete)) return 'waiting for images';
+                    if ([...document.querySelectorAll('pre > code.language-mermaid')].some(code => {
+                        const rect = code.getBoundingClientRect();
+                        return rect.bottom >= -128 && rect.top <= innerHeight + 128;
+                    })) return 'waiting for a visible diagram';
                     return 'ready';
                     """, in: view) as? String ?? "unknown DOM state"
                 if state == "ready", view.window === window {
@@ -82,19 +84,38 @@ extension MacPerfBenchDriver {
     }
 
     func widthTransition(narrow: Bool, in webView: WKWebView) async throws -> (Double, Int, Int) {
+        guard let toggle = visibleView(PerfBenchWidthToggle.Target.self, in: webView.window?.contentView)?.toggle else {
+            throw Failure("Missing mounted Markdown width toggle")
+        }
+        // Arm the observer before clicking. The measured action follows the same
+        // preference change and WebKit bridge as the toolbar.
+        _ = try await evaluate("""
+            const root = document.documentElement;
+            if (root.dataset.layout === mode) throw Error('Width transition must change layout');
+            const before = window.MacIDEAPreview.stats();
+            window.macideaBenchWidth = new Promise((resolve, reject) => {
+                const observer = new MutationObserver(() => {
+                    if (root.dataset.layout !== mode) return;
+                    observer.disconnect();
+                    requestAnimationFrame(() => {
+                        clearTimeout(timeout);
+                        const after = window.MacIDEAPreview.stats();
+                        resolve({ mermaid: after.mermaidRenderCount - before.mermaidRenderCount,
+                                  patch: after.domPatchCount - before.domPatchCount });
+                    });
+                });
+                const timeout = setTimeout(() => {
+                    observer.disconnect();
+                    reject(Error('Width action did not reach a frame'));
+                }, 5000);
+                observer.observe(root, { attributes: true, attributeFilter: ['data-layout'] });
+            });
+            return true;
+            """, in: webView, arguments: ["mode": narrow ? "narrow" : "wide"])
         var deltas: [String: Int]?
         let ms = try await measure("markdown_width_mode_switch") {
-            let result = try await evaluate("""
-                const api = window.MacIDEAPreview;
-                const {mermaidRenderCount: m, domPatchCount: d} = api.stats();
-                await api.setLayoutMode(mode);
-                await new Promise(requestAnimationFrame);
-                const after = api.stats();
-                const mermaid = after.mermaidRenderCount - m, patch = after.domPatchCount - d;
-                if (![mermaid, patch].every(Number.isSafeInteger)) throw Error('Unavailable preview counters');
-                return { mermaid, patch };
-                """, in: webView, arguments: ["mode": narrow ? "narrow" : "wide"])
-            deltas = result as? [String: Int]
+            toggle()
+            deltas = try await evaluate("return await window.macideaBenchWidth", in: webView) as? [String: Int]
         }
         guard let mermaid = deltas?["mermaid"], let patch = deltas?["patch"] else {
             throw Failure("Incomplete preview render statistics")

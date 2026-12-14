@@ -427,7 +427,28 @@ private final class ProjectTreeActions: @unchecked Sendable {
     // Button and context-menu closures are not MainActor-isolated under the
     // Swift 6 test/release check. Keep these methods synchronous and hop.
     nonisolated func openFile(_ url: URL) {
-        Task { @MainActor in self.model.openFile(url) }
+        MainActor.assumeIsolated {
+            if NSApp.currentEvent?.clickCount == 2 {
+                if model.documentFeature.isLoadingForActivation(url) { return }
+                if let document = model.activeDocument, document.url.standardizedFileURL == url.standardizedFileURL,
+                   model.activeMediaDocumentID == nil, model.activeEditorTerminalSession == nil,
+                   let window = NSApp.keyWindow, let content = window.contentView {
+                    @MainActor func editor(in view: NSView) -> CodeTextView? {
+                        guard !view.isHidden, view.alphaValue > 0 else { return nil }
+                        if let text = view as? CodeTextView, text.documentID == document.id { return text }
+                        for child in view.subviews {
+                            if let text = editor(in: child) { return text }
+                        }
+                        return nil
+                    }
+                    if let text = editor(in: content) {
+                        window.makeFirstResponder(text)
+                        return
+                    }
+                }
+            }
+            model.openFile(url)
+        }
     }
     nonisolated func runExecutable(_ url: URL) {
         Task { @MainActor in self.model.runExecutable(url) }

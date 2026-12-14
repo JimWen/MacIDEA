@@ -10,6 +10,10 @@ struct ProjectCommandContext: Equatable, Hashable, Sendable {
 }
 
 enum ProjectMenuCommand: String, CaseIterable, Sendable {
+    static let byShortcutID = Dictionary(allCases.compactMap { command in
+        command.shortcutID.map { ($0, command) }
+    }, uniquingKeysWith: { first, _ in first })
+
     case newProject, newFile, newDirectory, openProject, openFile, cloneRepository
     case closeProject, save, saveAll, closeEditor, synchronize, reloadFromDisk, settings, about, checkUpdates
     case project, structure, commit, find, todo, database, git, terminal, run, debug, tests, problems

@@ -82,6 +82,31 @@ struct DocumentPreviewModePicker: View {
     }
 }
 
+struct MarkdownPreviewWidthToggle: View {
+    @ObservedObject var preference: MarkdownPreviewWidthPreference
+
+    var body: some View {
+        Button(action: preference.toggle) {
+            Image(systemName: preference.mode == .wide
+                  ? "arrow.left.and.right" : "arrow.right.and.left")
+        }
+        .macideaIconButton()
+        .help(Text(preference.mode == .wide ? "Use narrow preview" : "Use wide preview"))
+        .accessibilityLabel(Text("Preview width"))
+        .accessibilityValue(Text(LocalizedStringKey(preference.mode.title)))
+        .background {
+            if PerfBenchPreviewPicker.enabled { PerfBenchWidthToggle(toggle: preference.toggle) }
+        }
+    }
+}
+
+struct PerfBenchWidthToggle: NSViewRepresentable {
+    let toggle: () -> Void
+    final class Target: NSView { var toggle: (() -> Void)? }
+    func makeNSView(context: Context) -> Target { Target() }
+    func updateNSView(_ view: Target, context: Context) { view.toggle = toggle }
+}
+
 /// Exposes the mounted picker's normal action to the isolated GUI benchmark.
 struct PerfBenchPreviewPicker: NSViewRepresentable {
     static let enabled = getenv("MACIDEA_PERF_BENCH_SCENARIO") != nil

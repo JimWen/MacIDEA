@@ -244,8 +244,13 @@ extension AppModel {
         showNotification(String(localized: "Java service is preparing"))
     }
 
+    private var isJavaLanguageModuleActive: Bool {
+        languageToolingSessionsIfActive?.hasRunningServer(providerID: "java") == true
+    }
+
     func handleJavaWorkspaceFileChanges(_ changes: [WorkspaceFileChange]) {
-        guard let workspaceURL,
+        guard !isLightweightIntelligenceMode, workspaceFeature.hasJavaSourceFiles,
+              isJavaLanguageModuleActive, let workspaceURL,
               let policy = services.javaOperations.javaWorkspacePolicy(
                 at: workspaceURL,
                 files: projectFiles,

@@ -53,7 +53,7 @@ swift "${SWIFT_BUILD_ARGS[@]}" \
 
 BRIDGE_BINARY="$(mktemp -t macidea-rust-bridge).out"
 trap 'rm -f "$BRIDGE_BINARY"' EXIT
-MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+MACOS_SDK="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
 swiftc scripts/RustCoreBridgeVerification.swift \
     macos/Sources/MacIDEARustCore/bridge.c \
     -sdk "$MACOS_SDK" \

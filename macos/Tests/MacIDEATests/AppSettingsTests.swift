@@ -7,6 +7,25 @@ import Testing
 @MainActor
 struct AppSettingsTests {
     @Test
+    func markdownPreviewWidthDefaultsToWidePersistsAndResets() {
+        let store = AppSettingsTestStore()
+        let settings = AppSettings(store: store)
+        #expect(settings.markdownPreviewWidthMode == .wide)
+        var appChanges = 0
+        var widths: [MarkdownPreviewWidthMode] = []
+        let appObserver = settings.objectWillChange.sink { appChanges += 1 }
+        let widthObserver = settings.markdownPreviewWidth.$mode.sink { widths.append($0) }
+        defer { appObserver.cancel(); widthObserver.cancel() }
+        settings.markdownPreviewWidth.toggle()
+        settings.markdownPreviewWidthMode = .narrow
+        #expect(widths == [.wide, .narrow])
+        #expect(appChanges == 0)
+        #expect(AppSettings(store: store).markdownPreviewWidthMode == .narrow)
+        settings.restoreDefaults()
+        #expect(AppSettings(store: store).markdownPreviewWidthMode == .wide)
+    }
+
+    @Test
     func gitExecutionPreferencesPersistAndRemainIsolatedBetweenSettingsInstances() {
         let store = AppSettingsTestStore()
         let settings = AppSettings(store: store)

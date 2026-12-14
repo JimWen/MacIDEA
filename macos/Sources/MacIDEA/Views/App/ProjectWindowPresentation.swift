@@ -75,6 +75,10 @@ final class ProjectWindowPresentation: ObservableObject {
     var onCommandWindowAttached: ((NSWindow, UUID) -> Void)?
     var onCommandWindowClosed: ((UUID) -> Void)?
 
+    var keyProjectWindowID: UUID? {
+        windows.first { $0.value.window?.isKeyWindow == true }?.key
+    }
+
     var presentedWindowIDs: Set<UUID> {
         Set(windows.compactMap { $0.value.window == nil ? nil : $0.key })
     }
@@ -219,7 +223,7 @@ final class ProjectWindowPresentation: ObservableObject {
 
 struct ProjectWindowScene: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var windows: ProjectWindowManager
+    let windows: ProjectWindowManager
     let presentation: ProjectWindowPresentation
     let windowID: UUID
 

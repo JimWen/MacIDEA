@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import MacIDEAModuleAPI
 
 /// Coalesces willChange events without sampling partially written source state.
 /// The owner chooses its actual sources; no platform setup belongs here.
@@ -9,6 +10,7 @@ final class ProjectCommandStateFeatureModel: ObservableObject {
     private let scheduler: any CommandProjectionScheduling
     private let project: () -> ProjectCommandState
     private var observations: [AnyCancellable] = []
+    private var moduleObservations: [ModuleID: AnyCancellable] = [:]
     private var cancelPending: (() -> Void)?
     private var generation = 0
     private var stopped = false
@@ -24,6 +26,11 @@ final class ProjectCommandStateFeatureModel: ObservableObject {
         observations = sources.map { source in
             source.sink { [weak self] in self?.invalidate() }
         }
+    }
+
+    func observeModule(_ id: ModuleID, changes: ObservableObjectPublisher?) {
+        moduleObservations[id] = changes?.sink { [weak self] in self?.invalidate() }
+        invalidate()
     }
 
     func invalidate() {
@@ -43,5 +50,6 @@ final class ProjectCommandStateFeatureModel: ObservableObject {
         cancelPending?()
         cancelPending = nil
         observations.removeAll()
+        moduleObservations.removeAll()
     }
 }

@@ -53,6 +53,7 @@ final class MacIDEAAppDelegate: NSObject, NSApplicationDelegate {
             flushPendingFileURLsIfReady()
         }
     }
+    var focusedProjectWindowID: (() -> UUID?)?
     var recordCleanPluginShutdown: (() -> Void)?
     var stopCommandPresentation: (() -> Void)?
     var prepareStableRollbackTermination: (() -> Bool)?
@@ -202,8 +203,7 @@ final class MacIDEAAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard let projectWindows else { return }
-        Task { await projectWindows.resumeGitObservationAfterActivation() }
+        projectWindows?.applicationDidBecomeActive(focusedWindowID: focusedProjectWindowID?())
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -302,7 +302,7 @@ struct MacIDEAApp: App {
     @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(MacIDEAAppDelegate.self) private var appDelegate
     @StateObject private var settings: AppSettings
-    @StateObject private var projectWindows: ProjectWindowManager
+    private let projectWindows: ProjectWindowManager
     @StateObject private var windowPresentation: ProjectWindowPresentation
     // Keep monitor identity stable without observing frequent samples at the
     // app root: rebuilding Scene commands interrupts native submenu tracking.
@@ -383,7 +383,7 @@ struct MacIDEAApp: App {
         if let startupProjectURL = Self.startupProjectURL {
             projectWindows.activeSessions.openStartupProject(startupProjectURL)
         }
-        _projectWindows = StateObject(wrappedValue: projectWindows)
+        self.projectWindows = projectWindows
         let windowPresentation = ProjectWindowPresentation(manager: projectWindows)
         _windowPresentation = StateObject(wrappedValue: windowPresentation)
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -426,6 +426,9 @@ struct MacIDEAApp: App {
             menuPresentation?.windowClosed(id)
         }
         commandEnvironmentObserver.start()
+        appDelegate.focusedProjectWindowID = { [weak windowPresentation] in
+            windowPresentation?.keyProjectWindowID
+        }
         appDelegate.projectWindows = projectWindows
         appDelegate.stopCommandPresentation = { [weak menuPresentation, weak commandEnvironmentObserver] in
             menuPresentation?.stop()
@@ -583,7 +586,6 @@ struct ProjectSettingsWindow: View {
 
     var body: some View {
         SettingsWindow(model: windows.activeSessions.activeModel, settings: settings)
-            .id(windows.activeSessions.activeModel.id)
             .onAppear {
                 windows.presentWindow = { id in
                     openWindow(id: MacIDEAWindowID.workspace, value: id)

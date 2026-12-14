@@ -46,9 +46,41 @@ enum StandaloneFileLoadState: Equatable {
 @MainActor
 final class DocumentFeatureModel: ObservableObject {
     @Published private(set) var openDocuments: [EditorDocument] = [] {
-        didSet { updateDocumentObservation() }
+        didSet {
+            indexOpenDocuments()
+            onActiveDocumentChanged?(activeDocument)
+            updateDocumentObservation()
+        }
     }
-    @Published var activeDocumentID: UUID?
+    private var documentsByID: [UUID: EditorDocument] = [:]
+    func document(withID id: UUID) -> EditorDocument? { documentsByID[id] }
+    private var dirtyDocumentIDs = Set<UUID>()
+    private var eligibilityObservations: [UUID: AnyCancellable] = [:]
+    var hasWritableDirtyDocument: Bool { !dirtyDocumentIDs.isEmpty }
+
+    private func indexOpenDocuments() {
+        documentsByID = Dictionary(uniqueKeysWithValues: openDocuments.map { ($0.id, $0) })
+        eligibilityObservations = eligibilityObservations.filter { documentsByID[$0.key] != nil }
+        dirtyDocumentIDs = dirtyDocumentIDs.filter { documentsByID[$0] != nil }
+        for document in openDocuments where eligibilityObservations[document.id] == nil {
+            updateSaveEligibility(document)
+            eligibilityObservations[document.id] = document.saveEligibilityChanged.sink { [weak self, weak document] in
+                guard let self, let document else { return }
+                self.updateSaveEligibility(document)
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    private func updateSaveEligibility(_ document: EditorDocument) {
+        if document.isDirty && !document.isReadOnly { dirtyDocumentIDs.insert(document.id) }
+        else { dirtyDocumentIDs.remove(document.id) }
+    }
+
+    var onActiveDocumentChanged: ((EditorDocument?) -> Void)?
+    @Published var activeDocumentID: UUID? {
+        didSet { if oldValue != activeDocumentID { onActiveDocumentChanged?(activeDocument) } }
+    }
     @Published private(set) var standaloneFileLoadState: StandaloneFileLoadState = .idle
     @Published private(set) var pendingCloseDocument: EditorDocument? {
         didSet { pendingCloseConfirmationID = pendingCloseDocument.map { _ in UUID() } }
@@ -71,7 +103,9 @@ final class DocumentFeatureModel: ObservableObject {
     private var manualSaveTasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var documentObservation: (any DocumentFileObservation)?
     private var observedDocumentPaths: [String] = []
-    private var observationID = UUID()
+    private var watcherGeneration: UInt64 = 0
+
+    func refreshObservationAfterActivation() { documentObservation?.refreshAfterActivation() }
 
     private func updateDocumentObservation() {
         let urls = observedDocuments.filter { $0.url.isFileURL }.map(\.url).sorted { $0.path < $1.path }
@@ -79,7 +113,7 @@ final class DocumentFeatureModel: ObservableObject {
         guard paths != observedDocumentPaths else { return }
         observedDocumentPaths = paths
         guard !urls.isEmpty else {
-            observationID = UUID()
+            watcherGeneration &+= 1
             documentObservation?.cancel()
             documentObservation = nil
             return
@@ -87,12 +121,12 @@ final class DocumentFeatureModel: ObservableObject {
         if let existing = documentObservation, existing.update(urls: urls) {
             return
         }
-        observationID = UUID()
-        let id = observationID
+        watcherGeneration &+= 1
+        let eventGeneration = watcherGeneration
         documentObservation?.cancel()
         documentObservation = fileOperations.observeDocuments(at: urls) { [weak self] changes in
             Task { @MainActor [weak self] in
-                guard let self, self.observationID == id else { return }
+                guard let self, self.watcherGeneration == eventGeneration else { return }
                 self.processExternalChanges(changes)
             }
         }
@@ -240,7 +274,7 @@ final class DocumentFeatureModel: ObservableObject {
 
     var activeDocument: EditorDocument? {
         guard let activeDocumentID else { return nil }
-        return openDocuments.first { $0.id == activeDocumentID }
+        return documentsByID[activeDocumentID]
     }
 
     var hasUnsavedDocuments: Bool {
@@ -278,6 +312,11 @@ final class DocumentFeatureModel: ObservableObject {
         standaloneFileLoadState = .idle
     }
 
+    func isLoadingForActivation(_ url: URL) -> Bool {
+        guard let pending = pendingFileOpenRequests[url.standardizedFileURL.path] else { return false }
+        return pending.id == latestFileOpenRequestID && !pending.isPreview
+    }
+
     func openFile(
         _ url: URL,
         isReadOnly: Bool = false,
@@ -295,6 +334,7 @@ final class DocumentFeatureModel: ObservableObject {
             let wasPreview = previewDocuments[filePath] === existing
             promotePreviewDocument(existing)
             latestFileOpenRequestID = UUID()
+            guard activeDocumentID != existing.id || wasPreview else { return }
             activeDocumentID = existing.id
             if !isReadOnly && !wasPreview {
                 onDocumentOpened?(existing)
@@ -400,7 +440,7 @@ final class DocumentFeatureModel: ObservableObject {
                 modificationDate: EditorDocument.modificationDate(for: normalizedURL),
                 isReadOnly: false,
                 isFileWritable: fileStorage.metadata(for: normalizedURL)?.isWritable ?? true,
-                fileEncoding: decoded.encoding
+                tier: decoded.tier, fileEncoding: decoded.encoding, lineEndingCounts: decoded.counts
             )
             self.openDocuments = [document]
             self.activeDocumentID = document.id
@@ -415,7 +455,7 @@ final class DocumentFeatureModel: ObservableObject {
         using fileStorage: any FileStorage,
         defaultEncoding: EditorFileEncoding,
         effectiveNewFileEncoding: EditorFileEncoding
-    ) -> Result<(text: String, encoding: EditorFileEncoding), StandaloneFileOpenFailure> {
+    ) -> Result<(text: String, encoding: EditorFileEncoding, tier: EditorDocumentTier, counts: EditorLineEndingCounts), StandaloneFileOpenFailure> {
         guard let metadata = fileStorage.metadata(for: url) else {
             return .failure(.unavailable)
         }
@@ -440,7 +480,7 @@ final class DocumentFeatureModel: ObservableObject {
               WorkspaceTextFilePolicy.isPlainText(decoded.text) else {
             return .failure(.notText)
         }
-        return .success(decoded)
+        return .success((decoded.text, decoded.encoding, EditorDocumentTier.classify(text: decoded.text), EditorLineEndingCounts(decoded.text)))
     }
 
     func openFileAsync(
@@ -522,7 +562,7 @@ final class DocumentFeatureModel: ObservableObject {
 
         enum BackgroundFileLoadOutcome: Sendable {
             case virtualized(VirtualizedDocumentBridge.OpenInfo, FileMetadata?)
-            case text(String, EditorFileEncoding, EditorDocumentTier, FileMetadata?)
+            case text(String, EditorFileEncoding, EditorDocumentTier, EditorLineEndingCounts, FileMetadata?)
             case standaloneFailure(StandaloneFileOpenFailure)
             case unreadableText
         }
@@ -561,12 +601,12 @@ final class DocumentFeatureModel: ObservableObject {
                            ),
                            WorkspaceTextFilePolicy.isPlainText(decoded.text) {
                             let tier = EditorDocumentTier.classify(text: decoded.text)
-                            continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, probedMeta))
+                            continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, EditorLineEndingCounts(decoded.text), probedMeta))
                             return
                         }
                         let fallbackForEmpty = content.isEmpty ? effectiveNew : .utf8
                         let tier = EditorDocumentTier.classify(text: content)
-                        continuation.resume(returning: .text(content, fallbackForEmpty, tier, probedMeta))
+                        continuation.resume(returning: .text(content, fallbackForEmpty, tier, EditorLineEndingCounts(content), probedMeta))
                         return
                     }
                     // Rust `file.read` strictly requires UTF-8. Fall back to encoding-aware decode
@@ -587,7 +627,7 @@ final class DocumentFeatureModel: ObservableObject {
                        ),
                        WorkspaceTextFilePolicy.isPlainText(decoded.text) {
                         let tier = EditorDocumentTier.classify(text: decoded.text)
-                        continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, probedMeta))
+                        continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, EditorLineEndingCounts(decoded.text), probedMeta))
                         return
                     }
                     continuation.resume(returning: .unreadableText)
@@ -600,8 +640,7 @@ final class DocumentFeatureModel: ObservableObject {
                     effectiveNewFileEncoding: effectiveNew
                 ) {
                 case .success(let decoded):
-                    let tier = EditorDocumentTier.classify(text: decoded.text)
-                    continuation.resume(returning: .text(decoded.text, decoded.encoding, tier, probedMeta))
+                    continuation.resume(returning: .text(decoded.text, decoded.encoding, decoded.tier, decoded.counts, probedMeta))
                 case .failure(let failure):
                     continuation.resume(returning: .standaloneFailure(failure))
                 }
@@ -677,7 +716,7 @@ final class DocumentFeatureModel: ObservableObject {
             notify?("This file cannot be displayed as text")
             return
 
-        case let .text(text, resolvedEncoding, resolvedTier, probedMeta):
+        case let .text(text, resolvedEncoding, resolvedTier, counts, probedMeta):
             let document = EditorDocument(
                 url: normalizedURL,
                 text: text,
@@ -686,7 +725,8 @@ final class DocumentFeatureModel: ObservableObject {
                 isFileWritable: probedMeta?.isWritable ?? true,
                 displayPath: displayPath,
                 tier: resolvedTier,
-                fileEncoding: resolvedEncoding
+                fileEncoding: resolvedEncoding,
+                lineEndingCounts: counts
             )
             guard !openDocuments.contains(where: {
                 $0.url.standardizedFileURL.path == filePath

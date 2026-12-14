@@ -606,6 +606,7 @@ public struct LanguageSyntaxEnrichment: Equatable, Codable, Sendable {
 /// dynamic profiles contributed by activated language plugins.
 public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
     public static let shared = LanguageSyntaxProfileRegistry()
+    package static let didChangeNotification = Notification.Name("MacIDEALanguageSyntaxProfilesDidChange")
 
     private let lock = NSLock()
     private let builtInByID: [String: LanguageSyntaxProfile]
@@ -648,6 +649,7 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             }
             _revision &+= 1
         }
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     public func unregister(languageID: String) {
@@ -657,6 +659,7 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             _ = pluginEnrichmentsByID.removeValue(forKey: normalized)
             _revision &+= 1
         }
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     public func setPluginDisabled(_ disabled: Bool, forLanguageID languageID: String) {
@@ -671,6 +674,7 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             }
             _revision &+= 1
         }
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     /// Replaces user-configured file-pattern/extension-to-language associations
@@ -683,11 +687,13 @@ public final class LanguageSyntaxProfileRegistry: @unchecked Sendable {
             guard !pattern.isEmpty, !languageID.isEmpty else { continue }
             normalized[pattern] = languageID
         }
-        lock.withLock {
-            guard customFileAssociations != normalized else { return }
+        let changed = lock.withLock {
+            guard customFileAssociations != normalized else { return false }
             customFileAssociations = normalized
             _revision &+= 1
+            return true
         }
+        if changed { NotificationCenter.default.post(name: Self.didChangeNotification, object: self) }
     }
 
     /// Resolves a user-configured language override for `fileName` / `fileExtension`,

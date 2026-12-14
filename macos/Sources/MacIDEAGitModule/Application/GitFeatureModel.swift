@@ -179,7 +179,10 @@ package final class GitFeatureModel: ObservableObject {
     private var activeBlameRequests: [URL: UUID] = [:]
     @Published package private(set) var gitLineChangeMarkers: [URL: [GitLineChangeMarker]] = [:]
     @Published package private(set) var gitReferences: [GitReference] = [] {
-        didSet { gitReferencesVersion = Self.nextGitCommitsVersion() }
+        didSet {
+            gitReferencesVersion = Self.nextGitCommitsVersion()
+            currentGitReference = gitReferences.first(where: \.isCurrent)
+        }
     }
     /// Constant-time invalidation for graph reference priority and classification.
     package private(set) var gitReferencesVersion = 0
@@ -391,9 +394,7 @@ package final class GitFeatureModel: ObservableObject {
         acquireModuleLease = acquire
     }
 
-    package var currentGitReference: GitReference? {
-        gitReferences.first(where: \.isCurrent)
-    }
+    package private(set) var currentGitReference: GitReference?
 
     package var hasActiveModuleWork: Bool {
         historyEditing.isBusy
@@ -2406,12 +2407,12 @@ package final class GitFeatureModel: ObservableObject {
     }
 
     package func closeGitCommitDiff() {
-        selectedGitCommitDiffContext = nil
-        selectedGitCommitFile = nil
-        selectedDiffPatch = ""
-        diffRows = []
-        diffHunks = []
-        isLoadingDiff = false
+        if selectedGitCommitDiffContext != nil { selectedGitCommitDiffContext = nil }
+        if selectedGitCommitFile != nil { selectedGitCommitFile = nil }
+        if !selectedDiffPatch.isEmpty { selectedDiffPatch = "" }
+        if !diffRows.isEmpty { diffRows = [] }
+        if !diffHunks.isEmpty { diffHunks = [] }
+        if isLoadingDiff { isLoadingDiff = false }
     }
 
     package func loadBlame(for fileURL: URL) async -> [GitBlameLine] {
@@ -2527,10 +2528,10 @@ package final class GitFeatureModel: ObservableObject {
     }
 
     package func closeBranchComparison() {
-        branchComparison = nil
-        selectedBranchComparisonFile = nil
-        branchComparisonRows = []
-        isLoadingBranchComparison = false
+        if branchComparison != nil { branchComparison = nil }
+        if selectedBranchComparisonFile != nil { selectedBranchComparisonFile = nil }
+        if !branchComparisonRows.isEmpty { branchComparisonRows = [] }
+        if isLoadingBranchComparison { isLoadingBranchComparison = false }
     }
 
     package func refreshWorktrees() async {

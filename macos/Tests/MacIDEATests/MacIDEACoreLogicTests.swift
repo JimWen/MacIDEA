@@ -2429,6 +2429,14 @@ struct MacIDEACoreLogicTests {
             return try #require(components.url)
         }
 
+        let unversioned = try request(scope: "workspace", path: "assets/preview.png")
+        let tagged = unversioned.appending(queryItems: [URLQueryItem(name: "gen", value: "17")])
+        #expect(MarkdownPreviewAssetResolver.resolve(requestURL: tagged, expectedGeneration: 17,
+            documentURL: document, workspaceURL: workspace) == image.resolvingSymlinksInPath().standardizedFileURL)
+        #expect(MarkdownPreviewAssetResolver.resolve(requestURL: tagged, expectedGeneration: 18,
+            documentURL: document, workspaceURL: workspace) == nil)
+        #expect(MarkdownPreviewAssetResolver.resolve(requestURL: unversioned, expectedGeneration: 17,
+            documentURL: document, workspaceURL: workspace) == nil)
         #expect(
             MarkdownPreviewAssetResolver.resolve(
                 requestURL: try request(scope: "document", path: "../assets/preview.png"),
@@ -3074,7 +3082,7 @@ struct MacIDEACoreLogicTests {
             from: Data(json.utf8)
         )
         let root = URL(fileURLWithPath: "/tmp/macidea-workspace-tree")
-        let tree = payload.makeSnapshot(at: root).root
+        let tree = payload.makeSnapshot(at: root, canonicalRootPath: root.resolvingSymlinksInPath().standardizedFileURL.path).root
 
         func child(_ node: FileNode, _ name: String) throws -> FileNode {
             let match = node.children?.first { $0.name == name }
@@ -4449,6 +4457,52 @@ struct EditorDocumentTests {
         #expect(!snapshot.files.contains { $0.path.contains("/.worktree/") })
     }
 
+    @Test(arguments: [false, true])
+    @MainActor
+    func retargetedWorkspaceReplacesPhysicalMembershipAndRevealIndex(watchRootsChanged: Bool) async throws {
+        let fs = FileManager.default
+        let root = fs.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let alias = root.appendingPathComponent("workspace", isDirectory: true)
+        let old = root.appendingPathComponent("first", isDirectory: true)
+        let new = root.appendingPathComponent("second", isDirectory: true)
+        try fs.createDirectory(at: old, withIntermediateDirectories: true)
+        defer { try? fs.removeItem(at: root) }
+        try fs.createDirectory(at: new, withIntermediateDirectories: true)
+        let oldFile = old.appendingPathComponent("old.txt")
+        let newFile = new.appendingPathComponent("new.txt")
+        try Data().write(to: oldFile)
+        try Data().write(to: newFile)
+        try fs.createSymbolicLink(at: alias, withDestinationURL: old)
+
+        let watcher = TestDirectoryWatcherFactory()
+        let recovered = TestGate()
+        let model = makeWorkspaceObservationUnitModel(
+            operations: RustWorkspaceOperations(core: RustCoreBridge()), fileOperations: MacWorkspaceFileOperations(),
+            provider: SequencedGitWatchContextProvider([nil]), watcherFactory: watcher,
+            refreshGit: { if watcher.configurations.last?.workspaceRoot == new.resolvingSymlinksInPath() { recovered.open() } }
+        )
+        defer { model.reset() }
+        model.beginWorkspace(at: alias, visibilityRules: .default)
+        await model.refreshCurrent()
+        #expect(model.matchingTreeURL(for: oldFile) == alias.appendingPathComponent("old.txt"))
+        try fs.removeItem(at: alias)
+        try fs.createSymbolicLink(at: alias, withDestinationURL: new)
+        if watchRootsChanged {
+            let source = try #require(watcher.source)
+            source.emit(DirectoryChangeBatch(watchRootsChanged: true))
+            try #require(await recovered.waitUntilOpen())
+        } else {
+            await model.refreshCurrent()
+        }
+
+        #expect(model.appliedSnapshot?.canonicalRootPath == new.resolvingSymlinksInPath().standardizedFileURL.path)
+        #expect(model.projectFilePathSet == [newFile.resolvingSymlinksInPath().standardizedFileURL.path])
+        #expect(model.contains(newFile))
+        #expect(!model.contains(oldFile))
+        #expect(model.matchingTreeURL(for: newFile) == alias.appendingPathComponent("new.txt"))
+        #expect(model.matchingTreeURL(for: oldFile) == nil)
+    }
+
     @Test
     @MainActor
     func gitOperationFreezeBatchesWatcherRefreshUntilTheOuterOperationEnds() async {
@@ -4568,6 +4622,12 @@ struct EditorDocumentTests {
         #expect(dropped.workspacePaths.isEmpty)
         #expect(dropped.gitStateMayHaveChanged)
         #expect(dropped.requiresFullRescan)
+
+        let caughtUp = watcher.classify(
+            paths: [repository.path],
+            eventFlags: [FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)]
+        )
+        #expect(caughtUp.isEmpty)
 
         let rootChanged = watcher.classify(
             paths: [repository.path],
@@ -5206,8 +5266,13 @@ struct EditorDocumentTests {
             ]
         )
 
+        let snapshot = WorkspaceSnapshot(root: tree, files: [fileURL])
+        func match(_ url: URL) -> URL? {
+            ProjectTreeLocator.matchingURL(for: url, canonicalRootPath: snapshot.canonicalRootPath,
+                                          treeURLsByPath: snapshot.treeURLsByPath)
+        }
         let equivalentFile = root.appendingPathComponent("Sources/Nested/../Feature/Example.swift")
-        #expect(ProjectTreeLocator.matchingURL(for: equivalentFile, among: [fileURL]) == fileURL)
+        #expect(match(equivalentFile) == fileURL)
         #expect(
             ProjectTreeLocator.expandedDirectoryPaths(for: fileURL, rootURL: root)
                 == Set([
@@ -5217,14 +5282,11 @@ struct EditorDocumentTests {
                 ])
         )
         #expect(
-            ProjectTreeLocator.matchingURL(
-                for: root.deletingLastPathComponent().appendingPathComponent("Outside.swift"),
-                among: [fileURL]
-            ) == nil
+            match(root.deletingLastPathComponent().appendingPathComponent("Outside.swift")) == nil
         )
-        #expect(ProjectTreeLocator.matchingURL(for: featureDirectory, in: tree) == featureDirectory)
-        #expect(ProjectTreeLocator.matchingURL(for: sourcesDirectory, in: tree) == featureDirectory)
-        #expect(ProjectTreeLocator.matchingURL(for: fileURL, in: tree) == fileURL)
+        #expect(match(featureDirectory) == featureDirectory)
+        #expect(match(sourcesDirectory) == featureDirectory)
+        #expect(match(fileURL) == fileURL)
         #expect(
             ProjectTreeLocator.expandedDirectoryPaths(
                 for: featureDirectory,
@@ -5236,12 +5298,9 @@ struct EditorDocumentTests {
                 featureDirectory.standardizedFileURL.path
             ])
         )
-        #expect(ProjectTreeLocator.matchingURL(for: root.appendingPathComponent("Hidden"), in: tree) == nil)
+        #expect(match(root.appendingPathComponent("Hidden")) == nil)
         #expect(
-            ProjectTreeLocator.matchingURL(
-                for: root.deletingLastPathComponent().appendingPathComponent("Outside"),
-                in: tree
-            ) == nil
+            match(root.deletingLastPathComponent().appendingPathComponent("Outside")) == nil
         )
     }
 
@@ -5706,7 +5765,7 @@ private struct EmptyWorkspaceOperations: WorkspaceOperations {
         self.readFileValue = readFileValue
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? { nil }
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? { nil }
 
     func search(
         at rootURL: URL,
@@ -5764,7 +5823,7 @@ private final class BlockingWorkspaceOperations: WorkspaceOperations, @unchecked
         await startedA.waitUntilOpen()
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? { nil }
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? { nil }
 
     func search(
         at rootURL: URL,
@@ -5825,7 +5884,7 @@ private final class BlockingBinaryWorkspaceOperations: WorkspaceOperations, @unc
         releaseReadGate.open()
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? { nil }
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? { nil }
 
     func search(
         at rootURL: URL,
@@ -5874,7 +5933,7 @@ private final class SequencedWorkspaceOperations: WorkspaceOperations, @unchecke
         self.files = files
     }
 
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? {
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? {
         lock.lock()
         let isAvailable = snapshotAvailability.isEmpty ? true : snapshotAvailability.removeFirst()
         lock.unlock()

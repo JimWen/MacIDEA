@@ -1,4 +1,10 @@
 {
+  "Markdown Preview": "Markdown 预览",
+  "Preview width": "预览宽度",
+  "Wide": "宽",
+  "Narrow": "窄",
+  "Use wide preview": "使用宽版预览",
+  "Use narrow preview": "使用窄版预览",
   " This updates %@ on GitHub and cannot be undone from MacIDEA.": " 这会更新 GitHub 上的 %@，且无法在 MacIDEA 中撤销。",
   " is not active; also assigned to ": " 未启用；同时分配给 ",
   " last commit": "上一次提交",

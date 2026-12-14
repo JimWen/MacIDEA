@@ -62,7 +62,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
                 return self.windowIDs.flatMap { self.managers[$0]?.openProjects ?? [] }
             }
         )
-        fallback.activeModel.setProjectSessionActive(false)
+        fallback.setWindowActive(false)
         dormantFallbackSessions = fallback
         return fallback
     }
@@ -191,7 +191,7 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
                 return self.windowIDs.flatMap { self.managers[$0]?.openProjects ?? [] }
             }
         )
-        manager.activeModel.setProjectSessionActive(id == activeWindowID)
+        manager.setWindowActive(id == activeWindowID)
         managers[id] = manager
         dormantFallbackSessions = nil
         managerObservations[id] = manager.objectWillChange.sink { [weak self] in
@@ -224,11 +224,15 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
     }
 
     func activate(_ id: UUID) {
-        guard id != activeWindowID, let manager = managers[id], closingWindows[id] == nil else { return }
+        guard let manager = managers[id], closingWindows[id] == nil else { return }
+        if id == activeWindowID {
+            manager.activeModel.refreshObservationIfNeeded()
+            return
+        }
         // Shortcut detectors install application-wide AppKit event monitors.
         // Only the focused project's detector may consume editor commands.
-        managers[activeWindowID]?.activeModel.setProjectSessionActive(false)
-        manager.activeModel.setProjectSessionActive(true)
+        managers[activeWindowID]?.setWindowActive(false)
+        manager.setWindowActive(true)
         mostRecentSessions = manager
         activeWindowID = id
     }
@@ -366,10 +370,12 @@ final class ProjectWindowManager: ObservableObject, UnsavedDocumentHandling {
         }
     }
 
-    func resumeGitObservationAfterActivation() async {
+    func applicationDidBecomeActive(focusedWindowID: UUID?) {
         for id in windowIDs {
-            await managers[id]?.resumeGitObservationAfterActivation()
+            guard let manager = managers[id] else { continue }
+            for model in manager.sessions { model.needsActivationRefresh = true }
         }
+        if let focusedWindowID { activate(focusedWindowID) }
     }
 
     private func windowID(containing url: URL) -> UUID? {

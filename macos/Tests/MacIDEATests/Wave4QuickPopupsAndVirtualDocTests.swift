@@ -81,6 +81,9 @@ struct Wave4QuickPopupsAndVirtualDocTests {
         let second = URL(fileURLWithPath: "/tmp/b.go")
         let third = URL(fileURLWithPath: "/tmp/c.go")
 
+        var changes = 0
+        let listener = state.objectWillChange.sink { changes += 1 }
+        defer { listener.cancel() }
         state.recordRecentFile(first)
         state.recordRecentFile(second)
         state.recordRecentFile(third)
@@ -88,7 +91,12 @@ struct Wave4QuickPopupsAndVirtualDocTests {
 
         #expect(state.recentOpenedFileURLs.map(\.lastPathComponent) == ["a.go", "c.go", "b.go"])
 
+        #expect(changes == 0)
+        state.isRecentFilesVisible = true
+        state.recordRecentFile(first)
+        #expect(changes == 1)
         state.removeRecentFile(third)
+        #expect(changes == 2)
         #expect(state.recentOpenedFileURLs.map(\.lastPathComponent) == ["a.go", "b.go"])
     }
 

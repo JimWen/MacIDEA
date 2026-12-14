@@ -1,10 +1,47 @@
 # MacIDEA 性能优化、老代码审查闭环与演进方案
 
-> **最后同步**：2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
+> **最后同步**：2026-12-14（新增 v14 Phase 1 验证记录）。2026-12-09（分支 `main`，整合 Waves 1–7、v0.4.0 成熟组件替换，以及 v0.4.1 Track 0→1→2 性能极限突破：插件 `-O -wmo` 与并行实时验签、ADR-8 DB 常驻 `--serve`、ADR-9 HTTP 常驻 `--serve` + 零 TOCTOU PID 验签、ADR-10 增量二进制 FFI ABI v2、结构去重、LSP `lsp.waitEvents` 背压推送泵与 Codex CLI 全阶段审查闭环）
 > **核心目标**：保持 **轻量、高性能、原生 macOS 界面（AppKit / `NSTextView` + Rust Core）**，零热路径 O(N²)、零 `@MainActor` 阻塞 I/O、零空闲轮询唤醒、零静默数据丢失。
 > **配套规范**：详见 [engineering-principles.md](engineering-principles.md)（Rust/Swift 开发原则与闭环验证门禁）、[integration-benchmark-baseline.md](../performance/integration-benchmark-baseline.md)（可重复集成与 CPU/内存/磁盘基准）、[product-roadmap-and-rust-review.md](product-roadmap-and-rust-review.md)（Waves 1–7 演进闭环）与 [goland-parity-implementation.md](goland-parity-implementation.md)（总架构与功能进度）。
 
 ---
+
+## v14 Phase 1 实现与实测（2026-12-14）
+
+工作区在加载时解析根目录，通过规范路径索引定位项目树节点。快捷键按单条命令求值，文档按 UTF-16 编辑边界维护行尾计数。每个文件监听器独占串行队列，世代切换会丢弃旧回调。应用激活时仅刷新前台工作区，后台窗口在获得焦点时补刷。Git FFI 在专用 GCD 队列运行。
+
+编辑器与预览共用稳定的视图层级。通用和 YAML 词法索引每 4,096 个 UTF-16 单元记录一次状态，未命中的视口先显示有界临时结果，后台结果经文档身份、版本和长度校验后提交。跨页长行的精确着色可能需要在后台重扫该行。Markdown 资产按世代隔离，每项任务最多有一个待确认的 64 KiB 块。宽窄模式只改变 CSS 布局。Rust 在 Comrak 解析前后、格式化输出和分段清洗之间检查取消；一次正在执行的解析或 Syntect 行高亮需先返回。
+
+13 项静态与构建门禁全部通过。6 个 Rust crate 共通过 659 个定时测试。Swift 完整套件在 235 个测试组中通过 1,945 例，另有 14 例条件跳过。完整运行复现了 Phase 0 记录的终端退出码竞态，修复后真实 shell 的 0、42、127 及信号退出 143 均通过。详细结果见本机 `.artifacts/test-stability/phase1-full-final.json` 和 `.artifacts/phase1/static-final.txt`。
+
+独立 Codex 审查发现外部 Markdown 文档的相邻图片无法加载。修复后，对工作区外打开的文档使用其规范父目录作为资源根，流式请求测试覆盖相邻文件、目录穿越和符号链接。审查同时指出 Comrak 解析内部无法响应取消，v14 ADR-M4 明确将取消检查放在该调用两端。
+
+以下结果来自未提交工作树的签名 arm64 Release（基于 `7eb7728b`），预热 5 轮、测量 50 轮。基线来自同机 Phase 0。报告覆盖全部阶段的目标，此次 45 项中达到 24 项。
+
+| 场景 | Phase 0 p50 / p99（ms） | Phase 1 p50 / p99（ms） |
+| --- | ---: | ---: |
+| 压缩 Markdown 代码块 | 124.57 / 126.11 | 0.61 / 1.14 |
+| 普通文件冷开 | 465.77 / 620.41 | 88.08 / 142.31 |
+| Markdown 预览模式切换 | 226.71 / 634.49 | 22.04 / 276.24 |
+| Markdown 宽窄切换，100 次操作 | 无样本 | 50.64 / 73.24 |
+| 虚拟文件冷开 | 471.76 / 612.28 | 114.34 / 158.64 |
+| 分栏编辑器就绪 | 37.95 / 52.90 | 23.31 / 33.07 |
+
+100 次宽窄切换的 Mermaid 重绘和 DOM 块补丁增量均为 0，点击到下一帧仍超过 2 / 8 ms 的 p50 / p99 目标。压缩代码文本逐字保真，HTML 大小为输入的 2.34 倍。五项目稳态占用从 835.7 降至 810.2 MiB，关闭四个项目后的增量内存回收率从 84.04% 降至 78.59%。混合工作负载占用 1,138.4 MiB，此次包含真实 gopls，Phase 0 对照缺少该进程。原始样本、置信区间及分进程占用见本机 `.artifacts/phase1/e2e-final.json` 和 `.artifacts/phase1/e2e-final.md`。早期工作树的首轮采样保存在 `.artifacts/phase1/e2e.json`。
+
+### Phase 1 审查修复后复测
+
+应用激活时立即请求关键项目窗口补查文档指纹。后台窗口在获焦时补查，独立文件窗口也使用这条路径。每轮工作区重扫都重新解析符号链接，并将规范根路径、文件集合和项目树索引随快照一起替换。Swift 完整套件实跑 1,948 例，另有 14 例条件跳过。
+
+同一台机器、同一组五项目夹具，签名 arm64 Release（`7eb7728b` 未提交工作树），预热 5 轮、测量 50 轮。工具栏宽窄按钮和设置页共用一个宽度偏好，已挂载的预览直接订阅该偏好。100 次工具栏操作均测至 WebKit 下一帧，Mermaid 重绘与 DOM 块补丁增量均为 0。
+
+| 指标 | 修复前 | 修复后 | 目标 |
+| --- | ---: | ---: | ---: |
+| Markdown 宽窄切换 p50 / p99（ms） | 50.64 / 73.24 | 12.35 / 17.64 | ≤ 2 / ≤ 8 |
+| 热标签切换 p50 / p99（ms） | 35.30 / 97.96 | 65.63 / 99.98 | ≤ 2 / ≤ 8 |
+| 项目切换及 FSEvents 刷新期间主线程最大阻塞（ms） | 59.90 | 54.67 | < 16 |
+
+为核对热标签结果，使用保留的原版和修复版依次执行相同的延迟场景，各预热 5 轮、测量 24 轮。热标签 p50 分别为 65.77 和 65.35 ms，宽窄切换 p50 分别为 49.85 和 13.59 ms。宽度提速在两次测量中均复现，热标签尚无可确认的 p50 改善。主线程探针覆盖窗口切换、事件投递和工作区刷新，无法单独归因到快照应用或某个 SwiftUI 视图。完整结果见 `.artifacts/phase1/e2e-round2.json`，对照样本见同目录的 `round2-matched-original.json` 和 `round2-matched-current.json`。
 
 ## 1. 性能基线与已落地优化成果（Done & Verified）
 

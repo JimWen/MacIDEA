@@ -636,7 +636,7 @@ private struct GitObservationDirectoryWatcherFactory: DirectoryWatcherFactory {
 }
 
 private struct GitObservationWorkspaceOperations: WorkspaceOperations {
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? {
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? {
         FileSystemWorkspaceSnapshotBuilder().snapshot(
             at: rootURL,
             visibilityRules: visibilityRules

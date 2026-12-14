@@ -292,7 +292,7 @@ private enum TerminalActivationFixtureError: Error { case activationTimedOut }
 /// No inventory is needed to test the captured terminal context. Returning no
 /// snapshot prevents unrelated filesystem watchers and project-service loads.
 private struct TerminalActivationWorkspaceOperations: WorkspaceOperations {
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot? { nil }
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot? { nil }
     func readFile(at rootURL: URL, relativePath: String) -> String? { nil }
     func writeFile(_ text: String, at rootURL: URL, relativePath: String) -> Bool { false }
 }

@@ -18,6 +18,7 @@ struct RootView: View {
             ForEach(projectSessions.sessions) { session in
                 ProjectSessionContent(
                     session: session,
+                    layout: session.standaloneFileURL != nil ? .standalone : (session.workspaceURL == nil ? .welcome : .workspace),
                     isActive: session.id == projectSessions.activeSessionID
                 )
             }
@@ -77,17 +78,16 @@ struct RootView: View {
 }
 
 private struct ProjectSessionContent: View {
-    @ObservedObject var session: AppModel
+    let session: AppModel
+    let layout: MacIDEAWindowLayout
     let isActive: Bool
 
     var body: some View {
         Group {
-            if session.standaloneFileURL != nil {
-                StandaloneEditorView()
-            } else if session.workspaceURL == nil {
-                WelcomeView()
-            } else {
-                WorkbenchView()
+            switch layout {
+            case .standalone: StandaloneEditorView()
+            case .welcome: WelcomeView()
+            case .workspace: WorkbenchView()
             }
         }
         .environmentObject(session)

@@ -29,7 +29,7 @@ package protocol WorkspaceSessionStoring: AnyObject {
 }
 
 package protocol WorkspaceOperations: Sendable {
-    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules) -> WorkspaceSnapshot?
+    func snapshot(at rootURL: URL, visibilityRules: FileVisibilityRules, canonicalRootPath: String) -> WorkspaceSnapshot?
     func warmSearchIndex(at rootURL: URL, visibilityRules: FileVisibilityRules)
     func updateSearchIndex(at rootURL: URL, changedPaths: [String], visibilityRules: FileVisibilityRules)
     func invalidateSearchIndex(at rootURL: URL, visibilityRules: FileVisibilityRules)

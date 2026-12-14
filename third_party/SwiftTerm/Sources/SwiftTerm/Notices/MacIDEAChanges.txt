@@ -22,7 +22,8 @@ Ignore moves outside the visible area or inside hidden terminal views.
 
 The accompanying LICENSE contains the full upstream copyright and MIT terms.
 Source provenance and the reversible patch are in third_party/SwiftTerm in
-MacIDEA's source distribution. No upstream terminal parser or PTY code is changed.
+MacIDEA's source distribution. The macOS PTY exit monitor waits for the owned child on a worker queue before
+delivering its status. Stopping or replacing the monitor suppresses stale callbacks.
 
 Observe link modifier changes through the shared window monitor without
 forwarding keyboard input to nonfocused terminal sessions.

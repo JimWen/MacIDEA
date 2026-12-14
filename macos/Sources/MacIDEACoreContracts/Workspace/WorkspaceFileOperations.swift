@@ -26,12 +26,16 @@ package enum DocumentWriteResult: Sendable {
 
 package protocol DocumentFileObservation: Sendable {
     func cancel()
+    func stopAndDrain() async
+    func refreshAfterActivation()
     /// Updates the watched document list in place when supported, returning `true`
     /// so the caller can keep the existing observation alive without restarting streams.
     func update(urls: [URL]) -> Bool
 }
 
 package extension DocumentFileObservation {
+    func stopAndDrain() async { cancel() }
+    func refreshAfterActivation() {}
     func update(urls: [URL]) -> Bool { false }
 }
 

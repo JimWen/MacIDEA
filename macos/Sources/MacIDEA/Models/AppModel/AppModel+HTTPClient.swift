@@ -12,7 +12,7 @@ struct HTTPClientIncomingImport: Identifiable, Equatable {
 @MainActor
 extension AppModel {
     var isHTTPClientAvailable: Bool {
-        rightSidebarContributions.contains { $0.id == "tool.http-client.workbench" }
+        services.moduleRuntime.offersContribution("tool.http-client.workbench", at: .rightSidebar)
     }
 
     var isHTTPClientToolWindowSelected: Bool {

@@ -115,7 +115,6 @@
 html {
   min-height: 100%;
   background: var(--page);
-  scroll-behavior: smooth;
 }
 
 body {
@@ -131,6 +130,13 @@ body {
   min-height: 100vh;
   margin: 0 auto;
   padding: 32px 42px 76px;
+}
+
+:root[data-layout="wide"] .markdown-body {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 24px 36px 76px;
 }
 
 .markdown-body:empty::before {
