@@ -83,7 +83,8 @@
 - [x] **v0.3.0 — 大工程内存即时回收与点击打开提速**：关闭标签即时释放编辑器 TextKit 1 与 Markdown `WKWebView`、全链路驱逐 Git/Blame/诊断/符号/Undo 逐文件缓存、Rust 搜索索引 LRU 上限与 LSP 关窗立即取消、YAML 单趟词法与多语言状态属性段合并、项目树扁平化 `LazyVStack` 虚拟滚动、后台增量文件监听及单跳文件加载。
 - [x] **v0.4.0 — GoLand 主题、iTerm2 与右侧停靠、成熟组件替换、Web 全栈插件与内联 AI**：GoLand 解耦 UI 主题与编辑器配色方案（支持 `.icls`/`.theme.json` 导入）、本机 iTerm2 终端对齐与 AI 优先右侧停靠布局、Compact Mode / File Colors / Scratch Files / TODO 工具窗、`imara-diff`+`similar` Diff 引擎与 AppKit 原生复用式 `NSTableView` 数据表格、分层 `.gitignore` + 零拷贝异步磁盘持久化搜索索引、单进程 `git.status`、SIMD `memchr2` 虚拟大文件查找、独立签名 `WebSupport.bundle`（19/19 官方插件）、受插件门控的 HTML 悬浮浏览器栏与实时热重载预览 + Web/JS/TS 智能编辑、JetBrains 风格 TOML/JSON/SQL/INI/HTML 折叠（`Ctrl+Shift+-/+`）、内联 `⌘K` 流式编辑 + `@symbol`/`@git` 上下文芯片 + 可选 Ghost Text + 回环 IDE MCP Server，以及可重复集成与 CPU/内存/磁盘对照回归基准（[integration-benchmark-baseline.md](./docs/performance/integration-benchmark-baseline.md)）。
 - [x] **v0.4.1 — GoLand 设置对齐、单文件体验统一与 Track 0–2 底层极速突破**：GoLand 风格默认折叠设置树（外观与行为、编辑器常规/代码编辑/字体/配色/代码样式/文件编码与保存归一化）、右键单文件 Markdown/HTML/SVG 分栏预览与窗口标签统一、HTML 悬浮浏览器栏打磨、大 JSON 折叠提速、官方插件 Release `-O -wmo`（体积 `-23.7%`）与并行实时验签（`7.5×`）、数据库常驻 `--serve`（`355×`）与 HTTP 常驻 `--serve` v2 + 零 TOCTOU PID 验签（`894×`）、增量二进制 FFI ABI v2 与版本化 Rope 句柄（`175×–9,420×`）、背压 `lsp.waitEvents` 推送泵，以及接入 `bench-integration-baseline.mjs` 的 Swift `-O` FFI/Sidecar 回归基线。
-- [ ] **后续规划 · 有状态 FFI v2 全面接入与深度代码减重**：将有状态 `RustCoreV2DocumentHandle` 全面接入编辑器与 Diff 视图、裁剪主二进制中未使用的 `tree-sitter-java` / 语法转储，并分波次推进第一方生产代码 `-35%～-50%` 深度模块化减重。
+- [x] **v0.5.0 — 多大型项目内存治理、极速文件打开与 GoLand 风格 Markdown 宽/窄预览**：新增对齐 GoLand 的 Markdown 预览宽版（默认）/窄版一键切换且切换零重绘，大幅加速大仓文件打开、预览模式切换与极端长行文档渲染，引入多项目后台预览休眠、闲置模块/暖标签回收与压缩搜索索引快照，显著压低多开大型仓库时的稳态与混合负载内存，并全面加固语言服务、终端与后台工具的回收稳定性。
+- [ ] **后续规划 · 标签切换广播解耦与深度减重**：解耦当前文档切换与工作台级视图刷新、裁剪主二进制中未使用的语法转储，并持续推进代码库模块化减重。
 - [ ] **明确不做**：Windows 端构建、内置 JDK / JDTLS / Maven / Spring / MyBatis 框架集成，以及将原生 `NSTextView` 替换为 Monaco/Electron。
 
 ## 下载与安装
